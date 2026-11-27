@@ -22,7 +22,7 @@ import KimiWebAuth from "../components/KimiWebAuth.jsx";
 import { agentAccountId } from "../components/AgentAccountPicker.jsx";
 import { agentProviderKey, useAgentAccountStates } from "../agentAccounts.js";
 import {
-  quotaEstimateRequest, quotaEstimateResult, quotaEstimateView,
+  compactQuotaEstimateCache, mergeQuotaEstimate, quotaAmountText, quotaEstimateRequest, quotaEstimateResult, quotaEstimateView,
 } from "../quotaEstimate.js";
 import { t, useLang } from "../i18n.js";
 import { useInstallState, setInstallResult, upgradingTargets as getUpgradingTargets } from "../installState.js";
@@ -192,9 +192,12 @@ function MembershipLine({ account }) {
 
 // 厂商百分比保持原样，token 模式使用后端按窗口校准的等效容量。
 const QUOTA_TOKEN_MODE_KEY = "ai-usage-monitor.quota-token-mode";
+const QUOTA_DISPLAY_CACHE_KEY = "ai-usage-monitor.quota-display-cache.v1";
 
 function useQuotaEstimates(accounts, target) {
-  const [scopes, setScopes] = useState({});
+  const [scopes, setScopes] = useState(() => {
+    try { return compactQuotaEstimateCache(JSON.parse(localStorage.getItem(QUOTA_DISPLAY_CACHE_KEY))); } catch { return {}; }
+  });
   const inFlight = useRef(new Set());
   const mounted = useRef(false);
   useEffect(() => {
@@ -207,7 +210,7 @@ function useQuotaEstimates(accounts, target) {
   const fingerprint = JSON.stringify(requests);
   useEffect(() => {
     for (const query of requests) {
-      const id = JSON.stringify([target, query.storeKey, query.at, query.elapsed, query.pct]);
+      const id = JSON.stringify([target, query.storeKey, query.at, query.resetAt, query.pct, query.share]);
       if (inFlight.current.has(id)) continue;
       inFlight.current.add(id);
       window.api.getAnalyticsRolling(query.key, query.elapsed, target, {
@@ -223,17 +226,20 @@ function useQuotaEstimates(accounts, target) {
         const next = quotaEstimateResult(query, result);
         setScopes((prev) => {
           const known = prev[target]?.[query.storeKey];
-          if (known && known.at > query.at) return prev;
-          if (!next.capacity && !next.coverageComplete && known?.coverageKey === next.coverageKey) {
-            next.capacity = known?.capacity || null;
-          }
-          return { ...prev, [target]: { ...prev[target], [query.storeKey]: next } };
+          const merged = mergeQuotaEstimate(known, next);
+          return merged === known ? prev : { ...prev, [target]: { ...prev[target], [query.storeKey]: merged } };
         });
       }).catch(() => {}).finally(() => {
         inFlight.current.delete(id);
       });
     }
   }, [fingerprint, target]);
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      try { localStorage.setItem(QUOTA_DISPLAY_CACHE_KEY, JSON.stringify(compactQuotaEstimateCache(scopes))); } catch {}
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [scopes]);
   return scopes[target] || {};
 }
 
@@ -288,10 +294,11 @@ function QuotaWeeklyCard({ target, weekStart, accounts, estimates, visible }) {
   const limit = (w) => account && perAccount && w
     ? quotaEstimateView(estimates, account, w, accountId)?.capacity : null;
   const referenceLines = [
-    [limit(window7d), "dash.quotaWeekly7dLimit", "var(--c-input)"],
-    [limit(window5h), "dash.quotaWeekly5hLimit", "var(--c-output)"],
-  ].flatMap(([cap, label, color]) => cap ? [{
-    value: cap.total, color, label: `${t(label)} ≈${abbrev2(cap.total)}`, hint: quotaCapacityHint(cap),
+    [limit(window7d), "dash.quotaWeekly7dLimit", "var(--c-input)", "6 3"],
+    [limit(window5h), "dash.quotaWeekly5hLimit", "var(--c-output)", "3 3"],
+  ].flatMap(([cap, labelKey, color, dash]) => cap ? [{
+    value: cap.total, color, dash, label: t(labelKey), summary: `${t(labelKey)} ≈ ${abbrev2(cap.total)}`,
+    hint: quotaCapacityHint(cap),
   }] : []);
   const weeks = useMemo(() => {
     if (!Array.isArray(weekly)) return [];
@@ -303,9 +310,8 @@ function QuotaWeeklyCard({ target, weekStart, accounts, estimates, visible }) {
       });
   }, [weekly, perAccount, accountId, provider]);
   if (!weekly) return null;
-  const hasUsage = weeks.some((row) => row.total > 0 || (show5h && row.peak5h > 0));
-  const series = [{ color: "var(--c-input)", data: weeks.map((w) => w.total) }];
-  if (show5h) series.push({ color: "var(--c-output)", data: weeks.map((w) => w.peak5h) });
+  const series = [{ label: t("dash.quotaWeekly7d"), color: "var(--c-input)", data: weeks.map((w) => w.total) }];
+  if (show5h) series.push({ label: t("dash.quotaWeekly5h"), color: "var(--c-output)", data: weeks.map((w) => w.peak5h) });
   const mmdd = (date) => date.slice(5);
   return (
     <section className="card quota-weeks">
@@ -328,12 +334,7 @@ function QuotaWeeklyCard({ target, weekStart, accounts, estimates, visible }) {
       {perAccount
         ? <div className="table-hint">{t("dash.quotaWeeklyAccount").replace("{account}", account.account_label || account.label || accountId)}</div>
         : <div className="table-hint">{t("dash.quotaWeeklyCombined")}</div>}
-      <div className="legend">
-        <span className="item"><span className="swatch" style={{ background: "var(--c-input)" }} />{t("dash.quotaWeekly7d")}</span>
-        {show5h ? <span className="item"><span className="swatch" style={{ background: "var(--c-output)" }} />{t("dash.quotaWeekly5h")}</span> : null}
-        {referenceLines.map((line) => <span className="item" title={line.hint} key={line.label}>{line.label}</span>)}
-      </div>
-      {!hasUsage ? <div className="table-hint">{t("state.noData")}</div> : <GroupedBars
+      <GroupedBars
         className="tall"
         zoomable
         labels={weeks.map((w) => mmdd(w.start))}
@@ -348,7 +349,7 @@ function QuotaWeeklyCard({ target, weekStart, accounts, estimates, visible }) {
             `<div class="tt-row"><span class="swatch" style="background:var(--c-input)"></span>${t("dash.quotaWeekly7d")}<span class="tt-val">${fmtTokens(w.total || 0)}</span></div>` +
             (show5h ? `<div class="tt-row"><span class="swatch" style="background:var(--c-output)"></span>${t("dash.quotaWeekly5h")}<span class="tt-val">${fmtTokens(w.peak5h || 0)}</span></div>` : "");
         }}
-      />}
+      />
     </section>
   );
 }
@@ -446,26 +447,28 @@ function QuotaCard({ account, versions, onUpgrade, upgrading, providerKey, accou
             ? <span className="reset">Usage {w.usage}</span>
             : null);
         // 当前服务商百分比乘以同账号已校准的容量。已观测 token 在提示中单列。
-        let pctText = `${pct.toFixed(1)}%`;
-        let pctTitle = undefined;
+        let amount = "";
+        let pctTitle;
         if (tokenMode === "tokens") {
           const estimate = quotaEstimateView(estimates, account, w, agentAccountId(account));
-          if (estimate) {
+          amount = quotaAmountText(estimate);
+          if (amount) {
             const tips = [];
             if (estimate.capacity) {
-              pctText = `≈${abbrev2(estimate.estimatedUsed)} / ≈${abbrev2(estimate.capacity.total)}`;
               tips.push(t("dash.quotaEstimateEquivalent").replace("{pct}", pct.toFixed(1)), quotaCapacityHint(estimate.capacity));
-            } else {
-              pctText += ` · ${estimate.tokens > 0 ? `${abbrev2(estimate.tokens)} tok` : t("dash.quotaAwaitSamples")}`;
-              tips.push(t("dash.quotaEstimateLowQuality"));
             }
-            if (estimate.tokens != null) {
+            const seen = estimate.capacity
+              ? (estimate.tokens != null ? estimate : null)
+              : estimate.observed;
+            if (seen) {
               tips.push(t("dash.quotaEstimateObserved")
-                .replace("{tokens}", fmtTokens(estimate.tokens))
-                .replace("{n}", String(estimate.sourceCount)));
+                .replace("{tokens}", fmtTokens(seen.tokens))
+                .replace("{n}", String(seen.sourceCount)));
+              if (!estimate.capacity && (estimate.pending || seen.at !== estimate.at)) {
+                tips.push(t("dash.quotaEstimateRecordedAt").replace("{time}", fmtTimestamp(seen.at)));
+              }
             }
-            if (estimate.pending) tips.push(t("dash.quotaEstimatePending"));
-            else if (!estimate.coverageComplete) tips.push(t("dash.quotaEstimateIncomplete"));
+            if (!estimate.pending && !estimate.coverageComplete) tips.push(t("dash.quotaEstimateIncomplete"));
             if (estimate.externalActivity) tips.push(t("dash.quotaEstimateExternal"));
             if (["early_reset", "meter_decreased", "observed_usage_decreased"].includes(estimate.reason)) {
               tips.push(t("dash.quotaEstimateDiscontinuity"));
@@ -477,7 +480,11 @@ function QuotaCard({ account, versions, onUpgrade, upgrading, providerKey, accou
           <div className="qquota" key={index}>
             <div className="qrow">
               <span>{String(w.label || "")}</span>
-              <span className="pct" title={pctTitle}>{pctText}{tail ? " · " : ""}{tail}</span>
+              <span className="pct" title={pctTitle}>
+                {`${pct.toFixed(1)}%`}
+                {amount ? <>{" · "}<span className="qtoken-amount">{amount}</span></> : null}
+                {tail ? " · " : ""}{tail}
+              </span>
             </div>
             <div className="bar">
               <div className={`fill ${levelClass(pct)}`} style={{ width: `${pct}%` }} />

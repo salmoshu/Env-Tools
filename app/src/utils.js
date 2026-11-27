@@ -29,7 +29,7 @@ export function abbrev(value) {
   return String(Math.round(value));
 }
 
-/// 两位小数版（配额 token 估算显示用：121.14M / ≈257.63M）
+/// 两位小数版（配额 token 估算显示用）
 export function abbrev2(value) {
   if (value >= 1e9) return (value / 1e9).toFixed(2) + "B";
   if (value >= 1e6) return (value / 1e6).toFixed(2) + "M";
@@ -88,6 +88,17 @@ export function niceMax(value) {
   const fraction = value / exp;
   const nice = fraction <= 1 ? 1 : fraction <= 2 ? 2 : fraction <= 2.5 ? 2.5 : fraction <= 5 ? 5 : 10;
   return nice * exp;
+}
+
+// 用可见柱的实际峰值定轴。比通用 niceMax 的进位更细，
+// 并保留少量顶端空白，让接近刻度的柱子也能填满图表。
+export function groupedBarsScale(series) {
+  const peak = series.reduce((high, item) =>
+    item.data.reduce((max, value) => Number.isFinite(value) ? Math.max(max, value) : max, high), 0);
+  if (!peak) return { peak, maxVal: 1 };
+  const padded = peak * 1.08;
+  const quantum = 10 ** (Math.floor(Math.log10(padded)) - 1);
+  return { peak, maxVal: Math.ceil(padded / quantum) * quantum };
 }
 
 export function levelClass(pct) {

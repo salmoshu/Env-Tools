@@ -403,7 +403,7 @@ select.control:focus { border-color: var(--accent-border); box-shadow: 0 0 0 3px
 .kselect-check { flex: none; margin-left: auto; color: var(--accent); }
 
 .kpi-row {
-  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)) minmax(0, 2.5fr);
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)) minmax(0, 1.75fr);
   gap: 14px; margin-bottom: 16px;
 }
 .kpi-card {
@@ -418,7 +418,7 @@ select.control:focus { border-color: var(--accent-border); box-shadow: 0 0 0 3px
   font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 @media (max-width: 850px) {
-  .kpi-row { grid-template-columns: repeat(3, minmax(0, 1fr)) minmax(0, 1.45fr); gap: 8px; }
+  .kpi-row { grid-template-columns: repeat(3, minmax(0, 1fr)) minmax(0, 1.3fr); gap: 8px; }
   .kpi-row > .kpi-card:not(.card-expanded) { padding-inline: 10px; }
 }
 .kpi-sub { font-size: 11.5px; line-height: 17px; margin-top: 5px; color: var(--faint); }
@@ -464,6 +464,8 @@ section.drop-target { outline: 1.5px dashed var(--accent); outline-offset: 4px; 
 .legend { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 12px; color: var(--dim); margin-bottom: 8px; }
 .legend .item { display: inline-flex; align-items: center; gap: 7px; }
 .legend .swatch { width: 10px; height: 10px; border-radius: 3px; flex-shrink: 0; }
+.legend .reference-swatch { flex: none; }
+.legend .reference-outside { color: var(--faint); font-size: 11px; }
 
 .pie-wrap { display: flex; align-items: center; flex-wrap: wrap; gap: 16px; }
 .pie-legend { flex: 1; min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 5px; }
@@ -513,7 +515,7 @@ td b { font-weight: 600; }
 /* --- 套餐配额卡片（全量窗口紧凑版 + 看板版） --- */
 .quota-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
 
-/* 套餐配额标题行与 token 额度拨动开关（百分比 ↔ 已用/≈总） */
+/* 套餐配额标题行与 token 额度拨动开关 */
 .quotas-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 8px; }
 .quotas-head h2 { margin: 0; }
 .qtoken-switch {
@@ -563,9 +565,10 @@ td b { font-weight: 600; }
 }
 .qrow .pct {
   color: var(--text); font-weight: 600; font-family: var(--font-num);
-  font-variant-numeric: tabular-nums; white-space: nowrap;
+  font-variant-numeric: tabular-nums; text-align: right;
 }
-.qrow .reset { color: var(--faint); font-weight: 400; }
+.qrow .qtoken-amount { white-space: pre; }
+.qrow .reset { color: var(--faint); font-weight: 400; white-space: nowrap; }
 .qrow .usage { color: var(--accent-text); font-weight: 600; }
 .qmembership {
   margin: 0 0 9px; padding: 5px 10px; border-radius: var(--r-sm); background: var(--inset);

@@ -3,7 +3,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import {
-  abbrev, fmtTokens, bindChartClickTooltip, bindChartTooltip, esc, fmt, fmtPct, niceMax, tipRow, tipTitle,
+  abbrev, fmtTokens, bindChartClickTooltip, bindChartTooltip, esc, fmt, fmtPct, groupedBarsScale, niceMax, tipRow, tipTitle,
 } from "../utils.js";
 import { t } from "../i18n.js";
 
@@ -209,38 +209,58 @@ export function StackedBars({ labels, series, columnTip, className = "", zoomabl
 
 /** 分组并排柱状图：与 StackedBars 同风格（坐标轴/网格/x 标签/悬浮提示/
  *  滚轮缩放一致），每列内多序列并排——周窗口统计（7d 周量 vs 5h 峰值）
- *  等非可加场景。refLines 用不同颜色标出同账号的各窗口校准值。 */
+ *  等非可加场景。Y 轴只跟随可见柱，超出图框的额度在图例里列明。 */
 export function GroupedBars({ labels, series, columnTip, className = "", zoomable = false, refLines = [] }) {
   const ref = useRef(null);
   const total = labels ? labels.length : 0;
-  const zoomCount = useXAxisZoom(ref, zoomable, total);
+  const hasUsage = total > 0 && series.some((item) => item.data.some((value) => value > 0));
+  const zoomCount = useXAxisZoom(ref, zoomable && hasUsage, total);
   const from = zoomCount ? Math.max(0, total - zoomCount) : 0;
-  const vLabels = labels ? labels.slice(from) : labels;
+  const vLabels = labels?.slice(from) || [];
   const vSeries = series.map((item) => ({ ...item, data: item.data.slice(from) }));
   const vTip = (i, peak) => columnTip(i + from, peak);
-  const dataKey = JSON.stringify([vLabels, vSeries.map((item) => [item.color, item.data]), refLines]);
+  const { maxVal } = groupedBarsScale(vSeries);
+  const validLines = refLines.filter((line) => Number.isFinite(line.value) && line.value > 0);
+  const inRange = validLines.filter((line) => line.value <= maxVal);
+  const dataKey = JSON.stringify([vLabels, vSeries.map((item) => [item.label, item.color, item.data]), inRange]);
   useChartBuild(ref, (container) => {
-    if (!vLabels) return;
-    buildGroupedBars(container, vLabels, vSeries, vTip, refLines);
-  }, [dataKey]);
-  useEffect(() => bindChartClickTooltip(ref), []);
-  return <div ref={ref} className={`chart${zoomable ? " chart-zoomable" : ""} ${className}`} />;
+    if (hasUsage) buildGroupedBars(container, vLabels, vSeries, vTip, maxVal, inRange);
+  }, [hasUsage, dataKey]);
+  useEffect(() => bindChartClickTooltip(ref), [hasUsage]);
+  return <>
+    <div className="legend">
+      {series.map((item) => <span className="item" key={item.label}>
+        <span className="swatch" style={{ background: item.color }} />{item.label}
+      </span>)}
+      {validLines.map((line) => <span className="item" key={line.label} title={line.hint}>
+        <svg aria-hidden="true" className="reference-swatch" width="20" height="8">
+          <line x1="0" x2="20" y1="4" y2="4" stroke={line.color} strokeWidth="1.5" strokeDasharray={line.dash} />
+        </svg>
+        {line.summary}
+        {hasUsage && line.value > maxVal
+          ? <span className="reference-outside">{t("dash.quotaWeeklyOutsideAxis")}</span> : null}
+      </span>)}
+    </div>
+    {hasUsage ? <div ref={ref} className={`chart${zoomable ? " chart-zoomable" : ""} ${className}`} />
+      : <div className="table-hint">{t("state.noData")}</div>}
+  </>;
 }
 
-function buildGroupedBars(container, labels, series, columnTip, refLines) {
+function buildGroupedBars(container, labels, series, columnTip, maxVal, refLines) {
   container.textContent = "";
   const width = Math.max(container.clientWidth || 0, 240);
   const height = Math.max(container.clientHeight || 0, 160);
-  const margin = { top: 10, right: 10, bottom: 20, left: 52 };
+  const margin = { top: 10, right: refLines.length ? 86 : 10, bottom: 20, left: 52 };
   const innerW = width - margin.left - margin.right;
   const innerH = height - margin.top - margin.bottom;
+  const plotRight = width - margin.right;
+  const plotBottom = height - margin.bottom;
   const peaks = labels.map((_, i) => series.reduce((max, item) => Math.max(max, item.data[i] || 0), 0));
-  // 参考线参与上限计算，保证虚线始终在图内
-  const maxVal = niceMax(Math.max(1, ...peaks, ...refLines.map((line) => line.value)));
   const svg = svgEl("svg", { width, height });
 
-  for (let tick = 0; tick <= 4; tick++) {
-    const y = margin.top + innerH - (innerH * tick) / 4;
+  const ticks = Math.min(4, Math.floor(maxVal));
+  for (let tick = 0; tick <= ticks; tick++) {
+    const y = plotBottom - (innerH * tick) / ticks;
     svgEl("line", {
       x1: margin.left, x2: margin.left + innerW, y1: y, y2: y,
       stroke: "var(--track)", "stroke-width": 1,
@@ -250,7 +270,7 @@ function buildGroupedBars(container, labels, series, columnTip, refLines) {
         x: margin.left - 8, y: y + 3, "text-anchor": "end",
         "font-size": 10.5, fill: "var(--faint)",
       }, svg);
-      text.textContent = abbrev((maxVal * tick) / 4);
+      text.textContent = abbrev((maxVal * tick) / ticks);
     }
   }
 
@@ -285,14 +305,25 @@ function buildGroupedBars(container, labels, series, columnTip, refLines) {
     }, svg);
     hit.dataset.tip = columnTip(i, peaks[i]);
   });
-  for (const refLine of refLines) {
-    if (!(refLine.value > 0 && refLine.value <= maxVal)) continue;
-    const y = margin.top + innerH - (refLine.value / maxVal) * innerH;
-    const line = svgEl("line", {
-      x1: margin.left, x2: margin.left + innerW, y1: y, y2: y,
-      stroke: refLine.color, "stroke-width": 1.5, "stroke-dasharray": "5 4",
-    }, svg);
-    svgEl("title", {}, line).textContent = `${refLine.label}\n${refLine.hint || ""}`;
+  // 同高度的 5h / 7d 额度保留真实线位，只错开右侧短标签。
+  const labelGap = 14;
+  const anchors = refLines.map((line) => ({ line, y: plotBottom - (line.value / maxVal) * innerH }))
+    .sort((a, b) => a.y - b.y);
+  anchors.forEach((anchor, index) => {
+    anchor.labelY = Math.max(anchor.y, index > 0 ? anchors[index - 1].labelY + labelGap : margin.top + 5);
+  });
+  for (let i = anchors.length - 1; i >= 0; i--) {
+    anchors[i].labelY = Math.min(anchors[i].labelY, i === anchors.length - 1 ? plotBottom - 5 : anchors[i + 1].labelY - labelGap);
+  }
+  for (const { line, y, labelY } of anchors) {
+    const group = svgEl("g", { class: "chart-reference-line" }, svg);
+    svgEl("title", {}, group).textContent = `${line.summary}\n${line.hint || ""}`;
+    svgEl("line", {
+      x1: margin.left, x2: plotRight, y1: y, y2: y,
+      stroke: line.color, "stroke-width": 1.5, "stroke-dasharray": line.dash,
+    }, group);
+    svgEl("line", { x1: plotRight, x2: plotRight + 4, y1: y, y2: labelY, stroke: line.color }, group);
+    svgEl("text", { x: plotRight + 7, y: labelY + 3, fill: line.color, "font-size": 10.5 }, group).textContent = line.label;
   }
   container.appendChild(svg);
 }

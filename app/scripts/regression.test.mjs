@@ -4,8 +4,10 @@ import { test } from "node:test";
 import { installTarget, installScope, installConflict } from "../electron/installTarget.js";
 import { resetExpiries } from "../src/resetExpiries.js";
 import {
+  compactQuotaEstimateCache, mergeQuotaEstimate, quotaAmountText,
   quotaEstimateMeta, quotaEstimateRequest, quotaEstimateResult, quotaEstimateStoreKey, quotaEstimateView,
 } from "../src/quotaEstimate.js";
+import { groupedBarsScale } from "../src/utils.js";
 
 const { zcodeCandidatePaths } = createRequire(import.meta.url)("../electron/zcodeLauncher.js");
 
@@ -114,6 +116,63 @@ test("已估容量不随同套餐下一次快照闪回百分比，旧用量不�
   assert.equal(view.pending, true);
   assert.equal(view.tokens, null);
   assert.equal(view.estimatedUsed, 210e6);
+  assert.equal(quotaAmountText(view), "≈ 210.00M/  3.00B");
+});
+
+test("月用量在拉取和低覆盖期间沿用同一周期的老观测，重置或更换来源后不串用", () => {
+  const account = { ...codex(), provider: "Kimi Code", plan: "Andante" };
+  const monthly = { window_seconds: 2592000, reset_after_seconds: 864000, used_percent: 85.2 };
+  const first = quotaEstimateRequest(account, monthly, "work");
+  const observed = quotaEstimateResult(first, { tokens: 6.9e9, coverageKey: "local" });
+  const entries = { [first.storeKey]: observed };
+  assert.equal(quotaAmountText(quotaEstimateView(entries, account, monthly, "work")), "≈ 6.90B");
+  const later = { ...account, fetched_at: "2026-11-25T00:01:00Z" };
+  const nextWindow = { ...monthly, reset_after_seconds: monthly.reset_after_seconds - 60 };
+  const next = quotaEstimateRequest(later, nextWindow, "work");
+  const pending = quotaEstimateView(entries, later, nextWindow, "work");
+  assert.equal(pending.tokens, null);
+  assert.equal(quotaAmountText(pending), "≈ 6.90B");
+  const partial = quotaEstimateResult(next, { tokens: 1e6, coverageComplete: false, coverageKey: "local" });
+  const retained = mergeQuotaEstimate(observed, partial);
+  assert.equal(retained.observed.tokens, 6.9e9);
+  assert.equal(quotaAmountText(quotaEstimateView({ [first.storeKey]: retained }, later, nextWindow, "work")), "≈ 6.90B");
+  const fresh = quotaEstimateResult(next, { tokens: 7.1e9, coverageKey: "local" });
+  assert.equal(mergeQuotaEstimate(retained, fresh).observed.tokens, 7.1e9);
+  assert.equal(mergeQuotaEstimate(fresh, observed), fresh, "迟到的旧数据不能覆盖新样本");
+  assert.equal(quotaAmountText(quotaEstimateView(entries, later, { ...monthly, reset_after_seconds: 2592000 }, "work")), "");
+  assert.equal(mergeQuotaEstimate(observed, { ...partial, coverageKey: "remote" }).observed.tokens, 1e6);
+});
+
+test("校准暂无结果时保留容量，可跨应用重启回显，不为新套餐构造估算", () => {
+  const account = codex();
+  const query = quotaEstimateRequest(account, weeklyWindow(), "work");
+  const calibrated = quotaEstimateResult(query, { tokens: 190e6, estimate: capacity(2.83e9) });
+  const later = { ...account, fetched_at: "2026-11-25T00:01:00Z" };
+  const window = weeklyWindow(14, 548077);
+  const next = quotaEstimateRequest(later, window, "work");
+  const empty = quotaEstimateResult(next, { tokens: 0, estimate: null });
+  const retained = mergeQuotaEstimate(calibrated, empty);
+  assert.equal(retained.capacity.total, 2.83e9);
+  const scopes = { local: { [query.storeKey]: retained }, aggregate: {} };
+  const persisted = JSON.parse(JSON.stringify(compactQuotaEstimateCache(scopes, next.at)));
+  assert.equal(quotaAmountText(quotaEstimateView(persisted.local, later, window, "work")), "≈ 396.20M/  2.83B");
+  assert.equal(quotaAmountText(quotaEstimateView(persisted.local, codex("plus"), window, "work")), "");
+  const expired = compactQuotaEstimateCache(scopes, next.at + 91 * 86400);
+  assert.equal(Object.keys(expired).length, 0);
+  const replaced = quotaEstimateResult(next, { tokens: 200e6, estimate: capacity(3e9) });
+  assert.equal(mergeQuotaEstimate(retained, replaced).capacity.total, 3e9);
+});
+
+test("周窗口 Y 轴按可见柱的峰值定标，不使用远高于柱子的额度", () => {
+  const series = [{ data: [19e6, 39e6, 28e6] }, { data: [3e6, 11e6, 6e6] }];
+  // 即使当前套餐估算额度是 2.83B，39M 依然要占图高的大部分。
+  const full = groupedBarsScale(series);
+  assert.equal(full.peak, 39e6);
+  assert.ok(full.peak / full.maxVal > 0.8);
+  assert.ok(full.maxVal > full.peak && full.maxVal < 50e6);
+  const visible = groupedBarsScale(series.map((item) => ({ data: item.data.slice(-1) })));
+  assert.equal(visible.peak, 28e6);
+  assert.ok(visible.maxVal < full.maxVal);
 });
 
 test("5h、7d、套餐、账号及 Kimi 份额口径互不串用", () => {
