@@ -1369,6 +1369,22 @@ td b { font-weight: 600; }
   padding: 1px 8px; border-radius: var(--r-pill);
 }
 .qcard-head .qver.upgrade:hover { background: rgba(251, 191, 36, 0.10); }
+.qcard-head-summary { flex-wrap: nowrap; }
+.qcard-head-summary :is(.qname, .qver, .plan, .stale-tag, .qver-status-text, .agent-account-apply) {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis;
+}
+.qcard-head-summary .plan { flex-shrink: 1; }
+.qcard-head-summary .agent-account-control { flex-shrink: 3; }
+.qcard-head-summary .agent-account-control:empty { display: none; }
+.qcard-head-summary .agent-account-control:has(.agent-account-apply) { min-width: 72px; }
+.qcard-head-summary .agent-account-picker { flex-shrink: 2; min-width: 22px; }
+.qcard-head-summary .agent-account-trigger { min-width: 0; }
+.qcard-head-summary .agent-account-apply { display: block; }
+.qcard-head-summary .qver-status {
+  display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0;
+  color: var(--accent-text); font-family: inherit;
+}
+.qcard-head-summary .qver-status .spin-dot { flex: none; }
 
 /* --- 顶层错误边界（main.jsx 渲染异常兜底） --- */
 .error-boundary {

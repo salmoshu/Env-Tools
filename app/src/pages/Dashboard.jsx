@@ -360,6 +360,8 @@ function QuotaCard({ account, versions, onUpgrade, upgrading, providerKey, accou
     : "";
   const info = versions[account.provider] || {};
   const newer = info.current && info.latest && isNewerVersion(info.latest, info.current);
+  const isUpgrading = upgrading?.targets.includes(account.provider);
+  const upgradeHint = t("upgrade.runningBadge");
   const isGlm = account.provider === "GLM";
   const shownWindows = account.windows || [];
   const stats = Array.isArray(account.stats) && account.stats.length > 0 ? account.stats : null;
@@ -376,10 +378,15 @@ function QuotaCard({ account, versions, onUpgrade, upgrading, providerKey, accou
   return (
     <>
     <div className="qcard" data-provider-key={providerKey || undefined}>
-      <div className="qcard-head">
+      <div className="qcard-head qcard-head-summary">
         <BrandIcon of={account.provider} size={16} />
-        <span className="qname">{account.provider}</span>
-        {newer && onUpgrade ? (
+        <span className="qname" title={account.provider}>{account.provider}</span>
+        {isUpgrading ? (
+          <span className="qver qver-status" role="status" title={upgradeHint}>
+            <span className="spin-dot" aria-hidden="true" />
+            <span className="qver-status-text">{upgradeHint}</span>
+          </span>
+        ) : newer && onUpgrade ? (
           <span
             className="qver upgrade"
             role="button"
@@ -391,17 +398,14 @@ function QuotaCard({ account, versions, onUpgrade, upgrading, providerKey, accou
             v{info.current} <span className="new">→ {info.latest}</span>
           </span>
         ) : newer ? (
-          <span className="qver">v{info.current} <span className="new">→ {info.latest}</span></span>
+          <span className="qver" title={`v${info.current} → ${info.latest}`}>v{info.current} <span className="new">→ {info.latest}</span></span>
         ) : info.current ? (
-          <span className="qver">v{info.current}</span>
+          <span className="qver" title={`v${info.current}`}>v{info.current}</span>
         ) : null}
         <AgentAccountControl provider={providerKey} state={accountState} />
-        <span className="plan">{account.plan || "unknown"}</span>
+        <span className="plan" title={account.plan || "unknown"}>{account.plan || "unknown"}</span>
         {account.available === false ? (
           <span className="stale-tag" title={t("dash.dsUnavailableHint")}>{t("dash.dsUnavailable")}</span>
-        ) : null}
-        {upgrading && Array.isArray(upgrading.targets) && upgrading.targets.includes(account.provider) ? (
-          <span className="upgrading-badge"><span className="spin-dot" />{t("upgrade.runningBadge")}</span>
         ) : null}
         {account.stale ? (
           <span className="stale-tag" title={t("dash.quotaStaleHint")}>{t("dash.quotaStale")}</span>
