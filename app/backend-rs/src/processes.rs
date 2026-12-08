@@ -2034,6 +2034,22 @@ mod tests {
         copy: std::path::PathBuf,
     }
 
+    fn spawn_sleeper(cmd: &mut std::process::Command) -> std::io::Result<std::process::Child> {
+        // A concurrent fork can briefly inherit the copy's writable
+        // descriptor before exec closes it, causing ETXTBSY on Linux.
+        let retry_until = Instant::now() + Duration::from_secs(3);
+        loop {
+            match cmd.spawn() {
+                Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && Instant::now() < retry_until =>
+                {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                result => return result,
+            }
+        }
+    }
+
     impl Sleeper {
         fn start(tag: &str) -> Sleeper {
             let me = std::env::current_exe().unwrap();
@@ -2051,7 +2067,10 @@ mod tests {
                 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
                 cmd.creation_flags(CREATE_NO_WINDOW);
             }
-            let child = cmd.spawn().unwrap();
+            let child = spawn_sleeper(&mut cmd).unwrap_or_else(|err| {
+                let _ = std::fs::remove_file(&copy);
+                panic!("could not start the test sleeper {}: {err}", copy.display());
+            });
             let s = Sleeper { child, copy };
             // Wait until the system lists it.
             let started = Instant::now();
@@ -2093,6 +2112,26 @@ mod tests {
         if std::env::var("JHARU_TEST_SLEEPER").is_ok() {
             std::thread::sleep(Duration::from_secs(120));
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sleeper_launch_recovers_from_a_temporarily_busy_executable() {
+        let copy = std::env::temp_dir().join(format!("jharu-test-sleeper-busy-{}.exe", std::process::id()));
+        std::fs::copy(std::env::current_exe().unwrap(), &copy).unwrap();
+        let writer = std::fs::OpenOptions::new().write(true).open(&copy).unwrap();
+        let mut cmd = std::process::Command::new(&copy);
+        cmd.arg("--list").stdout(std::process::Stdio::null());
+        let first = cmd.spawn().and_then(|mut child| child.wait());
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            drop(writer);
+        });
+        let result = spawn_sleeper(&mut cmd).and_then(|mut child| child.wait());
+        release.join().unwrap();
+        std::fs::remove_file(&copy).unwrap();
+        assert_eq!(first.unwrap_err().kind(), std::io::ErrorKind::ExecutableFileBusy);
+        assert!(result.unwrap().success());
     }
 
     #[test]
