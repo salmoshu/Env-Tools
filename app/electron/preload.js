@@ -39,6 +39,7 @@ contextBridge.exposeInMainWorld("api", {
   openExternal: (url) => ipcRenderer.invoke("open-external", url),
   diskScan: (path, top, depth) => ipcRenderer.invoke("disk-scan", path, top, depth),
   getAnalyticsRolling: (agent, seconds, target, opts) => ipcRenderer.invoke("get-analytics-rolling", agent, seconds, target, opts),
+  getQuotaWeekly: (target, provider, account, weekStart) => ipcRenderer.invoke("get-quota-weekly", target, provider, account, weekStart),
   getBackendStatus: () => ipcRenderer.invoke("get-backend-status"),
   listTargets: () => ipcRenderer.invoke("list-targets"),
   connectTarget: (targetId) => ipcRenderer.invoke("connect-target", targetId),

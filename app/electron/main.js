@@ -1145,6 +1145,26 @@ ipcMain.handle("get-analytics-rolling", async (_event, agent, seconds, targetId,
   }
 });
 
+ipcMain.handle("get-quota-weekly", async (_event, targetId, provider, accountId, weekStart) => {
+  const target = targetId || "local";
+  const query = new URLSearchParams({ agent: provider, account_id: accountId, scope: target, week_start: weekStart });
+  const endpoint = `/api/quota/history/weekly?${query}`;
+  try {
+    if (target.startsWith("ssh:")) {
+      const remote = await resolveTargetAgent(target);
+      if (!remote) return { ok: false };
+      const response = await fetchWithTimeout(`${remote.base}${endpoint}`, {
+        headers: remote.headers, timeoutMs: SETTINGS_TIMEOUT_MS,
+      });
+      if (!response.ok) return { ok: false, unsupported: response.status === 404 };
+      return await response.json();
+    }
+    return await backendFetch(endpoint, SETTINGS_TIMEOUT_MS);
+  } catch {
+    return { ok: false };
+  }
+});
+
 ipcMain.handle("get-live-rate", async (_event, agent, targetId, expanded) => {
   const target = targetId || "local";
   let query = `?agent=${encodeURIComponent(agent || "all")}&active=${expanded ? "1" : "0"}`;

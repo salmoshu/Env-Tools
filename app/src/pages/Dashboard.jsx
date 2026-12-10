@@ -5,8 +5,8 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  AGENT_COLORS, AGENT_LABELS, abbrev, abbrev2, fmtTokens, activateOnKeys, fmt, fmtPct, fmtReset, fmtSpan, fmtTimestamp,
-  isNewerVersion, levelClass, sortByDisplayOrder, timeFractionOf,
+  AGENT_COLORS, AGENT_LABELS, abbrev, abbrev2, esc, fmtTokens, activateOnKeys, fmt, fmtPct, fmtReset, fmtSpan, fmtTimestamp,
+  isNewerVersion, levelClass, sortByDisplayOrder, timeFractionOf, tipRow, tipTitle,
 } from "../utils.js";
 import {
   CalendarHeatmap, GroupedBars, DonutChart, LineChart, MODEL_PALETTE,
@@ -256,62 +256,62 @@ function quotaCapacityHint(capacity) {
 
 const QUOTA_WEEKLY_PROVIDER_KEY = "ai-usage-monitor.quota-weekly-provider";
 
-function QuotaWeeklyCard({ target, weekStart, accounts, estimates, visible }) {
-  const [weeklyAnalytics, setWeeklyAnalytics] = useState(null);
+function QuotaWeeklyCard({ target, weekStart, accounts, visible }) {
+  const [snapshot, setSnapshot] = useState(null);
   const [provider, setProvider] = useState(() => {
     try {
       const saved = localStorage.getItem(QUOTA_WEEKLY_PROVIDER_KEY);
       return ["kimi", "codex", "glm"].includes(saved) ? saved : "kimi";
     } catch { return "kimi"; }
   });
+  const providerName = { kimi: "Kimi Code", codex: "OpenAI Codex", glm: "GLM" }[provider];
+  const account = accounts.find((item) => item.provider === providerName);
+  const accountId = account ? agentAccountId(account) : null;
+  const queryKey = accountId ? JSON.stringify([target, provider, accountId, weekStart]) : null;
   useEffect(() => {
-    if (!visible) return;
+    if (!visible || !queryKey) return;
     let cancelled = false;
     let pending = false;
     const refresh = async () => {
-      if (pending) return;
+      if (pending || cancelled) return;
       pending = true;
+      let result;
       try {
-        const result = await window.api.getAnalytics(90, "all", target);
-        if (!cancelled && result?.ok) setWeeklyAnalytics({ target, data: result.analytics });
+        result = window.api.getQuotaWeekly
+          ? await window.api.getQuotaWeekly(target, provider, accountId, weekStart)
+          : { ok: false, unsupported: true };
       } catch {} finally { pending = false; }
+      if (cancelled) return;
+      if (result?.ok && Array.isArray(result.weeks)) {
+        setSnapshot({ key: queryKey, weeks: result.weeks });
+      } else if (result?.unsupported) {
+        setSnapshot({ key: queryKey, unsupported: true });
+      } else {
+        // Keep the last good history only for this exact account and source.
+        setSnapshot((previous) =>
+          previous?.key === queryKey && previous.weeks ? previous : { key: queryKey, failed: true });
+      }
     };
     refresh();
     const timer = setInterval(refresh, ANALYTICS_REFRESH_MS);
     const off = window.api.onAnalyticsInvalidated(refresh);
     return () => { cancelled = true; clearInterval(timer); off?.(); };
-  }, [target, weekStart, visible]);
-  const providerName = { kimi: "Kimi Code", codex: "OpenAI Codex", glm: "GLM" }[provider];
-  const account = accounts.find((item) => item.provider === providerName);
-  const accountId = account ? agentAccountId(account) : null;
-  const snapshot = weeklyAnalytics?.target === target ? weeklyAnalytics.data : null;
-  const weekly = snapshot?.weekly_quota;
-  const perAccount = Boolean(account && (snapshot?.weekly_quota_account_scoped || weekly?.some((row) => row.providers?.[provider]?.accounts)));
-  const windows = account?.windows || [];
-  const window5h = windows.find((w) => Math.abs(w.window_seconds - 18000) <= 600);
-  const window7d = windows.find((w) => Math.abs(w.window_seconds - 604800) <= 600);
-  const show5h = !account || !windows.length || Boolean(window5h);
-  const limit = (w) => account && perAccount && w
-    ? quotaEstimateView(estimates, account, w, accountId)?.capacity : null;
-  const referenceLines = [
-    [limit(window7d), "dash.quotaWeekly7dLimit", "var(--c-input)", "6 3"],
-    [limit(window5h), "dash.quotaWeekly5hLimit", "var(--c-output)", "3 3"],
-  ].flatMap(([cap, labelKey, color, dash]) => cap ? [{
-    value: cap.total, color, dash, label: t(labelKey), summary: `${t(labelKey)} ≈ ${abbrev2(cap.total)}`,
-    hint: quotaCapacityHint(cap),
-  }] : []);
-  const weeks = useMemo(() => {
-    if (!Array.isArray(weekly)) return [];
-    return weekly
-      .map((row) => {
-        const group = row.providers?.[provider];
-        const stats = perAccount ? group?.accounts?.[accountId] : group;
-        return { start: row.start, end: row.end, days: row.days, total: stats?.total || 0, peak5h: stats?.peak5h || 0 };
-      });
-  }, [weekly, perAccount, accountId, provider]);
-  if (!weekly) return null;
-  const series = [{ label: t("dash.quotaWeekly7d"), color: "var(--c-input)", data: weeks.map((w) => w.total) }];
-  if (show5h) series.push({ label: t("dash.quotaWeekly5h"), color: "var(--c-output)", data: weeks.map((w) => w.peak5h) });
+  }, [target, provider, accountId, weekStart, queryKey, visible]);
+  const currentSnapshot = snapshot?.key === queryKey ? snapshot : null;
+  const weeks = currentSnapshot?.weeks || [];
+  const series = [
+    ["seven_day", "dash.quotaWeekly7d", "var(--c-input)"],
+    ["five_hour", "dash.quotaWeekly5h", "var(--c-output)"],
+  ].map(([field, labelKey, color]) => ({
+    field, label: t(labelKey), color, data: weeks.map((week) => {
+      const total = week[field]?.total;
+      return Number.isFinite(total) && total > 0 ? total : null;
+    }),
+  })).filter((item) => item.data.some((value) => value !== null));
+  const emptyMessage = !account ? "dash.quotaWeeklyNoAccount"
+    : !currentSnapshot ? "state.loading"
+      : currentSnapshot.unsupported ? "dash.quotaWeeklyUnsupported"
+        : currentSnapshot.failed ? "dash.quotaWeeklyFailed" : "dash.quotaWeeklyNoEstimate";
   const mmdd = (date) => date.slice(5);
   return (
     <section className="card quota-weeks">
@@ -331,25 +331,31 @@ function QuotaWeeklyCard({ target, weekStart, accounts, estimates, visible }) {
         </div>
       </div>
       <div className="table-hint" style={{ marginBottom: 6 }}>{t("dash.quotaWeeklyHint")}</div>
-      {perAccount
-        ? <div className="table-hint">{t("dash.quotaWeeklyAccount").replace("{account}", account.account_label || account.label || accountId)}</div>
-        : <div className="table-hint">{t("dash.quotaWeeklyCombined")}</div>}
-      <GroupedBars
+      {account ? <div className="table-hint">{t("dash.quotaWeeklyAccount").replace("{account}", account.account_label || account.label || accountId)}</div> : null}
+      {series.length ? <GroupedBars
+        key={queryKey}
         className="tall"
         zoomable
         labels={weeks.map((w) => mmdd(w.start))}
         series={series}
-        refLines={referenceLines}
         columnTip={(i) => {
-          const w = weeks[i] || {};
-          const range = `${mmdd(w.start || "")}–${mmdd(w.end || "")}`;
-          const current = snapshot?.date_range?.[1] === w.end ? ` · ${t("dash.quotaWeekCurrent")}`
-            : w.days < 7 ? ` · ${t("dash.quotaWeekPartial")}` : "";
-          return `<b>${range}${current}</b>` +
-            `<div class="tt-row"><span class="swatch" style="background:var(--c-input)"></span>${t("dash.quotaWeekly7d")}<span class="tt-val">${fmtTokens(w.total || 0)}</span></div>` +
-            (show5h ? `<div class="tt-row"><span class="swatch" style="background:var(--c-output)"></span>${t("dash.quotaWeekly5h")}<span class="tt-val">${fmtTokens(w.peak5h || 0)}</span></div>` : "");
+          const week = weeks[i];
+          const range = `${mmdd(week.start)}–${mmdd(week.end)}`;
+          const current = week.current ? ` · ${t("dash.quotaWeekCurrent")}` : "";
+          const details = series.map(({ field, label, color, data }) => {
+            const capacity = week[field];
+            if (data[i] === null) return tipRow(label, "—", color);
+            const sampledAt = Number.isFinite(capacity.as_of) && capacity.as_of > 0
+              ? t("dash.quotaWeeklySampledAt").replace("{time}", fmtTimestamp(capacity.as_of))
+              : "";
+            return tipRow(label, `≈ ${fmtTokens(data[i])}`, color) +
+              `<div>${quotaCapacityHint(capacity).split("\n").map(esc).join("<br>")}</div>` +
+              (sampledAt ? `<div>${esc(sampledAt)}</div>` : "");
+          }).join("");
+          return tipTitle(range + current) +
+            (week.plan ? tipRow(t("dash.quotaWeeklyPlan"), week.plan) : "") + details;
         }}
-      />
+      /> : <div className="table-hint">{t(emptyMessage)}</div>}
     </section>
   );
 }
@@ -1648,7 +1654,7 @@ export default function Dashboard({ lastPayload, refreshing, onRefresh, visible 
       </section>
 
       <QuotaWeeklyCard target={target} weekStart={weekStart} accounts={calibrationAccounts}
-        estimates={quotaEstimates} visible={visible && view === "overview"} />
+        visible={visible && view === "overview"} />
       </div>
 
       <div className="dashboard-cards">

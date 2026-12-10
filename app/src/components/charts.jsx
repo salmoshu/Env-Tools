@@ -208,7 +208,7 @@ export function StackedBars({ labels, series, columnTip, className = "", zoomabl
 }
 
 /** 分组并排柱状图：与 StackedBars 同风格（坐标轴/网格/x 标签/悬浮提示/
- *  滚轮缩放一致），每列内多序列并排——周窗口统计（7d 周量 vs 5h 峰值）
+ *  滚轮缩放一致），每列内多序列并排——周额度预估（7d vs 5h 上限）
  *  等非可加场景。Y 轴只跟随可见柱，超出图框的额度在图例里列明。 */
 export function GroupedBars({ labels, series, columnTip, className = "", zoomable = false, refLines = [] }) {
   const ref = useRef(null);
@@ -218,13 +218,14 @@ export function GroupedBars({ labels, series, columnTip, className = "", zoomabl
   const from = zoomCount ? Math.max(0, total - zoomCount) : 0;
   const vLabels = labels?.slice(from) || [];
   const vSeries = series.map((item) => ({ ...item, data: item.data.slice(from) }));
-  const vTip = (i, peak) => columnTip(i + from, peak);
+  const vTips = vLabels.map((_, i) => columnTip(i + from,
+    vSeries.reduce((max, item) => Math.max(max, item.data[i] || 0), 0)));
   const { maxVal } = groupedBarsScale(vSeries);
   const validLines = refLines.filter((line) => Number.isFinite(line.value) && line.value > 0);
   const inRange = validLines.filter((line) => line.value <= maxVal);
-  const dataKey = JSON.stringify([vLabels, vSeries.map((item) => [item.label, item.color, item.data]), inRange]);
+  const dataKey = JSON.stringify([vLabels, vSeries.map((item) => [item.label, item.color, item.data]), vTips, inRange]);
   useChartBuild(ref, (container) => {
-    if (hasUsage) buildGroupedBars(container, vLabels, vSeries, vTip, maxVal, inRange);
+    if (hasUsage) buildGroupedBars(container, vLabels, vSeries, vTips, maxVal, inRange);
   }, [hasUsage, dataKey]);
   useEffect(() => bindChartClickTooltip(ref), [hasUsage]);
   return <>
@@ -246,7 +247,7 @@ export function GroupedBars({ labels, series, columnTip, className = "", zoomabl
   </>;
 }
 
-function buildGroupedBars(container, labels, series, columnTip, maxVal, refLines) {
+function buildGroupedBars(container, labels, series, columnTips, maxVal, refLines) {
   container.textContent = "";
   const width = Math.max(container.clientWidth || 0, 240);
   const height = Math.max(container.clientHeight || 0, 160);
@@ -255,7 +256,6 @@ function buildGroupedBars(container, labels, series, columnTip, maxVal, refLines
   const innerH = height - margin.top - margin.bottom;
   const plotRight = width - margin.right;
   const plotBottom = height - margin.bottom;
-  const peaks = labels.map((_, i) => series.reduce((max, item) => Math.max(max, item.data[i] || 0), 0));
   const svg = svgEl("svg", { width, height });
 
   const ticks = Math.min(4, Math.floor(maxVal));
@@ -303,7 +303,7 @@ function buildGroupedBars(container, labels, series, columnTip, maxVal, refLines
       x: margin.left + slot * i, y: margin.top, width: slot, height: innerH,
       fill: "transparent",
     }, svg);
-    hit.dataset.tip = columnTip(i, peaks[i]);
+    hit.dataset.tip = columnTips[i];
   });
   // 同高度的 5h / 7d 额度保留真实线位，只错开右侧短标签。
   const labelGap = 14;

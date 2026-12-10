@@ -4,6 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use chrono::{DateTime, Days, Local, NaiveDate, Datelike};
 use std::io::Write;
 use std::path::Path;
 use std::sync::Mutex;
@@ -174,6 +175,16 @@ struct Estimate {
     as_of: i64,
     method: &'static str,
     confidence: &'static str,
+}
+
+#[derive(Serialize)]
+struct WeeklyEstimate {
+    start: String,
+    end: String,
+    current: bool,
+    plan: String,
+    five_hour: Option<Estimate>,
+    seven_day: Option<Estimate>,
 }
 
 fn quantile(mut values: Vec<f64>, q: f64) -> f64 {
@@ -348,7 +359,7 @@ fn calibrate(rows: &[&Row]) -> (Option<Estimate>, Vec<f64>) {
     }), windows.iter().rev().map(|candidate| candidate.total).collect())
 }
 
-fn evaluate_rows(current: &Row, history: &[Row]) -> (Value, String) {
+fn calibration_points<'a>(current: &Row, history: &'a [Row]) -> (Option<&'a Row>, Vec<&'a Row>) {
     let mut sorted: Vec<_> = history.iter()
         .filter(|row| row.valid() && (row.ts < current.ts || !current.complete && row.ts == current.ts)
             && row.ts >= current.ts - MAX_SAMPLE_AGE && row.same_measurement(current))
@@ -370,6 +381,11 @@ fn evaluate_rows(current: &Row, history: &[Row]) -> (Value, String) {
             prior = Some(*row);
         }
     }
+    (previous, points)
+}
+
+fn evaluate_rows(current: &Row, history: &[Row]) -> (Value, String) {
+    let (previous, mut points) = calibration_points(current, history);
     let mut change = previous.map_or("", |row| discontinuity(row, current)).to_string();
     if !current.complete || !current.valid() {
         change.clear();
@@ -422,6 +438,73 @@ pub fn evaluate(path: &Path, observation: &Observation<'_>) -> Value {
     evaluate_rows(&observation.row(), &read(path)).0
 }
 
+fn calendar_week_start(date: NaiveDate, sunday: bool) -> NaiveDate {
+    let weekday = date.weekday();
+    let offset = if sunday { weekday.num_days_from_sunday() } else { weekday.num_days_from_monday() };
+    date - Days::new(u64::from(offset))
+}
+
+fn weekly_estimates(
+    history: &[Row],
+    provider: &str,
+    account: &str,
+    scope: &str,
+    sunday: bool,
+    now: DateTime<Local>,
+) -> Vec<WeeklyEstimate> {
+    let today = now.date_naive();
+    let current_week = calendar_week_start(today, sunday);
+    let first_week = calendar_week_start(today - Days::new(89), sunday);
+    let mut by_week: std::collections::BTreeMap<NaiveDate, Vec<&Row>> = Default::default();
+    for row in history.iter().filter(|row| {
+        row.p == provider && row.a == account && row.scope == scope
+            && row.ts <= now.timestamp() && row.complete && row.valid()
+    }) {
+        let Some(at) = DateTime::from_timestamp(row.ts, 0) else { continue };
+        let week = calendar_week_start(at.with_timezone(&Local).date_naive(), sunday);
+        if week >= first_week {
+            by_week.entry(week).or_default().push(row);
+        }
+    }
+    let Some(&first_sample_week) = by_week.keys().next() else { return Vec::new() };
+    let mut start = first_sample_week;
+    let mut weeks = Vec::new();
+    while start <= current_week {
+        let samples = by_week.get(&start).map_or(&[][..], Vec::as_slice);
+        let plan = samples.iter().max_by_key(|row| row.ts).map_or("", |row| row.plan.as_str());
+        let estimate_for = |window: i64| {
+            // Use the latest sample in this week for the plan/window/source
+            // combination. Older observations can inform that estimate, never
+            // later ones. If a plan has no such window, leave the bar blank.
+            let latest = samples.iter().copied()
+                .filter(|row| row.plan == plan && row.win.abs_diff(window) <= 600)
+                .max_by_key(|row| row.ts)?;
+            let mut cutoff = latest.clone();
+            // Include the actual sample at the cutoff without adding another
+            // point or overriding its recorded discontinuity marker.
+            cutoff.complete = false;
+            let (_, points) = calibration_points(&cutoff, history);
+            calibrate(&points).0
+        };
+        weeks.push(WeeklyEstimate {
+            start: start.to_string(),
+            end: (start + Days::new(6)).min(today).to_string(),
+            current: start == current_week,
+            plan: plan.to_owned(),
+            five_hour: estimate_for(18_000),
+            seven_day: estimate_for(604_800),
+        });
+        start = start + Days::new(7);
+    }
+    weeks
+}
+
+pub fn weekly(
+    path: &Path, provider: &str, account: &str, scope: &str, week_start: &str, now: DateTime<Local>,
+) -> Value {
+    json!({"ok": true, "weeks": weekly_estimates(&read(path), provider, account, scope, week_start == "sunday", now)})
+}
+
 pub fn record(path: &Path, observation: &Observation<'_>) -> Value {
     let _guard = WRITE_LOCK.lock().unwrap_or_else(|err| err.into_inner());
     let mut row = observation.row();
@@ -465,6 +548,77 @@ mod tests {
     fn assert_total(result: &Value, expected: f64) {
         let total = result["estimate"]["total"].as_f64().unwrap();
         assert!((total - expected).abs() <= expected / 100.0, "{result}");
+    }
+
+    #[test]
+    fn weekly_estimates_use_the_plan_and_samples_available_at_the_time() {
+        use chrono::TimeZone;
+
+        let monday = Local.with_ymd_and_hms(2026, 11, 16, 12, 0, 0).unwrap();
+        let third_week = monday.checked_add_days(Days::new(14)).unwrap();
+        let older = monday.timestamp();
+        let newer = third_week.timestamp();
+        let mut history = Vec::new();
+        let capacity_rows = |start, window, plan, total| {
+            [0.0, 10.0, 20.0].map(|pct| {
+                let mut sample = observation(start, (pct * 60.0) as i64, pct, total * pct / 100.0);
+                sample.window = window;
+                sample.plan = plan;
+                sample.row()
+            })
+        };
+        history.extend(capacity_rows(older, WEEK, "plus", 10_000.0));
+        history.extend(capacity_rows(older, 18_000, "plus", 2_000.0));
+        // A second source combination within the same week is not calibration evidence.
+        history.extend(capacity_rows(older - 60, WEEK, "plus", 99_000.0).map(|mut row| {
+            row.cohort = "different-ssh-set".into();
+            row
+        }));
+        // A new plan appears after a gap and has only the 7d window.
+        history.extend(capacity_rows(newer, WEEK, "prolite", 30_000.0));
+        history.extend(capacity_rows(newer - 60, 18_000, "plus", 3_000.0));
+        // Even within the current calendar week a future sample is excluded.
+        history.extend(capacity_rows(newer + 8_000, WEEK, "max", 80_000.0));
+        history.extend(capacity_rows(newer + 4_000, WEEK, "work-local", 90_000.0).map(|mut row| {
+            row.scope = "local".into();
+            row
+        }));
+        history.extend(capacity_rows(newer + 4_000, WEEK, "other-account", 70_000.0).map(|mut row| {
+            row.a = "other".into();
+            row
+        }));
+
+        let now = third_week + chrono::Duration::hours(2);
+        let result = weekly_estimates(&history, "codex", "work", "aggregate", false, now);
+        assert_eq!(result.len(), 3);
+        assert_eq!(result[0].start, "2026-11-16");
+        assert_eq!(result[0].end, "2026-11-22");
+        assert_eq!(result[0].plan, "plus");
+        assert_eq!(result[0].five_hour.as_ref().unwrap().total, 2_000.0);
+        assert_eq!(result[0].seven_day.as_ref().unwrap().total, 10_000.0);
+        assert!(result[0].seven_day.as_ref().unwrap().as_of < newer);
+        assert!(result[1].five_hour.is_none() && result[1].seven_day.is_none());
+        assert!(result[2].current);
+        assert_eq!(result[2].plan, "prolite");
+        assert!(result[2].five_hour.is_none());
+        assert_eq!(result[2].seven_day.as_ref().unwrap().total, 30_000.0);
+    }
+
+    #[test]
+    fn weekly_estimates_respect_the_week_start_and_keep_insufficient_samples_blank() {
+        use chrono::TimeZone;
+
+        let sunday = Local.with_ymd_and_hms(2026, 11, 22, 12, 0, 0).unwrap();
+        let history = [observation(sunday.timestamp(), 60, 1.0, 100.0).row()];
+        let now = sunday.checked_add_days(Days::new(1)).unwrap();
+        let sunday_weeks = weekly_estimates(&history, "codex", "work", "aggregate", true, now);
+        assert_eq!(sunday_weeks.len(), 1);
+        assert_eq!(sunday_weeks[0].start, "2026-11-22");
+        assert!(sunday_weeks[0].current && sunday_weeks[0].seven_day.is_none());
+        let monday_weeks = weekly_estimates(&history, "codex", "work", "aggregate", false, now);
+        assert_eq!(monday_weeks.len(), 2);
+        assert_eq!(monday_weeks[0].start, "2026-11-16");
+        assert!(!monday_weeks[0].current && monday_weeks[1].current);
     }
 
     #[test]

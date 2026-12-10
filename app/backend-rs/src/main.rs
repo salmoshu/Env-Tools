@@ -744,6 +744,27 @@ fn record_quota_snapshots(accounts: &[Value]) {
     }
 }
 
+/// 按自然周回放已记录的额度校准样本，不重新扫描会话日志。
+async fn quota_history_weekly(Query(params): Query<HashMap<String, String>>) -> Json<Value> {
+    let result = tokio::task::spawn_blocking(move || {
+        let provider = params.get("agent").map(String::as_str).unwrap_or("");
+        let account = params.get("account_id").map(String::as_str).unwrap_or("default");
+        let scope = params.get("scope").map(String::as_str).unwrap_or("local");
+        if !["kimi", "codex", "glm"].contains(&provider)
+            || account.is_empty() || account.len() > 128 || scope.is_empty() || scope.len() > 128
+        {
+            return error_payload("invalid weekly quota query".into());
+        }
+        let saved = settings::load_settings();
+        let week_start = params.get("week_start").map(String::as_str)
+            .filter(|value| ["monday", "sunday"].contains(value))
+            .or_else(|| saved.get("week_start").and_then(Value::as_str))
+            .unwrap_or("monday");
+        quota_history::weekly(&settings::quota_history_path(), provider, account, scope, week_start, chrono::Local::now())
+    }).await.unwrap_or_else(|err| error_payload(format!("weekly quota history worker failed: {err}")));
+    Json(result)
+}
+
 /// 保存一个已完成的当前来源范围样本；评估结果同时供前端做质量门控。
 async fn quota_history_record(axum::extract::Json(body): axum::extract::Json<Value>) -> Json<Value> {
     let result = tokio::task::spawn_blocking(move || {
@@ -1069,6 +1090,7 @@ async fn main() {
         .route("/api/disk/events", get(disk_events))
         .route("/api/disk/scan", get(disk_scan))
         .route("/api/usage", get(usage))
+        .route("/api/quota/history/weekly", get(quota_history_weekly))
         .route("/api/quota/history/record", post(quota_history_record))
         .route("/api/backend-status", get(backend_status))
         .route("/api/settings", get(get_settings).post(update_settings))
