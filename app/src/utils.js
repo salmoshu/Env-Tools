@@ -90,11 +90,12 @@ export function niceMax(value) {
   return nice * exp;
 }
 
-// 用可见柱的实际峰值定轴。比通用 niceMax 的进位更细，
+// 用可见柱及参考线的实际峰值定轴。比通用 niceMax 的进位更细，
 // 并保留少量顶端空白，让接近刻度的柱子也能填满图表。
-export function groupedBarsScale(series) {
-  const peak = series.reduce((high, item) =>
+export function groupedBarsScale(series, references = []) {
+  const barsPeak = series.reduce((high, item) =>
     item.data.reduce((max, value) => Number.isFinite(value) ? Math.max(max, value) : max, high), 0);
+  const peak = references.reduce((high, { value }) => Number.isFinite(value) ? Math.max(high, value) : high, barsPeak);
   if (!peak) return { peak, maxVal: 1 };
   const padded = peak * 1.08;
   const quantum = 10 ** (Math.floor(Math.log10(padded)) - 1);

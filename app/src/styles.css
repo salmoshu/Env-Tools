@@ -465,7 +465,6 @@ section.drop-target { outline: 1.5px dashed var(--accent); outline-offset: 4px; 
 .legend .item { display: inline-flex; align-items: center; gap: 7px; }
 .legend .swatch { width: 10px; height: 10px; border-radius: 3px; flex-shrink: 0; }
 .legend .reference-swatch { flex: none; }
-.legend .reference-outside { color: var(--faint); font-size: 11px; }
 
 .pie-wrap { display: flex; align-items: center; flex-wrap: wrap; gap: 16px; }
 .pie-legend { flex: 1; min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 5px; }
@@ -538,9 +537,14 @@ td b { font-weight: 600; }
 .qtoken-switch.on .qtoken-label { color: var(--accent-text); font-weight: 600; }
 .qtoken-label { user-select: none; white-space: nowrap; }
 
-/* 周窗口 token 统计卡（GroupedBars 竖柱，同每日 Token 卡风格） */
+/* 周额度卡片 */
 .quota-weeks { margin-bottom: 14px; }
-
+.quota-weeks .card-head-actions { min-width: 0; }
+.quota-weeks .kselect { flex: none; }
+.quota-weeks-account {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: 11.5px; color: var(--faint);
+}
 
 .qcard {
   background: var(--card); border: 1px solid var(--border);

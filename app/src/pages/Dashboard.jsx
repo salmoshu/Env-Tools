@@ -247,14 +247,17 @@ function quotaCapacityHint(capacity) {
   const confidence = t(`dash.quotaConfidence.${capacity.confidence || "low"}`);
   const summary = t("dash.quotaEstimateModel")
     .replace("{confidence}", confidence)
-    .replace("{samples}", String(capacity.samples || 0))
     .replace("{windows}", String(capacity.windows || 0));
   return capacity.low > 0 && capacity.high >= capacity.low
-    ? `${summary}\n${t("dash.quotaEstimateRange").replace("{low}", abbrev2(capacity.low)).replace("{high}", abbrev2(capacity.high))}`
+    ? `${summary} · ${t("dash.quotaEstimateRange").replace("{low}", abbrev2(capacity.low)).replace("{high}", abbrev2(capacity.high))}`
     : summary;
 }
 
 const QUOTA_WEEKLY_PROVIDER_KEY = "ai-usage-monitor.quota-weekly-provider";
+const QUOTA_WEEKLY_WINDOWS = [
+  { field: "seven_day", label: "7d", color: "var(--c-input)", dash: "7 4" },
+  { field: "five_hour", label: "5h", color: "var(--c-output)", dash: "2 4" },
+];
 
 function QuotaWeeklyCard({ target, weekStart, accounts, visible }) {
   const [snapshot, setSnapshot] = useState(null);
@@ -283,7 +286,7 @@ function QuotaWeeklyCard({ target, weekStart, accounts, visible }) {
       } catch {} finally { pending = false; }
       if (cancelled) return;
       if (result?.ok && Array.isArray(result.weeks)) {
-        setSnapshot({ key: queryKey, weeks: result.weeks });
+        setSnapshot({ key: queryKey, weeks: result.weeks, references: result.references });
       } else if (result?.unsupported) {
         setSnapshot({ key: queryKey, unsupported: true });
       } else {
@@ -299,15 +302,24 @@ function QuotaWeeklyCard({ target, weekStart, accounts, visible }) {
   }, [target, provider, accountId, weekStart, queryKey, visible]);
   const currentSnapshot = snapshot?.key === queryKey ? snapshot : null;
   const weeks = currentSnapshot?.weeks || [];
-  const series = [
-    ["seven_day", "dash.quotaWeekly7d", "var(--c-input)"],
-    ["five_hour", "dash.quotaWeekly5h", "var(--c-output)"],
-  ].map(([field, labelKey, color]) => ({
-    field, label: t(labelKey), color, data: weeks.map((week) => {
+  const series = QUOTA_WEEKLY_WINDOWS.map(({ field, label, color }) => ({
+    label, color, data: weeks.map((week) => {
       const total = week[field]?.total;
       return Number.isFinite(total) && total > 0 ? total : null;
     }),
   })).filter((item) => item.data.some((value) => value !== null));
+  const references = currentSnapshot?.references;
+  const refLines = QUOTA_WEEKLY_WINDOWS.flatMap(({ field, label, color, dash }) => {
+    const reference = references?.[field];
+    if (!Number.isFinite(reference?.total) || reference.total <= 0) return [];
+    const count = reference.rejected > 0 ? `${reference.windows}/${reference.windows + reference.rejected}` : reference.windows;
+    return [{
+      label, color, dash, value: reference.total,
+      summary: t("dash.quotaWeeklyReference").replace("{window}", label),
+      hint: [references.plan, t("dash.quotaWeeklyReferenceWindows").replace("{n}", count)].filter(Boolean).join(" · "),
+    }];
+  });
+  const accountName = account?.account_label || account?.label || accountId;
   const emptyMessage = !account ? "dash.quotaWeeklyNoAccount"
     : !currentSnapshot ? "state.loading"
       : currentSnapshot.unsupported ? "dash.quotaWeeklyUnsupported"
@@ -318,6 +330,7 @@ function QuotaWeeklyCard({ target, weekStart, accounts, visible }) {
       <div className="card-head-row">
         <h2>{t("dash.quotaWeekly")}</h2>
         <div className="card-head-actions">
+          {accountName ? <span className="quota-weeks-account" title={accountName}>{accountName}</span> : null}
           <Select
             value={provider}
             ariaLabel={t("dash.quotaWeeklyProvider")}
@@ -330,28 +343,19 @@ function QuotaWeeklyCard({ target, weekStart, accounts, visible }) {
           />
         </div>
       </div>
-      <div className="table-hint" style={{ marginBottom: 6 }}>{t("dash.quotaWeeklyHint")}</div>
-      {account ? <div className="table-hint">{t("dash.quotaWeeklyAccount").replace("{account}", account.account_label || account.label || accountId)}</div> : null}
-      {series.length ? <GroupedBars
+      {series.length || refLines.length ? <GroupedBars
         key={queryKey}
         className="tall"
         zoomable
         labels={weeks.map((w) => mmdd(w.start))}
         series={series}
+        refLines={refLines}
         columnTip={(i) => {
           const week = weeks[i];
           const range = `${mmdd(week.start)}–${mmdd(week.end)}`;
           const current = week.current ? ` · ${t("dash.quotaWeekCurrent")}` : "";
-          const details = series.map(({ field, label, color, data }) => {
-            const capacity = week[field];
-            if (data[i] === null) return tipRow(label, "—", color);
-            const sampledAt = Number.isFinite(capacity.as_of) && capacity.as_of > 0
-              ? t("dash.quotaWeeklySampledAt").replace("{time}", fmtTimestamp(capacity.as_of))
-              : "";
-            return tipRow(label, `≈ ${fmtTokens(data[i])}`, color) +
-              `<div>${quotaCapacityHint(capacity).split("\n").map(esc).join("<br>")}</div>` +
-              (sampledAt ? `<div>${esc(sampledAt)}</div>` : "");
-          }).join("");
+          const details = series.map(({ label, color, data }) => data[i] == null
+            ? "" : tipRow(label, `≈ ${fmtTokens(data[i])}`, color)).join("");
           return tipTitle(range + current) +
             (week.plan ? tipRow(t("dash.quotaWeeklyPlan"), week.plan) : "") + details;
         }}
@@ -465,7 +469,7 @@ function QuotaCard({ account, versions, onUpgrade, upgrading, providerKey, accou
           if (amount) {
             const tips = [];
             if (estimate.capacity) {
-              tips.push(t("dash.quotaEstimateEquivalent").replace("{pct}", pct.toFixed(1)), quotaCapacityHint(estimate.capacity));
+              tips.push(`${t("dash.quotaEstimateEquivalent")} · ${quotaCapacityHint(estimate.capacity)}`);
             }
             const seen = estimate.capacity
               ? (estimate.tokens != null ? estimate : null)
@@ -479,8 +483,8 @@ function QuotaCard({ account, versions, onUpgrade, upgrading, providerKey, accou
               }
             }
             if (!estimate.pending && !estimate.coverageComplete) tips.push(t("dash.quotaEstimateIncomplete"));
-            if (estimate.externalActivity) tips.push(t("dash.quotaEstimateExternal"));
-            if (["early_reset", "meter_decreased", "observed_usage_decreased"].includes(estimate.reason)) {
+            else if (estimate.externalActivity) tips.push(t("dash.quotaEstimateExternal"));
+            else if (["early_reset", "meter_decreased", "observed_usage_decreased"].includes(estimate.reason)) {
               tips.push(t("dash.quotaEstimateDiscontinuity"));
             }
             pctTitle = tips.join("\n");
@@ -1552,7 +1556,7 @@ export default function Dashboard({ lastPayload, refreshing, onRefresh, visible 
       <div className={`error-card${analyticsError ? "" : " hidden"}`} style={{ margin: "0 0 12px" }}>
         {analyticsError}
       </div>
-      {/* 概览保持挂载、仅切换显示：QuotaWeeklyCard 自取 90 天数据，卸载重挂会重新拉取 */}
+      {/* 概览保持挂载，保留周图状态。 */}
       <div className="analytics-view" style={{ display: view === "overview" ? undefined : "none" }}>
       <div className="kpi-row">
         <div className="kpi-card">

@@ -163,16 +163,23 @@ test("校准暂无结果时保留容量，可跨应用重启回显，不为新�
   assert.equal(mergeQuotaEstimate(retained, replaced).capacity.total, 3e9);
 });
 
-test("周窗口 Y 轴按可见柱的峰值定标，不使用远高于柱子的额度", () => {
+test("周窗口 Y 轴兼顾可见柱及历史参考线，缩放后不会丢线", () => {
   const series = [{ data: [19e6, 39e6, 28e6] }, { data: [3e6, 11e6, 6e6] }];
-  // 即使当前套餐估算额度是 2.83B，39M 依然要占图高的大部分。
-  const full = groupedBarsScale(series);
+  const references = [{ value: 26e6 }, { value: 7e6 }];
+  const full = groupedBarsScale(series, references);
   assert.equal(full.peak, 39e6);
   assert.ok(full.peak / full.maxVal > 0.8);
   assert.ok(full.maxVal > full.peak && full.maxVal < 50e6);
-  const visible = groupedBarsScale(series.map((item) => ({ data: item.data.slice(-1) })));
+  const zoomed = series.map((item) => ({ data: item.data.slice(-1) }));
+  const visible = groupedBarsScale(zoomed, references);
   assert.equal(visible.peak, 28e6);
   assert.ok(visible.maxVal < full.maxVal);
+  const above = groupedBarsScale(zoomed, [{ value: 40e6 }]);
+  assert.equal(above.peak, 40e6);
+  assert.ok(above.maxVal > above.peak);
+  const historyOnly = groupedBarsScale([], [{ value: 26e6 }, { value: NaN }]);
+  assert.equal(historyOnly.peak, 26e6);
+  assert.ok(historyOnly.maxVal > historyOnly.peak);
 });
 
 test("5h、7d、套餐、账号及 Kimi 份额口径互不串用", () => {

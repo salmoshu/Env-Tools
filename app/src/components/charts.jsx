@@ -209,25 +209,25 @@ export function StackedBars({ labels, series, columnTip, className = "", zoomabl
 
 /** 分组并排柱状图：与 StackedBars 同风格（坐标轴/网格/x 标签/悬浮提示/
  *  滚轮缩放一致），每列内多序列并排——周额度预估（7d vs 5h 上限）
- *  等非可加场景。Y 轴只跟随可见柱，超出图框的额度在图例里列明。 */
+ *  等非可加场景。可见柱与参考线共用同一条 Y 轴。 */
 export function GroupedBars({ labels, series, columnTip, className = "", zoomable = false, refLines = [] }) {
   const ref = useRef(null);
   const total = labels ? labels.length : 0;
-  const hasUsage = total > 0 && series.some((item) => item.data.some((value) => value > 0));
-  const zoomCount = useXAxisZoom(ref, zoomable && hasUsage, total);
+  const hasBars = total > 0 && series.some((item) => item.data.some((value) => value > 0));
+  const validLines = refLines.filter((line) => Number.isFinite(line.value) && line.value > 0);
+  const hasData = hasBars || validLines.length > 0;
+  const zoomCount = useXAxisZoom(ref, zoomable && hasBars, total);
   const from = zoomCount ? Math.max(0, total - zoomCount) : 0;
   const vLabels = labels?.slice(from) || [];
   const vSeries = series.map((item) => ({ ...item, data: item.data.slice(from) }));
   const vTips = vLabels.map((_, i) => columnTip(i + from,
     vSeries.reduce((max, item) => Math.max(max, item.data[i] || 0), 0)));
-  const { maxVal } = groupedBarsScale(vSeries);
-  const validLines = refLines.filter((line) => Number.isFinite(line.value) && line.value > 0);
-  const inRange = validLines.filter((line) => line.value <= maxVal);
-  const dataKey = JSON.stringify([vLabels, vSeries.map((item) => [item.label, item.color, item.data]), vTips, inRange]);
+  const { maxVal } = groupedBarsScale(vSeries, validLines);
+  const dataKey = JSON.stringify([vLabels, vSeries.map((item) => [item.label, item.color, item.data]), vTips, validLines]);
   useChartBuild(ref, (container) => {
-    if (hasUsage) buildGroupedBars(container, vLabels, vSeries, vTips, maxVal, inRange);
-  }, [hasUsage, dataKey]);
-  useEffect(() => bindChartClickTooltip(ref), [hasUsage]);
+    if (hasData) buildGroupedBars(container, vLabels, vSeries, vTips, maxVal, validLines);
+  }, [hasData, dataKey]);
+  useEffect(() => bindChartClickTooltip(ref), [hasData]);
   return <>
     <div className="legend">
       {series.map((item) => <span className="item" key={item.label}>
@@ -238,11 +238,9 @@ export function GroupedBars({ labels, series, columnTip, className = "", zoomabl
           <line x1="0" x2="20" y1="4" y2="4" stroke={line.color} strokeWidth="1.5" strokeDasharray={line.dash} />
         </svg>
         {line.summary}
-        {hasUsage && line.value > maxVal
-          ? <span className="reference-outside">{t("dash.quotaWeeklyOutsideAxis")}</span> : null}
       </span>)}
     </div>
-    {hasUsage ? <div ref={ref} className={`chart${zoomable ? " chart-zoomable" : ""} ${className}`} />
+    {hasData ? <div ref={ref} className={`chart${zoomable && hasBars ? " chart-zoomable" : ""} ${className}`} />
       : <div className="table-hint">{t("state.noData")}</div>}
   </>;
 }
@@ -251,14 +249,24 @@ function buildGroupedBars(container, labels, series, columnTips, maxVal, refLine
   container.textContent = "";
   const width = Math.max(container.clientWidth || 0, 240);
   const height = Math.max(container.clientHeight || 0, 160);
-  const margin = { top: 10, right: refLines.length ? 86 : 10, bottom: 20, left: 52 };
+  const svg = svgEl("svg", { width, height }, container);
+  const labelInset = 7;
+  const referenceLabels = refLines.map((line) => {
+    const amount = `≈ ${fmtTokens(line.value)}`;
+    const text = svgEl("text", { fill: line.color, "font-size": 10.5 }, svg);
+    text.textContent = `${line.label} ${amount}`;
+    return { line, text, amount };
+  });
+  // Reserve space for the full label, even if the chart is drawn before the
+  // font loads or while its tab is hidden.
+  const labelWidth = Math.max(0, ...referenceLabels.map(({ text }) =>
+    Math.max(text.getComputedTextLength(), text.textContent.length * 7)));
+  const margin = { top: 10, right: labelWidth ? Math.ceil(labelWidth) + labelInset + 8 : 10, bottom: 20, left: 52 };
   const innerW = width - margin.left - margin.right;
   const innerH = height - margin.top - margin.bottom;
   const plotRight = width - margin.right;
   const plotBottom = height - margin.bottom;
-  const svg = svgEl("svg", { width, height });
-
-  const ticks = Math.min(4, Math.floor(maxVal));
+  const ticks = Math.max(1, Math.min(4, Math.floor(maxVal)));
   for (let tick = 0; tick <= ticks; tick++) {
     const y = plotBottom - (innerH * tick) / ticks;
     svgEl("line", {
@@ -274,7 +282,7 @@ function buildGroupedBars(container, labels, series, columnTips, maxVal, refLine
     }
   }
 
-  const slot = innerW / labels.length;
+  const slot = innerW / Math.max(1, labels.length);
   const groupWidth = Math.min(slot * 0.72, 48);
   const n = Math.max(1, series.length);
   const barWidth = Math.max(2, groupWidth / n - 2);
@@ -305,9 +313,9 @@ function buildGroupedBars(container, labels, series, columnTips, maxVal, refLine
     }, svg);
     hit.dataset.tip = columnTips[i];
   });
-  // 同高度的 5h / 7d 额度保留真实线位，只错开右侧短标签。
+  // 同高度的 5h / 7d 额度保留真实线位，只错开右侧标签。
   const labelGap = 14;
-  const anchors = refLines.map((line) => ({ line, y: plotBottom - (line.value / maxVal) * innerH }))
+  const anchors = referenceLabels.map((entry) => ({ ...entry, y: plotBottom - (entry.line.value / maxVal) * innerH }))
     .sort((a, b) => a.y - b.y);
   anchors.forEach((anchor, index) => {
     anchor.labelY = Math.max(anchor.y, index > 0 ? anchors[index - 1].labelY + labelGap : margin.top + 5);
@@ -315,17 +323,18 @@ function buildGroupedBars(container, labels, series, columnTips, maxVal, refLine
   for (let i = anchors.length - 1; i >= 0; i--) {
     anchors[i].labelY = Math.min(anchors[i].labelY, i === anchors.length - 1 ? plotBottom - 5 : anchors[i + 1].labelY - labelGap);
   }
-  for (const { line, y, labelY } of anchors) {
+  for (const { line, text, amount, y, labelY } of anchors) {
     const group = svgEl("g", { class: "chart-reference-line" }, svg);
-    svgEl("title", {}, group).textContent = `${line.summary}\n${line.hint || ""}`;
+    svgEl("title", {}, group).textContent = [`${line.summary} ${amount}`, line.hint].filter(Boolean).join("\n");
     svgEl("line", {
       x1: margin.left, x2: plotRight, y1: y, y2: y,
       stroke: line.color, "stroke-width": 1.5, "stroke-dasharray": line.dash,
     }, group);
     svgEl("line", { x1: plotRight, x2: plotRight + 4, y1: y, y2: labelY, stroke: line.color }, group);
-    svgEl("text", { x: plotRight + 7, y: labelY + 3, fill: line.color, "font-size": 10.5 }, group).textContent = line.label;
+    text.setAttribute("x", plotRight + labelInset);
+    text.setAttribute("y", labelY + 3);
+    group.appendChild(text);
   }
-  container.appendChild(svg);
 }
 
 function donutArcPath(cx, cy, rInner, rOuter, start, end) {
