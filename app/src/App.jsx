@@ -4,8 +4,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import Titlebar, {
-  AnalyticsIcon, BoardIcon, GearIcon, ExpandIcon, MaximizeIcon, RestoreIcon, PinIcon,
-  ToolsIcon, useEnvBadge,
+  AnalyticsIcon, BoardIcon, GearIcon, ToolsIcon, useEnvBadge,
 } from "./components/Titlebar.jsx";
 import Dashboard from "./pages/Dashboard.jsx";
 import Board from "./pages/Board.jsx";
@@ -34,7 +33,6 @@ export default function App() {
   const [route, setRoute] = useState(currentRoute);
   const [lastPayload, setLastPayload] = useState(null);
   const [refreshing, setRefreshing] = useState(false);
-  const [pinned, setPinned] = useState(false);
   const [maximized, setMaximized] = useState(false);
   const [theme, setTheme] = useState(readThemePreference());
   const install = useInstallState();
@@ -124,7 +122,6 @@ export default function App() {
     });
     const onHash = () => setRoute(currentRoute());
     window.addEventListener("hashchange", onHash);
-    if (window.api.getPinState) window.api.getPinState().then(setPinned);
     const offMaximized = window.api.onMaximizedChanged(setMaximized);
     window.api.isMaximized().then(setMaximized);
     return () => {
@@ -138,8 +135,6 @@ export default function App() {
   }, []);
 
   const { version, envBadge } = useEnvBadge(lastPayload);
-  const isBoard = route === "board";
-  const isMain = !isBoard;
   const isSettings = route === "settings";
 
   const navigate = (next) => { window.location.hash = `#/${next}`; };
@@ -172,65 +167,25 @@ export default function App() {
   }, [triggerRefresh]);
 
   if (route === "disk-gadget") return <DiskGadget />;
+  if (route === "board") return <Board lastPayload={lastPayload} />;
 
   return (
-    <div className={isBoard ? "board-frame" : "app-frame"}>
+    <div className="app-frame">
       <ToastStack />
       <ResetConfirmation />
-      <Titlebar title={isBoard ? "AI Usage Monitor" : "Env-Tools"} version={version} envBadge={envBadge}>
-        {isBoard ? (
-          <button type="button" className="btn" title={t("tip.expand")} onClick={() => window.api.openFullDashboard()}>
-            <ExpandIcon />
-          </button>
-        ) : null}
+      <Titlebar title="Env-Tools" version={version} envBadge={envBadge} maximized={maximized}
+        onToggleMaximize={async () => setMaximized(await window.api.windowMaximizeToggle())}>
         <span className="btn-spacer" />
-        {isBoard && (
-          <button
-            type="button"
-            className={`btn${pinned ? " active" : ""}`}
-            title={t("tip.pin")}
-            onClick={async () => setPinned(await window.api.togglePin())}
-          >
-            <PinIcon />
-          </button>
-        )}
-        {isMain && (
-          <button
-            type="button"
-            className="btn"
-            title={t("tip.board")}
-            onClick={() => window.api.openUsageBoard()}
-          >
-            <BoardIcon />
-          </button>
-        )}
-        {isMain && (
-          <button
-            type="button"
-            className={`btn${isSettings ? " active" : ""}`}
-            title={t("tip.settings")}
-            onClick={() => navigate(isSettings ? "dashboard" : "settings")}
-          >
-            <GearIcon />
-          </button>
-        )}
-        <button type="button" className="btn" title={t("tip.minimize")} onClick={() => window.api.minimize()}>–</button>
-        {isMain && (
-          <button
-            type="button"
-            className="btn"
-            title={maximized ? t("tip.restore") : t("tip.maximize")}
-            onClick={async () => setMaximized(await window.api.windowMaximizeToggle())}
-          >
-            {maximized ? <RestoreIcon /> : <MaximizeIcon />}
-          </button>
-        )}
-        <button type="button" className="btn close" title={t("tip.close")} onClick={() => window.api.close()}>✕</button>
+        <button type="button" className="btn" title={t("tip.board")} onClick={() => window.api.openUsageBoard()}>
+          <BoardIcon />
+        </button>
+        <button type="button" className={`btn${isSettings ? " active" : ""}`} title={t("tip.settings")}
+          onClick={() => navigate(isSettings ? "dashboard" : "settings")}>
+          <GearIcon />
+        </button>
       </Titlebar>
 
-      {isBoard ? (
-        <Board lastPayload={lastPayload} />
-      ) : isSettings ? (
+      {isSettings ? (
         <SettingsPage lastPayload={lastPayload} refreshing={refreshing} onRefresh={triggerRefresh} />
       ) : (
         <div className="app-body app-body-col">

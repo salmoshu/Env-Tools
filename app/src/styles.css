@@ -208,7 +208,7 @@ button { font-family: var(--font-ui); }
 /* --- 交互反馈：统一时长/缓动、键盘焦点环 --- */
 button, .side-item, .env-option, .display-card, .display-card .cb,
 .env-option .radio, select.control, .codex-account-select, .key-input,
-.membership-date, .membership-months, .ver {
+.membership-date, .membership-months {
   transition: background-color var(--dur) var(--ease),
     border-color var(--dur) var(--ease), color var(--dur) var(--ease),
     box-shadow var(--dur) var(--ease);
@@ -219,7 +219,7 @@ button:focus-visible, [role="button"]:focus-visible, th.sortable:focus-visible {
 }
 /* 品牌规范：hover/active 只做颜色深浅变化，不做位移缩放 */
 @media (prefers-reduced-motion: no-preference) {
-  body, .titlebar, .card, .qcard, .kpi-card, .provider, .tool-card, .dialog,
+  body, .titlebar, .card, .qcard, .kpi-card, .board-frame, .tool-card, .dialog,
   .app-sidebar, .settings-sidebar, .settings-main, .settings-card, .status, #tooltip, .cal-cell {
     transition: background-color var(--dur) var(--ease),
       border-color var(--dur) var(--ease), color var(--dur) var(--ease);
@@ -511,7 +511,7 @@ tbody tr:hover { background: var(--hover-soft); }
 .mono { font-family: var(--font-num); font-size: 11.5px; color: var(--faint); }
 td b { font-weight: 600; }
 
-/* --- 套餐配额卡片（全量窗口紧凑版 + 看板版） --- */
+/* --- 套餐配额卡片 --- */
 .quota-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
 
 /* 套餐配额标题行与 token 额度拨动开关 */
@@ -596,8 +596,11 @@ td b { font-weight: 600; }
   border-color: rgba(255, 210, 48, 0.32);
 }
 .kimi-web-notice-text { flex: 1; min-width: 0; }
+.kimi-web-btn, .reset-action-btn, .cred-reauth-btn, .qerror-toggle, .qerror-btn {
+  display: inline-flex; align-items: center; justify-content: center; vertical-align: middle;
+}
 .kimi-web-btn {
-  flex-shrink: 0; height: 22px; padding: 0 9px; line-height: 20px;
+  flex-shrink: 0; height: 22px; padding: 0 9px; line-height: 16px;
   font-size: 11px; border-radius: var(--r-xs); cursor: pointer;
   color: var(--accent-text); background: var(--accent-softer);
   border: 1px solid var(--accent-border-soft);
@@ -671,7 +674,7 @@ td b { font-weight: 600; }
 .reset-expiry-date > span, .reset-expiry-unknown { color: var(--dim); }
 @keyframes reset-expiry-in { from { opacity: 0; transform: translateY(3px); } to { opacity: 1; transform: translateY(0); } }
 @media (prefers-reduced-motion: reduce) { .reset-expiry-tooltip { animation: none; } }
-/* 配额重置按钮：≥95% 用量才出现，点击弹确认对话框，结果内联展示 */
+/* 卡片内的快捷重置按钮和到期提示内的重置操作。 */
 .reset-action-btn {
   margin-left: 8px; padding: 0 9px; font-size: 11px; line-height: 18px;
   color: var(--dim); background: transparent;
@@ -703,16 +706,7 @@ td b { font-weight: 600; }
   border: 1px dashed var(--border); border-radius: var(--r-lg); background: var(--inset);
 }
 
-/* --- 用量看板（小窗口） --- */
-.content { padding: 14px 16px 16px; }
-.provider {
-  background: var(--card); border: 1px solid var(--border);
-  border-radius: var(--r-card); padding: 14px 16px 12px; margin-bottom: 12px;
-  box-shadow: var(--shadow-card);
-}
-.provider:last-child { margin-bottom: 0; }
-.provider-head { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
-.provider-name { font-weight: 650; font-size: 13.5px; letter-spacing: 0.01em; white-space: nowrap; }
+/* --- 配额账号控件 --- */
 .codex-account-select {
   min-width: 84px; max-width: 138px; height: 25px; min-height: 25px;
   border: 1px solid var(--border); border-radius: var(--r-xs);
@@ -721,14 +715,14 @@ td b { font-weight: 600; }
 }
 .codex-account-select:hover { border-color: var(--faint); color: var(--text); }
 .codex-account-select:focus { border-color: var(--accent-border); box-shadow: 0 0 0 3px var(--accent-softer); }
-.qcard-head, .provider-head { flex-wrap: wrap; }
-.qcard, .provider { min-width: 0; }
+.qcard-head { flex-wrap: wrap; }
+.qcard { min-width: 0; }
 .agent-account-picker { position: relative; display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; }
 .agent-account-control { display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; }
-.agent-account-apply {
+.login-btn.agent-account-apply {
   display: inline-flex; align-items: center; justify-content: center;
-  height: 25px; min-height: 25px; padding: 0 8px;
-  font-size: 11px; line-height: 1; white-space: nowrap;
+  height: 25px; padding: 0 8px; flex: none;
+  font-size: 11.5px; line-height: 16px; white-space: nowrap;
 }
 .agent-account-option-active { color: var(--accent-text); margin-left: 6px; font-size: 10px; line-height: 1; display: inline-flex; align-items: center; }
 .sessions-more { margin-top: 10px; width: 100%; }
@@ -752,29 +746,6 @@ td b { font-weight: 600; }
 .agent-account-option:hover, .agent-account-option:focus, .agent-account-option.selected { background: var(--accent-softer); color: var(--text); outline: none; }
 .agent-account-option-label { overflow: hidden; text-overflow: ellipsis; display: inline-flex; align-items: center; gap: 4px; min-width: 0; }
 .agent-account-option-usage { margin-left: auto; color: var(--faint); font-family: var(--font-num); font-size: 10.5px; flex: none; }
-.ver {
-  font-size: 11px; font-family: var(--font-num); color: var(--faint);
-  background: var(--inset); border: 1px solid var(--border);
-  padding: 1px 8px; border-radius: var(--r-pill); font-variant-numeric: tabular-nums;
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex-shrink: 1; min-width: 0;
-}
-.ver .new { color: var(--warn); font-weight: 600; }
-.ver.upgrade { cursor: pointer; border-color: rgba(251, 191, 36, 0.38); }
-.ver.upgrade:hover { background: rgba(251, 191, 36, 0.10); }
-.updated {
-  margin-left: auto; font-size: 11px; color: var(--faint);
-  font-variant-numeric: tabular-nums; white-space: nowrap; flex-shrink: 0;
-}
-.membership {
-  margin: -2px 0 10px; padding: 6px 10px; border-radius: var(--r-sm); background: var(--inset);
-  color: var(--faint); font-size: 11px; font-variant-numeric: tabular-nums;
-}
-.membership > div { display: flex; align-items: baseline; gap: 7px; }
-.membership span { width: 54px; flex-shrink: 0; }
-.membership strong { color: var(--dim); font-weight: 500; white-space: nowrap; }
-.membership em { margin-left: auto; color: var(--warn); font-style: normal; white-space: nowrap; }
-.membership-end.ended em { color: var(--red); }
-.membership.error { color: var(--red); }
 /* DeepSeek 官方口径 2×2 统计卡片（充值/赠送/总余额/累计消费） */
 .qstats {
   display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -804,29 +775,65 @@ td b { font-weight: 600; }
   font-variant-numeric: tabular-nums; white-space: nowrap;
   overflow: hidden; text-overflow: ellipsis; margin: 0 0 4px;
 }
-.quota { margin-bottom: 10px; }
-.quota:last-child { margin-bottom: 2px; }
-.quota-row {
-  display: flex; justify-content: space-between; align-items: baseline;
-  font-size: 12px; color: var(--dim); margin-bottom: 4px;
+
+/* 悬浮看板按内容自然高度贴合。手动调矮时只滚动额度行，标题栏固定。 */
+#root:has(> .board-frame) { background: var(--card); }
+.board-frame { flex: none; background: var(--card); }
+.board-frame .titlebar { height: 38px; padding: 0 6px 0 12px; }
+.board-frame .titlebar .logo { margin-right: 7px; }
+.board-frame .titlebar .btn { min-width: 29px; flex: none; }
+.board-frame .board-filter {
+  -webkit-app-region: no-drag; cursor: pointer;
+  min-width: 0; max-width: 42%; height: 26px; padding: 0 6px;
+  color: var(--text); font-size: 12px; font-weight: 550;
 }
-.quota-row .pct {
-  color: var(--text); font-weight: 600; font-family: var(--font-num); font-variant-numeric: tabular-nums;
+.board-quotas { padding: 0 14px; }
+.board-group { display: flex; align-items: center; gap: 8px; padding: 8px 0; }
+.board-group + .board-group { border-top: 1px solid var(--border); }
+.board-agent {
+  display: flex; align-items: center; gap: 6px; flex: 0 0 60px; min-width: 0;
+  color: var(--text); font-size: 11.5px; font-weight: 600;
 }
-.quota-row .reset { color: var(--faint); font-weight: 400; }
-.quota-row .usage { color: var(--accent-text); font-weight: 600; }
-.compact .content { padding: 10px 16px 10px; }
-.compact .provider { padding: 9px 13px 8px; margin-bottom: 8px; }
-.compact .provider-head { margin-bottom: 5px; }
-.compact .membership { margin: 0 0 5px; padding: 3px 8px; }
-.compact .quota { margin-bottom: 3px; }
-.compact .quota-row { margin-bottom: 0; }
-.compact .bar { display: none; }
-.compact .limit-resets { margin-top: 3px; }
-/* 紧凑模式条隐藏：附注跟随 qrow（margin-bottom 4px，与附注 margin-top 不
-   折叠——qrow 无下边框），5px 凑成与 limit-resets 相同的 9px 视觉间距
-   （qquota 9px 下边距折叠后仍为 9px） */
-.compact .qwin-sub { margin-top: 5px; }
+.board-agent span, .board-period {
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.board-windows { min-width: 0; flex: 1; }
+.board-quota {
+  display: grid; align-items: center; gap: 8px; min-height: 24px;
+  grid-template-columns: 36px minmax(48px, 1fr) 46px;
+  font-size: 11px; color: var(--dim);
+}
+.board-quota .bar { height: 7px; }
+.board-quota .marker { top: -2px; bottom: -2px; }
+.board-percent {
+  color: var(--text); text-align: right; font: 550 11px/16px var(--font-num);
+  font-variant-numeric: tabular-nums;
+}
+.board-group.stale .board-percent { color: var(--warn); }
+.board-status {
+  display: grid; place-items: center; min-height: 40px; font-size: 12px; color: var(--dim);
+}
+/* 窗口调矮时，当前行仍能看到所属 Agent。放大页面时先收起名称，保留图标和读数。 */
+@media (max-height: 160px) {
+  .board-agent { position: sticky; top: 42px; align-self: flex-start; height: 24px; }
+}
+@media (max-width: 300px) {
+  .board-frame .titlebar { padding: 0 4px; }
+  .board-frame .titlebar .logo, .board-agent span:not(.brand-icon) { display: none; }
+  .board-frame .titlebar .btn { min-width: 24px; padding: 0 3px; }
+  .board-frame .board-filter { max-width: none; }
+  .board-quotas { padding: 0 8px; }
+  .board-agent { flex-basis: 14px; }
+  .board-quota { gap: 5px; grid-template-columns: 34px minmax(0, 1fr) 44px; }
+}
+@media (max-width: 215px) {
+  .board-frame .titlebar .btn { min-width: 18px; padding: 0 1px; }
+  .board-frame .board-filter { padding: 0 2px; font-size: 10px; }
+  .board-group { gap: 4px; }
+  .board-quotas { padding: 0 5px; }
+  .board-quota { gap: 3px; grid-template-columns: 30px minmax(0, 1fr) 40px; font-size: 10px; }
+  .board-percent { font-size: 10px; }
+}
 
 /* --- 浮层（升级 / 安装进度 / 对话） --- */
 .overlay {
@@ -1226,7 +1233,6 @@ td b { font-weight: 600; }
 
 /* --- 主窗口布局（header 固定，滚动条只作用于内容区） --- */
 .app-frame { height: 100vh; display: flex; flex-direction: column; overflow: hidden; }
-.board-frame { display: flex; flex-direction: column; }
 .app-frame .app-body { flex: 1; min-height: 0; display: flex; overflow: hidden; }
 .app-sidebar { overflow-y: auto; }
 .page-scroll { flex: 1; min-height: 0; overflow-y: auto; }
@@ -1257,7 +1263,7 @@ td b { font-weight: 600; }
 }
 .qerror-actions { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
 .qerror-btn {
-  display: inline-flex; align-items: center; gap: 5px;
+  gap: 5px;
   height: 26px; padding: 0 12px; font-size: 11.5px; font-weight: 600;
   border-radius: var(--r-xs); border: 1px solid var(--border);
   background: transparent; color: var(--accent-text); cursor: pointer;
@@ -1374,16 +1380,14 @@ td b { font-weight: 600; }
 }
 .qcard-head .qver.upgrade:hover { background: rgba(251, 191, 36, 0.10); }
 .qcard-head-summary { flex-wrap: nowrap; }
-.qcard-head-summary :is(.qname, .qver, .plan, .stale-tag, .qver-status-text, .agent-account-apply) {
+.qcard-head-summary :is(.qname, .qver, .plan, .stale-tag, .qver-status-text) {
   min-width: 0; overflow: hidden; text-overflow: ellipsis;
 }
 .qcard-head-summary .plan { flex-shrink: 1; }
-.qcard-head-summary .agent-account-control { flex-shrink: 3; }
-.qcard-head-summary .agent-account-control:empty { display: none; }
-.qcard-head-summary .agent-account-control:has(.agent-account-apply) { min-width: 72px; }
-.qcard-head-summary .agent-account-picker { flex-shrink: 2; min-width: 22px; }
+/* 下拉框与操作按钮独立参与标题行排版，按钮始终按当前语言和状态预留完整宽度。 */
+.qcard-head-summary .agent-account-control { display: contents; }
+.qcard-head-summary .agent-account-picker { flex-shrink: 3; min-width: 22px; }
 .qcard-head-summary .agent-account-trigger { min-width: 0; }
-.qcard-head-summary .agent-account-apply { display: block; }
 .qcard-head-summary .qver-status {
   display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0;
   color: var(--accent-text); font-family: inherit;
@@ -1487,15 +1491,7 @@ td b { font-weight: 600; }
 .term-line.err { color: #FF6B6B; }
 .term-line.dim { color: var(--faint); }
 
-/* --- 非阻塞升级：卡片"升级中…"徽章 + 结果提示条 --- */
-.upgrading-badge {
-  display: inline-flex; align-items: center; gap: 5px;
-  font-size: 11px; font-weight: 600; color: var(--accent-text);
-  background: var(--accent-softer);
-  border: 1px solid var(--accent-border-soft);
-  padding: 1px 9px; border-radius: var(--r-pill); white-space: nowrap;
-}
-/* 配额卡"重试中"角标：取数失败窗口内沿用上次数据（Dashboard 与看板共用） */
+/* 配额卡"重试中"角标：取数失败窗口内沿用上次数据。 */
 .stale-tag {
   font-size: 11px; font-weight: 600; color: var(--warn);
   border: 1px solid var(--warn); border-radius: var(--r-pill);
@@ -1658,8 +1654,6 @@ tr.group-row .group-stats { margin-left: 10px; color: var(--faint); font-weight:
 /* 滚动区顶部留白，避免 sticky 表头与卡片圆角粘连 */
 .table-wrap table th:first-child { padding-left: 14px; }
 .table-wrap table td:first-child { padding-left: 14px; }
-/* 小窗口看板：标题栏更紧凑 */
-.board-frame .titlebar { height: 42px; }
 
 /* Jharu 磁盘管理：安全等级徽章 */
 .safety-badge { font-size: 11px; font-weight: 600; white-space: nowrap; }

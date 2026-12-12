@@ -14,6 +14,15 @@ export function agentProviderKey(quotaProvider) {
   return Object.keys(AGENT_ACCOUNTS).find((provider) => AGENT_ACCOUNTS[provider].quotaProvider === quotaProvider) || "";
 }
 
+// 额度卡和悬浮窗始终查看同一账号，切换生效账号仍需点击卡片上的「切换」。
+export function matchesViewedAccount(item, accounts, states) {
+  const state = states[agentProviderKey(item.provider)];
+  if (!state) return true;
+  const index = accounts.filter((account) => account.provider === item.provider).indexOf(item);
+  const id = item.account_id || (index >= 0 ? agentAccountId(item, index) : "default");
+  return !(state.defaultRemoved && id === "default") && id === state.viewId;
+}
+
 export function agentAccountSelectionKey(provider) {
   return `ai-usage-monitor.${provider}-account`;
 }
@@ -48,7 +57,7 @@ export function useAgentAccounts(provider, quotaAccounts = [], sync = true) {
   const [registry, setRegistry] = useState([]);
   const [active, setActive] = useState(() => readStoredAccount(selectionKey));
   // 查看账号（仅决定卡片显示谁的额度）与生效账号分离：
-  // 下拉只改 view，真正的切换由"使用"按钮触发 set-active
+  // 下拉只改 view，真正的切换由「切换」按钮触发 set-active
   const [view, setView] = useState(() => {
     try { return localStorage.getItem(viewKey) || ""; } catch { return ""; }
   });
@@ -151,6 +160,15 @@ export function useAgentAccounts(provider, quotaAccounts = [], sync = true) {
     setSwitchFailure((failure) => failure?.id === id ? failure : null);
     try { if (id) localStorage.setItem(viewKey, id); } catch {}
   }, [viewKey]);
+
+  useEffect(() => {
+    if (!sync) return;
+    const onStorage = (event) => {
+      if (event.key === viewKey || event.key === null) setView(event.newValue || "");
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, [sync, viewKey]);
 
   const dismissNotice = useCallback(() => setNotice(""), []);
 

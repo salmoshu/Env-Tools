@@ -2,6 +2,8 @@
 // v0.7.33 品牌重塑：全部图标改为 1.5px 细线、圆角端点、currentColor 着色；
 // 应用标记换成「三根用量柱 + 品牌蓝点」的几何符号（logo 蓝点在 UI 的复现）。
 
+import { t } from "../i18n.js";
+
 export function BrandMark({ size = 18 }) {
   return (
     <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
@@ -115,14 +117,21 @@ export function ToolsIcon() {
   );
 }
 
-export default function Titlebar({ title, version, envBadge, children }) {
+export default function Titlebar({ title, version, envBadge, maximized, onToggleMaximize, children }) {
   return (
     <div className="titlebar">
       <span className="logo"><BrandMark size={18} /></span>
-      <span className="title">{title}</span>
+      {title ? <span className="title">{title}</span> : null}
       {version ? <span className="title-version">v{version}</span> : null}
       {envBadge ? <span className="env-badge">{envBadge}</span> : null}
       {children}
+      <button type="button" className="btn" title={t("tip.minimize")} onClick={() => window.api.minimize()}>–</button>
+      {onToggleMaximize ? (
+        <button type="button" className="btn" title={maximized ? t("tip.restore") : t("tip.maximize")} onClick={onToggleMaximize}>
+          {maximized ? <RestoreIcon /> : <MaximizeIcon />}
+        </button>
+      ) : null}
+      <button type="button" className="btn close" title={t("tip.close")} onClick={() => window.api.close()}>✕</button>
     </div>
   );
 }

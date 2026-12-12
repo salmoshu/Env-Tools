@@ -11,7 +11,11 @@ function subscribe(channel, callback) {
 
 contextBridge.exposeInMainWorld("api", {
   // 数据与刷新
-  onUsageUpdate: (callback) => subscribe("usage-update", callback),
+  onUsageUpdate: (callback) => {
+    const off = subscribe("usage-update", callback);
+    ipcRenderer.send("usage-ready");
+    return off;
+  },
   getUsage: (target) => ipcRenderer.invoke("get-usage", target),
   quotaReset: (provider, resetType, accountId) => ipcRenderer.invoke("quota-reset", provider, resetType, accountId),
   updateCheck: () => ipcRenderer.invoke("update-check"),
@@ -60,7 +64,6 @@ contextBridge.exposeInMainWorld("api", {
   openUsageBoard: () => ipcRenderer.invoke("open-usage-board"),
   openFullDashboard: () => ipcRenderer.invoke("open-full-dashboard"),
   openTools: () => ipcRenderer.invoke("open-tools"),
-  settingsOpen: (open) => ipcRenderer.send("settings-open", open),
   // 设置
   getSettings: () => ipcRenderer.invoke("get-settings"),
   setSettings: (values) => ipcRenderer.invoke("set-settings", values),

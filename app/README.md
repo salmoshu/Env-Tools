@@ -26,8 +26,8 @@ Agent / 开发工具 / 系统工具分组并提供分类筛选；Windows 与 WSL
 - **全量窗口 "Env-Tools"**（默认打开）：Usage Analytics（多 agent 会话分析 +
   套餐配额，支持本机/WSL/SSH 目标与跨源汇总）与 Tools（组件管理）、Settings
   （侧边栏设置页）页签，标题栏左侧图标化切换，右上角带最大化按钮。
-- **用量看板 "AI Usage Monitor"**：小悬浮窗（可置顶、高度自适应），紧凑配额
-  卡片；设置统一住主窗口（齿轮按钮或 #/settings）。
+- **用量看板 "AI Usage Monitor"**：可置顶的额度进度条。顶部选择全部或单个 Agent，
+  窗口自动贴合内容。调矮后可滚动查看其余进度条。
 
 ## 目录
 

@@ -1,357 +1,125 @@
-// 用量看板（小悬浮窗口）：紧凑配额卡片 + 升级浮层。
-// v0.7.0 起设置全部迁入主窗口的 SettingsPage，本窗口只保留看板本身；
-// provider 显示筛选仍由设置页管理，本窗口从 localStorage 读取。
-
-import { useCallback, useEffect, useRef, useState } from "react";
-import {
-  activateOnKeys, fmtSpan, isNewerVersion, levelClass,
-  sortByDisplayOrder, timeFractionOf, fmtReset,
-} from "../utils.js";
-import { t, useLang } from "../i18n.js";
-import { useInstallState, setInstallResult, upgradingTargets as getUpgradingTargets } from "../installState.js";
-import ResetChances from "../components/ResetChances.jsx";
+// 悬浮看板只展示额度窗口。账号管理、升级和重置留在主窗口。
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import Titlebar, { ExpandIcon, PinIcon } from "../components/Titlebar.jsx";
 import BrandIcon from "../components/BrandIcon.jsx";
-import UpgradeOverlay from "../components/UpgradeOverlay.jsx";
-import KimiWebAuth from "../components/KimiWebAuth.jsx";
-import AgentAccountControl from "../components/AgentAccountControl.jsx";
-import { agentAccountId } from "../components/AgentAccountPicker.jsx";
-import { agentProviderKey, useAgentAccountStates } from "../agentAccounts.js";
+import { agentProviderKey, matchesViewedAccount, useAgentAccountStates } from "../agentAccounts.js";
+import { boardPercent, boardQuotaView } from "../boardQuota.js";
+import { t } from "../i18n.js";
+import {
+  DISPLAY_ORDER_KEY, DISPLAY_SELECTION_KEY, fmtReset, levelClass, readDisplayOrder,
+  readDisplaySelection, timeFractionOf,
+} from "../utils.js";
 
-const DISPLAY_SELECTION_KEY = "ai-usage-monitor.display-providers";
+const BOARD_PROVIDER_KEY = "ai-usage-monitor.board-provider";
+const SHORT_NAMES = { "Kimi Code": "Kimi", "OpenAI Codex": "Codex" };
 
-// --- 主组件 ---------------------------------------------------------------------
+function readDisplay() {
+  return { enabled: readDisplaySelection(), order: readDisplayOrder() };
+}
+
+function windowLabel(label) {
+  if (label === "Monthly Total") return t("board.monthly");
+  if (label === "Tools Quota") return t("board.tools");
+  return String(label || "—").replace(/\s+window$/i, "");
+}
+
+function QuotaRow({ account, quota }) {
+  const label = windowLabel(quota.label);
+  const percent = boardPercent(quota.used_percent);
+  const elapsed = timeFractionOf(quota);
+  const name = `${account.provider} · ${label}`;
+  const hint = [account.account_label, name, fmtReset(quota.reset_after_seconds),
+    account.stale && t("dash.quotaStale")].filter(Boolean).join(" · ");
+  return (
+    <div className="board-quota" title={hint}>
+      <span className="board-period">{label}</span>
+      <div className="bar" role="progressbar" aria-label={name} aria-valuenow={percent ?? undefined}
+        aria-valuemin={0} aria-valuemax={100}>
+        {percent != null ? <div className={`fill ${levelClass(percent)}`} style={{ width: `${percent}%` }} /> : null}
+        {Number.isFinite(elapsed) ? <div className="marker" style={{ left: `${elapsed * 100}%` }} /> : null}
+      </div>
+      <span className="board-percent">{percent == null ? "—" : `${percent.toFixed(1)}%`}</span>
+    </div>
+  );
+}
 
 export default function Board({ lastPayload }) {
-  const [selectedProviders, setSelectedProviders] = useState(new Set());
-  const knownProviders = useRef([]);
-  const savedProviders = useRef(null);
-  const [dismissedErrors, setDismissedErrors] = useState({});
-  const [fatalErrorDismissed, setFatalErrorDismissed] = useState("");
-  const [upgradeProvider, setUpgradeProvider] = useState(null);
-  const [kimiAuthAccount, setKimiAuthAccount] = useState(null);
-  const install = useInstallState();
-  const upgradingTargets = getUpgradingTargets(install, lastPayload?.data);
-  const upgrading = upgradingTargets.length ? { targets: upgradingTargets } : null;
-  const [compact, setCompact] = useState(false);
+  const frame = useRef(null);
   const [pinned, setPinned] = useState(false);
-  useLang();
-
-  try {
-    if (savedProviders.current === null) {
-      const stored = JSON.parse(localStorage.getItem(DISPLAY_SELECTION_KEY) || "null");
-      if (Array.isArray(stored)) savedProviders.current = new Set(stored.filter((p) => typeof p === "string"));
-    }
-  } catch {}
-
-  // provider 筛选初始化与维护；usage-update 会把设置页的筛选变更带回
-  //（跨窗口 localStorage 不实时，这里以 payload 触发的重读兜底）
-  useEffect(() => {
-    if (!lastPayload || !lastPayload.data) return;
-    const names = [...new Set((lastPayload.data.accounts || []).map((a) => a.provider))];
-    const seen = new Set(names);
-    for (const err of (lastPayload.data.errors || [])) {
-      const p = err && err.provider;
-      if (p && p !== "Kimi Monthly Total" && !seen.has(p)) {
-        seen.add(p);
-        names.push(p);
-      }
-    }
-    try {
-      const stored = JSON.parse(localStorage.getItem(DISPLAY_SELECTION_KEY) || "null");
-      if (Array.isArray(stored)) {
-        const storedSet = new Set(stored.filter((p) => typeof p === "string"));
-        savedProviders.current = null;
-        setSelectedProviders((prev) => {
-          const prevKey = [...prev].sort().join("|");
-          let next = new Set(names.filter((name) => storedSet.has(name)));
-          // 自愈：筛选结果为空（旧数据/全被过滤）时回退为显示全部，避免看板空白
-          if (next.size === 0 && names.length > 0) next = new Set(names);
-          const nextKey = [...next].sort().join("|");
-          return prevKey === nextKey ? prev : next;
-        });
-        knownProviders.current = names;
-        return;
-      }
-    } catch {}
-    const prevAll = knownProviders.current.length > 0
-      && selectedProviders.size === knownProviders.current.length;
-    if (knownProviders.current.length === 0 && names.length > 0) {
-      const next = savedProviders.current === null
-        ? new Set(names)
-        : new Set(names.filter((name) => savedProviders.current.has(name)));
-      savedProviders.current = null;
-      setSelectedProviders(next);
-      try { localStorage.setItem(DISPLAY_SELECTION_KEY, JSON.stringify([...next])); } catch {}
-    } else if (prevAll) {
-      setSelectedProviders(new Set(names));
-    } else {
-      setSelectedProviders((prev) => new Set([...prev].filter((name) => names.includes(name))));
-    }
-    knownProviders.current = names;
-  }, [lastPayload]);
-
+  const [display, setDisplay] = useState(readDisplay);
+  const [preferred, setPreferred] = useState(() => {
+    try { return localStorage.getItem(BOARD_PROVIDER_KEY) || ""; } catch { return ""; }
+  });
+  const accounts = lastPayload?.data?.accounts || [];
+  const errors = lastPayload?.data?.errors || [];
+  const states = useAgentAccountStates(accounts);
+  const { providers, provider, visible } = boardQuotaView(
+    accounts.filter((account) => matchesViewedAccount(account, accounts, states)), preferred, display, errors,
+  );
   useEffect(() => {
     window.api.getPinState().then(setPinned);
-    return () => {};
-  }, []);
-
-  // 升级执行（确认后异步进行；卡片显示动态提醒，结果由全局消息提醒展示）
-  const beginUpgrade = useCallback(async (targets) => {
-    const data = (lastPayload && lastPayload.data) || {};
-    const duplicate = getUpgradingTargets(install, data).some((target) => targets.includes(target));
-    if (duplicate) return;
-    try {
-      const result = await window.api.upgrade(targets, data.environment, data.windows_setup_script);
-      setInstallResult({ ok: Boolean(result && result.ok), error: result && result.error });
-    } catch (err) {
-      setInstallResult({ ok: false, error: String(err.message || err) });
-    }
-  }, [install.runs, lastPayload]);
-
-  useEffect(() => {
-    const onResize = () => {
-      const natural = document.body.offsetHeight;
-      setCompact(window.innerHeight < natural - 4);
+    const onStorage = (event) => {
+      if (!event.key || event.key === DISPLAY_SELECTION_KEY || event.key === DISPLAY_ORDER_KEY) setDisplay(readDisplay());
     };
-    window.addEventListener("resize", onResize);
-    return () => window.removeEventListener("resize", onResize);
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
   }, []);
 
-  const fitWindow = useCallback(() => {
-    requestAnimationFrame(() => {
-      // 必须在未折叠状态下测量,否则会得到"只含文字"的偏小高度
-      document.body.classList.remove("compact");
-      window.api.fitHeight(document.body.offsetHeight);
-    });
-  }, []);
+  // 测量内容自身，避免把 #root 的 100vh 最小高度当成内容高度。
+  useLayoutEffect(() => {
+    const element = frame.current;
+    const observer = new ResizeObserver(() => window.api.fitHeight(element.offsetHeight));
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [provider]);
 
-  useEffect(() => {
-    fitWindow();
-  });
-
-  const data = lastPayload && lastPayload.data;
-  const allAccounts = (data && data.accounts) || [];
-  const accountStates = useAgentAccountStates(allAccounts);
-  const matchesActiveAccount = (item) => {
-    const provider = agentProviderKey(item.provider);
-    if (!provider) return true;
-    const providerAccounts = allAccounts.filter((account) => account.provider === item.provider);
-    const index = providerAccounts.indexOf(item);
-    const id = item.account_id || (index >= 0 ? agentAccountId(item, index) : "default");
-    if (accountStates[provider].defaultRemoved && id === "default") return false;
-    return id === accountStates[provider].viewId;
+  const changeProvider = (event) => {
+    const next = event.target.value;
+    setPreferred(next);
+    try { localStorage.setItem(BOARD_PROVIDER_KEY, next); } catch {}
+    window.api.resetFit();
+    window.scrollTo(0, 0);
   };
-  // 与用量分析配额区同序：每家合并为当前账号的一张卡。
-  const accounts = sortByDisplayOrder(
-    allAccounts.filter((account) => selectedProviders.has(account.provider) && matchesActiveAccount(account)),
-    (a) => a.provider,
-  );
-  const visibleErrors = sortByDisplayOrder(
-    ((data && data.errors) || [])
-      .filter((error) => selectedProviders.has(error.provider)
-        && matchesActiveAccount(error)
-        && !String((error && error.error) || "").includes("kimi_web_")
-        && !dismissedErrors[`${error.provider}:${error.account_id || ""}:${error.error}`]),
-    (e) => e.provider || "",
-  );
-  const versions = (data && data.versions) || {};
-
-  // 错误卡片自动淡出
-  useEffect(() => {
-    const timers = visibleErrors.map((err, i) => {
-      const key = `${err.provider}:${err.account_id || ""}:${err.error}`;
-      return setTimeout(() => {
-        setDismissedErrors((prev) => ({ ...prev, [key]: true }));
-      }, 8000 + i * 400);
-    });
-    return () => timers.forEach(clearTimeout);
-  }, [visibleErrors.map((e) => `${e.provider}:${e.account_id || ""}:${e.error}`).join("|")]);
-
-  // 全局错误（如数据抓取超时）同样淡出，避免长期占据看板
-  const fatalError = lastPayload && lastPayload.error;
-  useEffect(() => {
-    if (!fatalError) return;
-    const timer = setTimeout(() => setFatalErrorDismissed(fatalError), 8000);
-    return () => clearTimeout(timer);
-  }, [fatalError]);
-
   return (
-    <>
-      <div className={`content${compact ? " compact" : ""}`}>
-        {lastPayload && lastPayload.error && fatalErrorDismissed !== lastPayload.error && (
-          <div className="error-card">{lastPayload.error}</div>
-        )}
-        {knownProviders.length > 0 && selectedProviders.size === 0 ? (
-          <div className="status">{t("board.noProviders")}</div>
-        ) : null}
-        {accounts.map((account) => {
-          const updated = account.fetched_at
-            ? new Date(account.fetched_at).toLocaleTimeString("en-GB", { hour12: false })
-            : "";
-          const info = versions[account.provider] || {};
-          const membership = account.membership;
-          const providerKey = agentProviderKey(account.provider);
-          const webSession = account.web_session;
-          const webState = webSession && webSession.state;
-          const webAuthIssue = webState === "expired" || webState === "missing";
-          return (
-            <div className="provider" key={account.provider} data-provider-key={providerKey || undefined}>
-              <div className="provider-head">
-                <BrandIcon of={account.provider} size={16} />
-                <span className="provider-name">{account.provider}</span>
-                {info.current && info.latest && isNewerVersion(info.latest, info.current) ? (
-                  <span
-                    className="ver upgrade"
-                    role="button"
-                    tabIndex={0}
-                    title={t("upgrade.click")}
-                    onClick={() => setUpgradeProvider(account.provider)}
-                    onKeyDown={activateOnKeys(() => setUpgradeProvider(account.provider))}
-                  >
-                    v{info.current} <span className="new">→ {info.latest}</span>
-                  </span>
-                ) : info.current ? (
-                  <span className="ver">v{info.current}</span>
-                ) : null}
-                <AgentAccountControl provider={providerKey} state={accountStates[providerKey]} />
-                <span className="plan">{account.plan || "unknown"}</span>
-                {upgrading && Array.isArray(upgrading.targets) && upgrading.targets.includes(account.provider) ? (
-                  <span className="upgrading-badge"><span className="spin-dot" />{t("upgrade.runningBadge")}</span>
-                ) : null}
-                {account.stale ? (
-                  <span className="stale-tag" title={t("dash.quotaStaleHint")}>{t("dash.quotaStale")}</span>
-                ) : null}
-                <span className="updated">{updated}</span>
+    <div className="board-frame" ref={frame}>
+      <Titlebar>
+        {/* 原生菜单可跨出只有一条额度的矮窗口，完整显示所有选项。 */}
+        <select className="control board-filter" aria-label={t("board.filter")} value={provider} onChange={changeProvider}>
+          <option value="">{t("dash.agentAll")}</option>
+          {providers.map((name) => <option value={name} key={name}>{SHORT_NAMES[name] || name}</option>)}
+        </select>
+        <span className="btn-spacer" />
+        <button type="button" className="btn" title={t("tip.expand")} onClick={() => window.api.openFullDashboard()}>
+          <ExpandIcon />
+        </button>
+        <button type="button" className={`btn${pinned ? " active" : ""}`} aria-pressed={pinned}
+          title={t("tip.pin")} onClick={async () => setPinned(await window.api.togglePin())}>
+          <PinIcon />
+        </button>
+      </Titlebar>
+      <div className="board-quotas">
+        {visible.map((account) => (
+          <section key={account.provider} className={`board-group${account.stale ? " stale" : ""}`}
+            aria-label={account.provider} data-provider-key={agentProviderKey(account.provider) || undefined}>
+            {!provider ? (
+              <div className="board-agent" title={account.provider}>
+                <BrandIcon of={account.provider} size={14} />
+                <span>{SHORT_NAMES[account.provider] || account.provider}</span>
               </div>
-              {account.provider === "Kimi Code" && webState && webState !== "ok" ? (
-                <div className={`kimi-web-notice ${webAuthIssue ? "auth" : "warn"}`} title={webSession.message || ""}>
-                  <span className="kimi-web-notice-text">
-                    {webAuthIssue
-                      ? t(webState === "missing" ? "dash.kimiWebMissing" : "dash.kimiWebExpired")
-                      : t(webState === "degraded" ? "dash.kimiWebDegraded" : "dash.kimiWebError")}
-                  </span>
-                  <button
-                    type="button"
-                    className="kimi-web-btn"
-                    onClick={() => (webAuthIssue ? setKimiAuthAccount(account) : window.api.refresh())}
-                  >
-                    {webAuthIssue ? t("dash.kimiWebReauth") : t("state.retry")}
-                  </button>
-                </div>
-              ) : null}
-              {membership && membership.error ? (
-                <div className="membership error">{membership.error}</div>
-              ) : membership && membership.purchased_at && membership.ends_at ? (
-                (() => {
-                  const autoRenew = Boolean(membership.auto_renew);
-                  const endMs = new Date(membership.ends_at).getTime();
-                  if (!Number.isFinite(endMs)) return null;
-                  const seconds = Math.floor((endMs - Date.now()) / 1000);
-                  const status = seconds >= 0
-                    ? { text: `${autoRenew ? "renews" : "ends"} in ${fmtSpan(seconds)}`, ended: false }
-                    : { text: `ended ${fmtSpan(-seconds)} ago`, ended: true };
-                  const pad = (n) => String(n).padStart(2, "0");
-                  const endDate = new Date(membership.ends_at);
-                  return (
-                    <div className="membership">
-                      <div className={`membership-end${status.ended ? " ended" : ""}`}>
-                        <span>{autoRenew ? "Renews" : "Ends"}</span>
-                        <strong>
-                          {endDate.getFullYear()}-{pad(endDate.getMonth() + 1)}-{pad(endDate.getDate())}{" "}
-                          {pad(endDate.getHours())}:{pad(endDate.getMinutes())}:{pad(endDate.getSeconds())}
-                        </strong>
-                        <em>{status.text}</em>
-                      </div>
-                    </div>
-                  );
-                })()
-              ) : null}
-              {(account.stats || []).length > 0 ? (
-                <div className="qstats">
-                  {account.stats.map((s, index) => (
-                    <div className="qstat" key={`stat-${index}`}>
-                      <span className="qstat-label">{s.label}</span>
-                      <span className="qstat-value">{s.value}</span>
-                      {s.sub ? <span className="qstat-sub">{s.sub}</span> : null}
-                    </div>
-                  ))}
-                </div>
-              ) : null}
-              {(account.extra_lines || []).map((line, index) => (
-                <div className="qextra" key={`extra-${index}`}>{line}</div>
+            ) : null}
+            <div className="board-windows">
+              {account.windows.map((quota, index) => (
+                <QuotaRow key={`${quota.label}:${index}`} account={account} quota={quota} />
               ))}
-              {(account.windows || []).map((w, index) => {
-                const pct = w.used_percent == null ? 0 : Math.max(0, Math.min(100, w.used_percent));
-                const fraction = timeFractionOf(w);
-                const resetText = fmtReset(w.reset_after_seconds);
-                const showUsage = w.usage && (account.provider !== "GLM" || String(w.label || "").startsWith("Start"));
-                return (
-                  <div className="quota" key={index}>
-                    <div className="quota-row">
-                      <span>{w.label}</span>
-                      <span className="pct">
-                        {pct.toFixed(1)}%
-                        {resetText ? <span className="reset"> · {resetText}</span> : null}
-                        {showUsage ? <span className="usage"> · Usage {w.usage}</span> : null}
-                      </span>
-                    </div>
-                    <div className="bar">
-                      <div className={`fill ${levelClass(pct)}`} style={{ width: `${pct}%` }} />
-                      {fraction != null
-                        ? <div className="marker" style={{ left: `${(fraction * 100).toFixed(1)}%` }} />
-                        : null}
-                    </div>
-                    {w.sub ? <div className="qwin-sub">{w.sub}</div> : null}
-                  </div>
-                );
-              })}
-              <ResetChances account={account} />
             </div>
-          );
-        })}
-        {visibleErrors.map((err) => {
-          const providerKey = agentProviderKey(err.provider);
-          const accountState = accountStates[providerKey];
-          return (
-            <div
-              className="error-card"
-              data-provider-key={providerKey || undefined}
-              data-account-id={err.account_id || "default"}
-              key={`${err.provider}:${err.account_id || ""}:${err.error}`}
-            >
-              <div className="provider-head error-account-head">
-                <BrandIcon of={err.provider} size={14} />
-                <span className="provider-name">
-                  {err.provider}{accountState && accountState.accounts.length > 1 ? "" : err.account_label ? ` · ${err.account_label}` : ""}
-                </span>
-                <AgentAccountControl provider={providerKey} state={accountState} />
-              </div>
-              <div>{err.error}</div>
-            </div>
-          );
-        })}
-        {!lastPayload && <div className="status">{t("state.loading")}</div>}
-        {lastPayload && !lastPayload.error && accounts.length === 0
-          && knownProviders.length > 0 && selectedProviders.size > 0 && (
-          <div className="status">{t("state.noData")}</div>
-        )}
+          </section>
+        ))}
+        {!visible.length ? (
+          <div className="board-status" role="status">
+            {t(!lastPayload ? "state.loading" : lastPayload.error || errors.length ? "dash.quotaUnavailable" : "board.noWindows")}
+          </div>
+        ) : null}
       </div>
-
-      {upgradeProvider && (
-        <UpgradeOverlay
-          provider={upgradeProvider}
-          payload={lastPayload || { data: {} }}
-          onClose={() => setUpgradeProvider(null)}
-          onStart={(targets) => beginUpgrade(targets)}
-        />
-      )}
-      {kimiAuthAccount && (
-        <KimiWebAuth
-          account={kimiAuthAccount}
-          onClose={() => setKimiAuthAccount(null)}
-          onSaved={() => window.api.refresh()}
-        />
-      )}
-    </>
+    </div>
   );
 }

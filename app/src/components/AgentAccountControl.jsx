@@ -37,6 +37,7 @@ export default function AgentAccountControl({ provider, state }) {
           className="login-btn agent-account-apply"
           title={t("dash.accountApplyHint")}
           disabled={state.switching}
+          aria-busy={state.switching}
           onClick={() => state.selectAccount(state.viewId)}
         >{t(state.switching ? "state.saving" : "dash.accountApply")}</button>
       ) : null}

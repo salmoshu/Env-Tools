@@ -189,7 +189,16 @@ export function watchExternalTheme(onChange) {
 
 // --- 设置页"显示"面板的 provider 顺序（拖拽重排，Dashboard/看板共用） ---------
 
-const DISPLAY_ORDER_KEY = "ai-usage-monitor.display-provider-order";
+export const DISPLAY_SELECTION_KEY = "ai-usage-monitor.display-providers";
+export const DISPLAY_ORDER_KEY = "ai-usage-monitor.display-provider-order";
+
+export function readDisplaySelection() {
+  try {
+    const stored = JSON.parse(localStorage.getItem(DISPLAY_SELECTION_KEY) || "null");
+    if (Array.isArray(stored)) return new Set(stored.filter((p) => typeof p === "string"));
+  } catch {}
+  return null;
+}
 
 export function readDisplayOrder() {
   try {
@@ -211,8 +220,7 @@ export function mergeDisplayOrder(known) {
 }
 
 // 数组按显示面板顺序重排；未列入的项保持原相对顺序附后（sort 稳定）
-export function sortByDisplayOrder(items, getProvider) {
-  const order = readDisplayOrder();
+export function sortByDisplayOrder(items, getProvider, order = readDisplayOrder()) {
   if (!order || !order.length) return items;
   const rank = new Map(order.map((name, i) => [name, i]));
   const fallback = order.length;

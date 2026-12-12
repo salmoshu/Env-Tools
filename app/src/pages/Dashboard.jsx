@@ -1,12 +1,12 @@
 // 全量窗口默认页：会话用量分析（多 agent）+ 套餐配额总览。
 // 数据两条线：analytics 走 get-analytics（Rust 原生引擎），
-// 配额走 usage-update 广播（60s 定时 + did-finish-load 补推）。
+// 配额走 usage-update 广播（60s 定时 + 订阅时补推）。
 // v0.7.1：配额跟随 agent 筛选、目标默认"全部来源"、token 趋势折线图、i18n。
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AGENT_COLORS, AGENT_LABELS, abbrev, abbrev2, esc, fmtTokens, activateOnKeys, fmt, fmtPct, fmtReset, fmtSpan, fmtTimestamp,
-  isNewerVersion, levelClass, sortByDisplayOrder, timeFractionOf, tipRow, tipTitle,
+  isNewerVersion, levelClass, readDisplaySelection, sortByDisplayOrder, timeFractionOf, tipRow, tipTitle,
 } from "../utils.js";
 import {
   CalendarHeatmap, GroupedBars, DonutChart, LineChart, MODEL_PALETTE,
@@ -20,7 +20,7 @@ import UpgradeOverlay from "../components/UpgradeOverlay.jsx";
 import AgentAccountControl from "../components/AgentAccountControl.jsx";
 import KimiWebAuth from "../components/KimiWebAuth.jsx";
 import { agentAccountId } from "../components/AgentAccountPicker.jsx";
-import { agentProviderKey, useAgentAccountStates } from "../agentAccounts.js";
+import { agentProviderKey, matchesViewedAccount, useAgentAccountStates } from "../agentAccounts.js";
 import {
   compactQuotaEstimateCache, mergeQuotaEstimate, quotaAmountText, quotaEstimateRequest, quotaEstimateResult, quotaEstimateView,
 } from "../quotaEstimate.js";
@@ -87,16 +87,6 @@ const SESSION_GROUP_OPTIONS = ["none", "project", "agent"];
 const SESSION_ROW_CAP = 200;
 // 默认只渲染前 100 行（可一键展开全部）：长表是分析页滚动/渲染的主要开销
 const SESSION_ROW_DEFAULT = 100;
-// 设置页"显示"面板的 provider 勾选（与悬浮看板共用同一 localStorage 键）
-const DISPLAY_SELECTION_KEY = "ai-usage-monitor.display-providers";
-
-function readDisplaySelection() {
-  try {
-    const stored = JSON.parse(localStorage.getItem(DISPLAY_SELECTION_KEY) || "null");
-    if (Array.isArray(stored)) return new Set(stored.filter((p) => typeof p === "string"));
-  } catch {}
-  return null;
-}
 
 const AGENT_PROVIDERS = {
   kimi: ["Kimi Code"],
@@ -916,16 +906,8 @@ export default function Dashboard({ lastPayload, refreshing, onRefresh, visible 
   const versions = (data && data.versions) || {};
   const allAccounts = (data && data.accounts) || [];
   const accountStates = useAgentAccountStates(allAccounts, target === "local" || target === "aggregate");
-  const matchesActiveAccount = (item) => {
-    const provider = agentProviderKey(item.provider);
-    if (!provider) return true;
-    const providerAccounts = allAccounts.filter((account) => account.provider === item.provider);
-    const index = providerAccounts.indexOf(item);
-    const id = item.account_id || (index >= 0 ? agentAccountId(item, index) : "default");
-    if (accountStates[provider].defaultRemoved && id === "default") return false;
-    return id === accountStates[provider].viewId;
-  };
-  const calibrationAccounts = allAccounts.filter(matchesActiveAccount);
+  const isViewed = (item) => matchesViewedAccount(item, allAccounts, accountStates);
+  const calibrationAccounts = allAccounts.filter(isViewed);
   // agent 筛选联动配额：只看 kimi 时配额区只显示 Kimi
   const agentAccounts = filterByAgent(allAccounts, agent);
   // Kimi 网页会话问题已在卡片内联引导，不再重复生成错误卡（兼容旧后端载荷）
@@ -946,8 +928,8 @@ export default function Dashboard({ lastPayload, refreshing, onRefresh, visible 
     }
   }
   // 每家只显示当前账号；账号菜单仍合并完整注册表与 usage 选项。
-  accounts = sortByDisplayOrder(accounts.filter(matchesActiveAccount), (a) => a.provider);
-  shownErrors = sortByDisplayOrder(shownErrors.filter(matchesActiveAccount), (e) => e.provider || "");
+  accounts = sortByDisplayOrder(accounts.filter(isViewed), (a) => a.provider);
+  shownErrors = sortByDisplayOrder(shownErrors.filter(isViewed), (e) => e.provider || "");
 
   // 套餐配额显示口径：百分比（原样）/ token 额度估算（已用/≈总，开关持久化）
   const [quotaTokenMode, setQuotaTokenMode] = useState(() => {

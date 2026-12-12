@@ -35,7 +35,8 @@ const WINDOW_TITLE = "AI Usage Monitor";
 // 全量窗口标题必须与用量看板不同：WSLg 置顶通过 powershell 按标题匹配窗口，
 // 标题相同会把另一个窗口也一起置顶
 const DASHBOARD_TITLE = "Env-Tools";
-const MIN_CONTENT_HEIGHT = 140;
+const BOARD_MIN_WIDTH = 320;
+const BOARD_MIN_HEIGHT = 78; // 38px 标题栏和一行额度
 // WSLg 下 Electron 的 alwaysOnTop 不会穿透到 Windows 窗口管理器,
 // 需要通过 powershell.exe 调 SetWindowPos 在 Windows 侧置顶
 const IS_WSL = Boolean(process.env.WSL_DISTRO_NAME || process.env.WSL_INTEROP);
@@ -68,9 +69,8 @@ let backendRestartTimer = null;
 // 导致之前用 SetWindowPos 设置的置顶样式丢失（表现：切应用后看板被盖住，
 // 拖动一下窗口又恢复）。
 let pinWatchdog = null;
-// 用户手动拖过高度后暂停自动贴合;拖回接近自然高度时恢复
-let manualHeight = false;
-let programmaticResize = false;
+// 用上次的内容高度区分手动调高和自动贴合，横向缩放不影响自动贴合。
+let boardFitHeight = null;
 
 // --- Rust 后端（env-tools-api） ---------------------------------------------
 
@@ -381,6 +381,13 @@ async function fetchUsage() {
 
 let lastUsageJson = "";
 
+// 广播按内容去重。新窗口订阅成功时先单独补齐快照，避免它等到下次额度变化。
+ipcMain.on("usage-ready", (event) => {
+  if (!liveWindows().some((win) => win.webContents === event.sender)) return;
+  if (lastUsageJson) event.sender.send("usage-update", JSON.parse(lastUsageJson));
+  pushUsage().catch(() => {});
+});
+
 async function pushUsage() {
   if (liveWindows().length === 0) return null;
   // 定时刷新、手动刷新和升级后刷新可能同时到达；复用同一
@@ -437,20 +444,19 @@ function createDashboardWindow() {
   // 双击拖拽区触发的原生最大化同样走这两个事件
   mainWin.on("maximize", () => mainWin && mainWin.webContents.send("window-maximized-changed", true));
   mainWin.on("unmaximize", () => mainWin && mainWin.webContents.send("window-maximized-changed", false));
-  // 页面加载完成（含刷新）后立即推一次数据；定时广播最快 60s 后才有下一轮
-  mainWin.webContents.on("did-finish-load", () => pushUsage());
   mainWin.on("blur", () => {
     if (mainWin && mainWin.isAlwaysOnTop()) applyWindowsTopmost(true, 1, DASHBOARD_TITLE);
   });
 }
 
-// 用量看板（小悬浮窗）：按需从全量模式打开，可置顶，设置页住在这里
+// 用量看板按当前可见的额度行数贴合，每次打开独立计算高度。
 function createBoardWindow() {
+  boardFitHeight = null;
   boardWin = new BrowserWindow({
-    width: 420,
-    height: 480,
-    minWidth: 320,
-    minHeight: MIN_CONTENT_HEIGHT,
+    width: 368,
+    height: 160,
+    minWidth: BOARD_MIN_WIDTH,
+    minHeight: BOARD_MIN_HEIGHT,
     useContentSize: true,
     frame: false,
     alwaysOnTop: false,
@@ -471,25 +477,17 @@ function createBoardWindow() {
   }
   boardWin.setTitle(WINDOW_TITLE);
   boardWin.on("closed", () => (boardWin = null));
-  boardWin.webContents.on("did-finish-load", () => pushUsage());
   // 窗口失焦(用户切到其它应用)时立即补挂一次置顶;
   // 已置顶时脚本侧直接跳过,不会把窗口抢回前台
   boardWin.on("blur", () => {
     if (boardWin && boardWin.isAlwaysOnTop()) applyWindowsTopmost(true, 1, WINDOW_TITLE);
   });
-  // 用户手动调整高度后,暂停数据刷新带来的自动贴合;
-  // WSLg 不一定遵守 minHeight,程序强制最小高度(防止拉成一条线)
+  // WSLg 不一定遵守最小高度。
   boardWin.on("resize", () => {
     if (!boardWin) return;
     const [width, height] = boardWin.getContentSize();
-    if (height < MIN_CONTENT_HEIGHT) {
-      programmaticResize = true;
-      boardWin.setContentSize(width, MIN_CONTENT_HEIGHT);
-      setTimeout(() => (programmaticResize = false), 150);
-      manualHeight = true;
-      return;
-    }
-    if (!programmaticResize) manualHeight = true;
+    const [, minHeight] = boardWin.getMinimumSize();
+    if (height < minHeight) boardWin.setContentSize(width, minHeight);
   });
 }
 
@@ -597,7 +595,7 @@ async function focusWindow(getter, creator) {
   creator();
   const created = getter();
   if (!created) return null;
-  // 新窗口首屏数据由 did-finish-load 里的 pushUsage 补推
+  // 首屏数据由渲染层订阅 usage-update 后的 usage-ready 补推。
   await new Promise((resolve) => {
     if (!created.webContents.isLoading()) {
       resolve();
@@ -1389,10 +1387,6 @@ ipcMain.handle("set-settings", async (_event, values) => {
   }
   return result;
 });
-// 设置页和看板共用窗口宽度；切页时允许高度重新贴合内容
-ipcMain.on("settings-open", () => {
-  manualHeight = false;
-});
 ipcMain.handle("save-api-keys", async (_event, values) => {
   const scopedProvider = values && values.provider;
   const scoped = scopedProvider !== undefined || (values && values.api_key !== undefined);
@@ -1513,9 +1507,9 @@ ipcMain.handle("login-agent", async (_event, agent, environment, accountId) => {
     }
   });
 });
-// 切换筛选时清除手动高度状态,让窗口重新贴合内容(避免误触发紧凑折叠)
-ipcMain.on("reset-fit", () => {
-  manualHeight = false;
+// 切换 Agent 后重新贴合所选额度行。
+ipcMain.on("reset-fit", (event) => {
+  if (senderWindow(event) === boardWin) boardFitHeight = null;
 });
 // 悬浮(置顶)开关：标题栏 pin 按钮切换，作用于发起调用的窗口
 ipcMain.handle("toggle-pin", (event) => {
@@ -1531,21 +1525,24 @@ ipcMain.handle("get-pin-state", (event) => {
   const window = senderWindow(event);
   return window ? window.isAlwaysOnTop() : false;
 });
-// 渲染层根据内容高度请求自适应窗口(保持小巧,不出现大片空白);
-// 用户手动拖过高度则暂停自动贴合,拖回接近自然高度时恢复。
-// 只有用量看板窗口使用高度贴合。
-ipcMain.on("fit-height", (_event, height) => {
-  if (!boardWin || boardWin.isDestroyed()) return;
-  const clamped = Math.max(MIN_CONTENT_HEIGHT, Math.min(800, Math.ceil(height)));
+// 渲染层报告 CSS 像素，窗口使用 DIP。放大时至少留出下拉框、窗口按钮和一行额度。
+ipcMain.on("fit-height", (event, height) => {
+  if (!boardWin || boardWin.isDestroyed() || event.sender !== boardWin.webContents || !Number.isFinite(height)) return;
+  const zoom = event.sender.getZoomFactor();
+  const minWidth = Math.max(BOARD_MIN_WIDTH, Math.ceil(180 * zoom));
+  const minHeight = Math.max(BOARD_MIN_HEIGHT, Math.ceil(BOARD_MIN_HEIGHT * zoom));
   const [width, current] = boardWin.getContentSize();
-  if (Math.abs(current - clamped) <= 6) {
-    manualHeight = false;
-    return;
+  const [oldMinWidth, oldMinHeight] = boardWin.getMinimumSize();
+  if (oldMinWidth !== minWidth || oldMinHeight !== minHeight) {
+    boardWin.setMinimumSize(minWidth, minHeight);
   }
-  if (manualHeight) return;
-  programmaticResize = true;
-  boardWin.setContentSize(width, clamped);
-  setTimeout(() => (programmaticResize = false), 150);
+  // 分数缩放时原生尺寸可能有一两个像素的取整误差。
+  const manual = boardFitHeight !== null && Math.abs(current - boardFitHeight) > 2;
+  boardFitHeight = Math.max(minHeight, Math.min(800, Math.ceil(height * zoom)));
+  const next = manual ? Math.max(current, minHeight) : boardFitHeight;
+  if (width < minWidth || current < minHeight || Math.abs(current - next) > 2) {
+    boardWin.setContentSize(Math.max(width, minWidth), next);
+  }
 });
 
 // --- 安装/升级脚本运行器（看板版本徽章升级 + Tools 组件安装共用） ---------------

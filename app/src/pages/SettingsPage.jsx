@@ -5,7 +5,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   activateOnKeys, fmtSpan,
-  mergeDisplayOrder, writeDisplayOrder,
+  DISPLAY_SELECTION_KEY, readDisplaySelection, mergeDisplayOrder, writeDisplayOrder,
   readThemePreference, writeThemePreference, applyTheme,
 } from "../utils.js";
 import { t, useLang, setLang, getLang } from "../i18n.js";
@@ -23,8 +23,6 @@ const UPDATE_PHASE_KEYS = {
   extract: "settings.phaseExtract",
   restart: "settings.phaseRestart",
 };
-
-const DISPLAY_SELECTION_KEY = "ai-usage-monitor.display-providers";
 
 function toLocalInputValue(value) {
   const date = new Date(value);
@@ -253,14 +251,7 @@ function DisplayPanel({ lastPayload }) {
   }, [lastPayload]);
 
   useEffect(() => {
-    try {
-      const stored = JSON.parse(localStorage.getItem(DISPLAY_SELECTION_KEY) || "null");
-      if (Array.isArray(stored)) {
-        setSelectedProviders(new Set(stored.filter((p) => typeof p === "string")));
-        return;
-      }
-    } catch {}
-    if (knownProviders.length > 0) setSelectedProviders(new Set(knownProviders));
+    setSelectedProviders(readDisplaySelection() ?? new Set(knownProviders));
   }, [knownProviders.join("|")]);
 
   // 存储顺序过滤失效 provider、新 provider 附后；payload 刷新不打断未完成的拖拽

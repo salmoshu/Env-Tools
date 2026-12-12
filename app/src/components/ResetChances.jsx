@@ -5,7 +5,7 @@ import { nearQuotaLimit, QUOTA_RESET_THRESHOLD, windowUsagePct } from "../utils.
 import ResetButton from "./ResetButton.jsx";
 import ResetChancesText from "./ResetChancesText.jsx";
 
-// 主窗口和悬浮看板共用同一份次数、hint 入口及外层按钮门槛。
+// 主窗口的额度卡片和到期提示共用同一份重置次数。
 export default function ResetChances({ account }) {
   const [reauthBusy, setReauthBusy] = useState(false);
   const credits = account.rate_limit_reset_credits;
