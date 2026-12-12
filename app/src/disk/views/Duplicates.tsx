@@ -4,6 +4,7 @@ import { listen, type UnlistenFn } from "../adapter";
 import { formatBytes, isWindows } from "../format";
 import type { Reason, Safety } from "../types";
 import { dt } from "../i18n";
+import Select from "../../components/Select.jsx";
 
 type Kind = "files" | "model" | "package";
 type Filter = "all" | "tools" | "files";
@@ -242,14 +243,14 @@ export default function Duplicates({ onRecovered }: { onRecovered: (bytes: numbe
 
   // What a removal would do: per group, the ticked copies other than the one kept.
   const plan = useMemo(() => {
-    return groups
+    return visible
       .map((g) => {
         const keeper = g.copies.find((c) => c.path === keepOverride[g.hash]) ?? g.copies.find((c) => c.keep) ?? g.copies[0];
         const remove = g.copies.filter((c) => c.path !== keeper.path && c.removable && selected.has(c.path));
         return { g, keeper, remove };
       })
       .filter((x) => x.remove.length > 0);
-  }, [groups, keepOverride, selected]);
+  }, [visible, keepOverride, selected]);
 
   const planCopies = plan.flatMap((x) => x.remove);
   const planBytes = planCopies.reduce((a, c) => a + c.reclaim_bytes, 0);
@@ -259,7 +260,7 @@ export default function Duplicates({ onRecovered }: { onRecovered: (bytes: numbe
   const selectAllSafe = () =>
     setSelected(
       new Set(
-        groups.flatMap((g) => {
+        visible.flatMap((g) => {
           const keeper = keeperOf(g);
           return g.copies
             .filter((c) => c.path !== keeper.path && c.removable && c.safety === "safe")
@@ -269,8 +270,10 @@ export default function Duplicates({ onRecovered }: { onRecovered: (bytes: numbe
     );
 
   const removeSelected = async () => {
+    if (busy || !planCopies.length) return;
     setConfirming(false);
     setOutcome(null);
+    setError(null);
     const token = `dupes-rm:${Math.random()}`;
     activeToken.current = token;
     setRemoving(true);
@@ -296,8 +299,12 @@ export default function Duplicates({ onRecovered }: { onRecovered: (bytes: numbe
           .map((g) => ({ ...g, copies: g.copies.filter((c) => !gone.has(c.path)) }))
           .filter((g) => g.copies.length >= 2)
           .map((g) => {
-            const kept = g.copies.find((c) => c.keep) ?? g.copies[0];
-            return { ...g, wasted_bytes: g.copies.filter((c) => c !== kept && c.removable).reduce((a, c) => a + c.reclaim_bytes, 0) };
+            const kept = keeperOf(g);
+            return {
+              ...g,
+              copies: g.copies.map((c) => ({ ...c, keep: c === kept })),
+              wasted_bytes: g.copies.filter((c) => c !== kept && c.removable).reduce((a, c) => a + c.reclaim_bytes, 0),
+            };
           });
         const safe = next.reduce(
           (a, g) => a + g.copies.filter((c) => !c.keep && c.removable && c.safety === "safe").reduce((b, c) => b + c.reclaim_bytes, 0),
@@ -358,7 +365,7 @@ export default function Duplicates({ onRecovered }: { onRecovered: (bytes: numbe
           <h2 className="view-title">{dt("Duplicates")}</h2>
           <p className="view-sub">{dt("Identical files in your folders, and the same model or package stored by several tools")}</p>
         </div>
-        <button className="btn" onClick={scan} disabled={busy || roots.length + (includeCaches ? 1 : 0) === 0}>
+        <button className="btn" onClick={scan} disabled={busy || confirming || roots.length + (includeCaches ? 1 : 0) === 0}>
           {scanning ? dt("Scanning…") : report ? dt("Scan again") : dt("Find duplicates")}
         </button>
       </div>
@@ -402,11 +409,8 @@ export default function Duplicates({ onRecovered }: { onRecovered: (bytes: numbe
           <button className="btn" onClick={addFolder} disabled={busy || !adding.trim()}>{dt("Add folder")}</button>
         </div>
         <div className="dupes-options">
-          <label>{dt("Ignore files smaller than")}{dt(" ")}<select value={minBytes} onChange={(e) => setMinBytes(Number(e.target.value))} disabled={busy}>
-              {MIN_SIZES.map((m) => (
-                <option key={m.bytes} value={m.bytes}>{m.label}</option>
-              ))}
-            </select>
+          <label>{dt("Ignore files smaller than")}{dt(" ")}<Select value={String(minBytes)} ariaLabel={dt("Ignore files smaller than")} onChange={value => setMinBytes(Number(value))} disabled={busy}
+              options={MIN_SIZES.map(m => [String(m.bytes), m.label])} />
           </label>
           <label>
             <input

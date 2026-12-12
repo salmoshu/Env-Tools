@@ -13,7 +13,11 @@ import {
   SERIES_DEFS, StackedBars, ProjectBars,
 } from "../components/charts.jsx";
 import { RefreshIcon } from "../components/Titlebar.jsx";
+import SectionSidebar from "../components/SectionSidebar";
 import Select from "../components/Select.jsx";
+import AnalyticsRange from "../components/AnalyticsRange.jsx";
+import { calendarYear, fetchAnalytics, readPeriod, trendBuckets } from "../analyticsRange.js";
+import { sessionGroups, useSessionPage } from "../useSessionPage.js";
 import ResetChances from "../components/ResetChances.jsx";
 import BrandIcon from "../components/BrandIcon.jsx";
 import UpgradeOverlay from "../components/UpgradeOverlay.jsx";
@@ -30,9 +34,6 @@ import { useInstallState, setInstallResult, upgradingTargets as getUpgradingTarg
 
 const ANALYTICS_REFRESH_MS = 5 * 60 * 1000;
 const LIVE_RATE_REFRESH_MS = 5000;
-// 页面分析口径固定 30 天（v0.7.34 移除范围下拉框后，历史 localStorage 里的
-// "7"/"90" 不再生效——否则按天视图只剩 7 桶、命中率图因点数不足无法缩放）
-const ANALYTICS_DAYS = "30";
 // 首屏秒开：按 目标|agent|范围 缓存最近一次分析载荷，启动先画旧数据，
 // 新鲜数据到达后无缝替换（meta 行的"更新于"时间戳自然暴露陈旧度）
 
@@ -40,9 +41,6 @@ const ANALYTICS_DAYS = "30";
 // 读出再整体写回（同步主线程 IO，单次数 MB），是周期性卡顿的主要来源。
 // 内存 Map 同样避免切组合白屏，只是不再跨重启保留。
 const analyticsMemoryCache = new Map();
-function readAnalyticsCache() {
-  return Object.fromEntries(analyticsMemoryCache);
-}
 
 function writeAnalyticsCache(combo, payload) {
   analyticsMemoryCache.set(combo, payload);
@@ -51,10 +49,7 @@ function writeAnalyticsCache(combo, payload) {
 }
 const AGENT_KEY = "ai-usage-monitor.analytics-agent";
 const TARGET_KEY = "ai-usage-monitor.target";
-const TREND_KEY = "ai-usage-monitor.trend-granularity";
-// 长窗口粒度的拉取天数：按周=90 天（约 13 周）、按月=365 天（约 12 个月）；
-// 按小时/按天用主视图 30 天口径（按天恰为一个月，按小时为今日 24 小时）
-const TREND_EXT_DAYS = { week: 90, month: 365 };
+const TREND_KEY = "ai-usage-monitor.history-granularity";
 // 会话明细：分组 / 排序偏好持久化；可排序的数值列（表头点击切换升降序）
 const SESSIONS_SORT_KEY = "ai-usage-monitor.sessions-sort";
 const SESSIONS_GROUP_KEY = "ai-usage-monitor.sessions-group";
@@ -74,20 +69,17 @@ const ANALYTICS_VIEW_KEY = "ai-usage-monitor.analytics-view";
 const ANALYTICS_VIEWS = ["overview", "trends", "projects", "sessions"];
 const ANALYTICS_NAV = [
   { group: "", items: [
-    { id: "overview", icon: "◎", labelKey: "dash.navOverview", subKey: "dash.navOverviewSub" },
+    { id: "overview", icon: "◎", label: "dash.navOverview", sub: "dash.navOverviewSub" },
   ] },
   { group: "dash.navGroupUsage", items: [
-    { id: "trends", icon: "↗", labelKey: "dash.navTrends", subKey: "dash.navTrendsSub" },
-    { id: "projects", icon: "▥", labelKey: "dash.navProjects", subKey: "dash.navProjectsSub" },
+    { id: "trends", icon: "↗", label: "dash.navTrends", sub: "dash.navTrendsSub" },
+    { id: "projects", icon: "▥", label: "dash.navProjects", sub: "dash.navProjectsSub" },
   ] },
   { group: "dash.navGroupDetail", items: [
-    { id: "sessions", icon: "≣", labelKey: "dash.navSessions", subKey: "dash.navSessionsSub" },
+    { id: "sessions", icon: "≣", label: "dash.navSessions", sub: "dash.navSessionsSub" },
   ] },
 ];
 const SESSION_GROUP_OPTIONS = ["none", "project", "agent"];
-const SESSION_ROW_CAP = 200;
-// 默认只渲染前 100 行（可一键展开全部）：长表是分析页滚动/渲染的主要开销
-const SESSION_ROW_DEFAULT = 100;
 
 const AGENT_PROVIDERS = {
   kimi: ["Kimi Code"],
@@ -103,12 +95,6 @@ const AGENT_PROVIDERS = {
 const AGENT_FILTER_OPTIONS = Object.entries(AGENT_LABELS)
   .filter(([value]) => value !== "glm" && value !== "deepseek");
 const AGENT_FILTER_VALUES = new Set(AGENT_FILTER_OPTIONS.map(([value]) => value));
-
-const MONTH_SHORT = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-
-function shortDateLabel(date) {
-  return date.slice(5);
-}
 
 function RateModelLabel({ agent, model }) {
   const agentLabel = AGENT_LABELS[agent] || agent || "—";
@@ -250,7 +236,7 @@ const QUOTA_WEEKLY_WINDOWS = [
   { field: "five_hour", label: "5h", color: "var(--c-output)", dash: "2 4" },
 ];
 
-function QuotaWeeklyCard({ target, weekStart, accounts, visible }) {
+function QuotaWeeklyCard({ target, weekStart, accounts, visible, period }) {
   const [snapshot, setSnapshot] = useState(null);
   const [provider, setProvider] = useState(() => {
     try {
@@ -261,7 +247,7 @@ function QuotaWeeklyCard({ target, weekStart, accounts, visible }) {
   const providerName = { kimi: "Kimi Code", codex: "OpenAI Codex", glm: "GLM" }[provider];
   const account = accounts.find((item) => item.provider === providerName);
   const accountId = account ? agentAccountId(account) : null;
-  const queryKey = accountId ? JSON.stringify([target, provider, accountId, weekStart]) : null;
+  const queryKey = accountId ? JSON.stringify([target, provider, accountId, weekStart, period]) : null;
   useEffect(() => {
     if (!visible || !queryKey) return;
     let cancelled = false;
@@ -272,7 +258,7 @@ function QuotaWeeklyCard({ target, weekStart, accounts, visible }) {
       let result;
       try {
         result = window.api.getQuotaWeekly
-          ? await window.api.getQuotaWeekly(target, provider, accountId, weekStart)
+          ? await window.api.getQuotaWeekly(target, provider, accountId, weekStart, period)
           : { ok: false, unsupported: true };
       } catch {} finally { pending = false; }
       if (cancelled) return;
@@ -290,7 +276,7 @@ function QuotaWeeklyCard({ target, weekStart, accounts, visible }) {
     const timer = setInterval(refresh, ANALYTICS_REFRESH_MS);
     const off = window.api.onAnalyticsInvalidated(refresh);
     return () => { cancelled = true; clearInterval(timer); off?.(); };
-  }, [target, provider, accountId, weekStart, queryKey, visible]);
+  }, [target, provider, accountId, weekStart, queryKey, visible, period]);
   const currentSnapshot = snapshot?.key === queryKey ? snapshot : null;
   const weeks = currentSnapshot?.weeks || [];
   const series = QUOTA_WEEKLY_WINDOWS.map(({ field, label, color }) => ({
@@ -315,7 +301,7 @@ function QuotaWeeklyCard({ target, weekStart, accounts, visible }) {
     : !currentSnapshot ? "state.loading"
       : currentSnapshot.unsupported ? "dash.quotaWeeklyUnsupported"
         : currentSnapshot.failed ? "dash.quotaWeeklyFailed" : "dash.quotaWeeklyNoEstimate";
-  const mmdd = (date) => date.slice(5);
+  const crossesYears = weeks[0]?.start.slice(0, 4) !== weeks.at(-1)?.end.slice(0, 4);
   return (
     <section className="card quota-weeks">
       <div className="card-head-row">
@@ -338,12 +324,12 @@ function QuotaWeeklyCard({ target, weekStart, accounts, visible }) {
         key={queryKey}
         className="tall"
         zoomable
-        labels={weeks.map((w) => mmdd(w.start))}
+        labels={weeks.map((w) => crossesYears ? w.start : w.start.slice(5))}
         series={series}
         refLines={refLines}
         columnTip={(i) => {
           const week = weeks[i];
-          const range = `${mmdd(week.start)}–${mmdd(week.end)}`;
+          const range = `${week.start} – ${week.end}`;
           const current = week.current ? ` · ${t("dash.quotaWeekCurrent")}` : "";
           const details = series.map(({ label, color, data }) => data[i] == null
             ? "" : tipRow(label, `≈ ${fmtTokens(data[i])}`, color)).join("");
@@ -593,7 +579,7 @@ function filterByAgent(list, agent) {
 }
 
 export default function Dashboard({ lastPayload, refreshing, onRefresh, visible = true }) {
-  const [analytics, setAnalytics] = useState(null);
+  const [report, setReport] = useState(null);
   const [view, setView] = useState(() => {
     try {
       const saved = localStorage.getItem(ANALYTICS_VIEW_KEY);
@@ -608,7 +594,8 @@ export default function Dashboard({ lastPayload, refreshing, onRefresh, visible 
   };
   const [analyticsError, setAnalyticsError] = useState("");
   const [busy, setBusy] = useState(false);
-  const [days] = useState(ANALYTICS_DAYS);
+  const [period, setPeriod] = useState(readPeriod);
+  const [calendarSelection, setCalendarSelection] = useState(null);
   const [agent, setAgent] = useState(() => {
     try {
       const saved = localStorage.getItem(AGENT_KEY) || "all";
@@ -626,6 +613,8 @@ export default function Dashboard({ lastPayload, refreshing, onRefresh, visible 
   const [target, setTarget] = useState(() => {
     try { return localStorage.getItem(TARGET_KEY) || "aggregate"; } catch { return "aggregate"; }
   });
+  const analyticsKey = JSON.stringify([target, agent, period]);
+  const analytics = report?.key === analyticsKey ? report.payload : null;
   const [usage, setUsage] = useState(null);
   const [sessionsSort, setSessionsSort] = useState(() => {
     try {
@@ -720,11 +709,9 @@ export default function Dashboard({ lastPayload, refreshing, onRefresh, visible 
   const [trendGran, setTrendGran] = useState(() => {
     try {
       const saved = localStorage.getItem(TREND_KEY);
-      return ["hourly", "day", "week", "month"].includes(saved) ? saved : "day";
-    } catch { return "day"; }
+      return ["hourly", "day", "week", "month"].includes(saved) ? saved : "auto";
+    } catch { return "auto"; }
   });
-  // 按月/按年需要更长数据窗口：单独拉取，避免影响主视图的 30 天口径
-  const [trendExt, setTrendExt] = useState(null);
   // 周起点与速度口径（设置页）：趋势分桶边界与 Speed 列/速率卡的计算方式
   const [weekStart, setWeekStart] = useState("monday");
   const [speedMode, setSpeedMode] = useState("gen");
@@ -805,13 +792,13 @@ export default function Dashboard({ lastPayload, refreshing, onRefresh, visible 
     return () => clearInterval(timer);
   }, [target, refreshUsage]);
 
-  const requestAnalytics = useCallback(async (nextDays, nextAgent, nextTarget, force = false) => {
-    const combo = `${nextTarget}|${nextAgent}|${nextDays}`;
+  const requestAnalytics = useCallback(async (nextPeriod, nextAgent, nextTarget, force = false) => {
+    const combo = JSON.stringify([nextTarget, nextAgent, nextPeriod]);
     // 组合切换（含首次进入）时先画该组合的缓存载荷，冷扫描期间不白屏
     if (analyticsCombo.current !== combo) {
       analyticsCombo.current = combo;
       analyticsHash.current = "";
-      setAnalytics(readAnalyticsCache()[combo] || null);
+      setReport({ key: combo, payload: analyticsMemoryCache.get(combo) || null });
       setAnalyticsError("");
       setBusy(false);
     }
@@ -827,16 +814,16 @@ export default function Dashboard({ lastPayload, refreshing, onRefresh, visible 
       if (analyticsCombo.current === combo) setBusy(true);
     }, 200);
     try {
-      const result = await window.api.getAnalytics(nextDays, nextAgent, nextTarget);
+      const result = await fetchAnalytics(nextPeriod, nextAgent, nextTarget);
       // 慢的 WSL 查询不能挡住选取本机，也不能用迟到的结果盖掉当前目标。
       if (analyticsCombo.current !== combo) return;
       if (result && result.ok && result.analytics) {
         // 内容没变就不 setAnalytics：定时刷新此前每分钟都强制整页重渲染。
         // 指纹由后端算好，避免在渲染进程对大 JSON 做序列化
         const fingerprint = result.analytics.content_hash || JSON.stringify(result.analytics);
-        if (fingerprint !== analyticsHash.current) {
+        if (force || fingerprint !== analyticsHash.current) {
           analyticsHash.current = fingerprint;
-          setAnalytics(result.analytics);
+          setReport({ key: combo, payload: result.analytics });
           writeAnalyticsCache(combo, result.analytics);
         }
         setAnalyticsError("");
@@ -852,7 +839,7 @@ export default function Dashboard({ lastPayload, refreshing, onRefresh, visible 
       analyticsInFlight.current.delete(combo);
       if (analyticsCombo.current === combo) {
         setBusy(false);
-        if (request.queued) requestAnalytics(nextDays, nextAgent, nextTarget);
+        if (request.queued) requestAnalytics(nextPeriod, nextAgent, nextTarget, true);
       }
     }
   }, []);
@@ -873,32 +860,18 @@ export default function Dashboard({ lastPayload, refreshing, onRefresh, visible 
   }, []);
 
   useEffect(() => {
-    requestAnalytics(days, agent, target);
-    const timer = setInterval(() => requestAnalytics(days, agent, target), ANALYTICS_REFRESH_MS);
+    requestAnalytics(period, agent, target);
+    const timer = setInterval(() => requestAnalytics(period, agent, target), ANALYTICS_REFRESH_MS);
     return () => clearInterval(timer);
-  }, [days, agent, target, requestAnalytics]);
+  }, [period, agent, target, requestAnalytics]);
 
   // 手动刷新（页头/全屏卡/配额错误卡的重试按钮）会清空后端分析缓存并广播
   // analytics-invalidated：在此重拉，让图表与配额卡一起变新——此前没人订阅
   // 该广播，手动刷新只更新配额区，图表区看起来"没反应"
   useEffect(() => window.api.onAnalyticsInvalidated(() => {
     refreshUsage(target);
-    requestAnalytics(days, agent, target, true);
-  }), [days, agent, target, requestAnalytics, refreshUsage]);
-
-  // 按月拉 365 天、按年拉 5 年；agent/target 切换后旧数据作废重拉
-  useEffect(() => {
-    const need = TREND_EXT_DAYS[trendGran];
-    if (!need) return;
-    if (trendExt && trendExt.days >= need && trendExt.agent === agent && trendExt.target === target) return;
-    let cancelled = false;
-    window.api.getAnalytics(need, agent, target).then((result) => {
-      if (!cancelled && result && result.ok && result.analytics) {
-        setTrendExt({ days: need, agent, target, analytics: result.analytics });
-      }
-    }).catch(() => {});
-    return () => { cancelled = true; };
-  }, [trendGran, agent, target]);
+    requestAnalytics(period, agent, target, true);
+  }), [period, agent, target, requestAnalytics, refreshUsage]);
 
   const usagePayload = target === "local" || target === "aggregate"
     ? lastPayload
@@ -943,11 +916,14 @@ export default function Dashboard({ lastPayload, refreshing, onRefresh, visible 
   const quotaEstimates = useQuotaEstimates(calibrationAccounts, target);
 
   // --- 分析数据派生 ---
-  const dayList = (analytics && analytics.day_list) || [];
-  const shortDays = dayList.map(shortDateLabel);
+  const { buckets, labels, unit } = useMemo(
+    () => trendBuckets(analytics, trendGran, weekStart), [analytics, trendGran, weekStart],
+  );
+  const activity = useMemo(() => calendarYear(analytics, calendarSelection), [analytics, calendarSelection]);
+  const unitLabel = t({ day: "dash.trendDaily", week: "dash.trendWeekly", month: "dash.trendMonthly" }[unit]);
+  const chartKey = `${analyticsKey}|${unit}|${weekStart}`;
   const rank = (analytics && analytics.model_rank) || [];
   const models = (analytics && analytics.models) || [];
-  const dailyModel = (analytics && analytics.daily_model) || {};
   const topModels = rank.slice(0, 8);
   const otherTotal = rank.slice(8).reduce((sum, item) => sum + item.total, 0);
   const pieItems = topModels.map((item, i) => ({
@@ -957,96 +933,26 @@ export default function Dashboard({ lastPayload, refreshing, onRefresh, visible 
   }));
   if (otherTotal > 0) pieItems.push({ name: "other", value: otherTotal, color: "#8D9390" });
 
-  const daily = analytics && analytics.daily;
-
-  // --- 每日 Token（按小时/按天/按周/按月/按年分桶的构成堆叠柱） ---
-  const trendNeed = TREND_EXT_DAYS[trendGran] || 0;
-  const trendExtValid = trendExt && trendExt.days >= trendNeed
-    && trendExt.agent === agent && trendExt.target === target;
-  const trendSource = trendNeed ? (trendExtValid ? trendExt.analytics : null) : analytics;
-  const trend = useMemo(() => {
-    if (trendGran === "hourly") {
-      const rows = (analytics && analytics.today_hourly) || [];
-      return {
-        labels: rows.map((entry) => String(entry.hour).padStart(2, "0")),
-        series: SERIES_DEFS.map(([key, , color]) => ({ color, data: rows.map((entry) => entry[key]) })),
-        tips: rows.map((entry, i) =>
-          `<b>${String(i).padStart(2, "0")}:00 – ${String(i).padStart(2, "0")}:59</b>` +
-          SERIES_DEFS.map(([key, name, color]) =>
-            `<div class="tt-row"><span class="swatch" style="background:${color}"></span>${name}` +
-            `<span class="tt-val">${fmtTokens(entry[key])}</span></div>`).join("") +
-          `<div class="tt-row">${t("dash.ttTotal")}<span class="tt-val">${fmtTokens(entry.total)}</span></div>` +
-          `<div class="tt-row">${t("dash.ttRequests")}<span class="tt-val">${fmt(entry.requests)}</span></div>`),
-      };
-    }
-    const list = (trendSource && trendSource.day_list) || [];
-    const rows = (trendSource && trendSource.daily) || [];
-    const tip = (label, value) =>
-      `<b>${label}</b><div class="tt-row">${t("dash.tokens")}<span class="tt-val">${fmtTokens(value || 0)}</span></div>`;
-    if (trendGran === "day") {
-      return {
-        labels: list.map(shortDateLabel),
-        series: SERIES_DEFS.map(([key, , color]) => ({ color, data: rows.map((e) => e[key]) })),
-        values: rows.map((e) => e.total || 0),
-        tips: list.map((day, i) => tip(shortDateLabel(day), rows[i]?.total)),
-      };
-    }
-    const labels = [];
-    const values = [];
-    const tips = [];
-    const seriesAgg = SERIES_DEFS.map(() => []);
-    let acc = 0;
-    let accKeys = SERIES_DEFS.map(() => 0);
-    let bucketStartIdx = 0;
-    const flush = (startIdx, endIdx) => {
-      const label = trendGran === "week"
-        ? list[startIdx].slice(5)
-        : `${MONTH_SHORT[Number(list[startIdx].slice(5, 7)) - 1]} '${list[startIdx].slice(2, 4)}`;
-      labels.push(label);
-      values.push(acc);
-      SERIES_DEFS.forEach((_, k) => seriesAgg[k].push(accKeys[k]));
-      tips.push(tip(label, acc));
-      acc = 0;
-      accKeys = SERIES_DEFS.map(() => 0);
-    };
-    for (let i = 0; i < list.length; i++) {
-      const day = new Date(`${list[i]}T00:00:00`);
-      acc += rows[i]?.total || 0;
-      SERIES_DEFS.forEach(([key], k) => { accKeys[k] += rows[i]?.[key] || 0; });
-      const boundary = trendGran === "week"
-        ? day.getDay() === (weekStart === "sunday" ? 0 : 1)
-        : day.getDate() === 1;
-      if (boundary && i > 0 && i > bucketStartIdx) {
-        flush(bucketStartIdx, i - 1);
-        bucketStartIdx = i;
-      }
-      if (i === list.length - 1) flush(bucketStartIdx, i);
-    }
-    return {
-      labels,
-      values,
-      tips,
-      series: SERIES_DEFS.map(([, , color], k) => ({ color, data: seriesAgg[k] })),
-    };
-  }, [trendSource, trendGran, weekStart, analytics]);
-
-  const dailyChart = trend.labels.length > 0 && (
+  const hourly = trendGran === "hourly";
+  const trendRows = hourly ? (analytics?.today_hourly || []) : buckets;
+  const trendLabels = hourly ? trendRows.map((row) => String(row.hour).padStart(2, "0")) : labels;
+  const dailyChart = view === "trends" && trendLabels.length > 0 && (
     <StackedBars
       className="tall"
       zoomable
-      labels={trend.labels}
-      series={trend.series}
+      key={hourly ? "hourly" : chartKey}
+      labels={trendLabels}
+      series={SERIES_DEFS.map(([key, , color]) => ({ color, data: trendRows.map((row) => row[key]) }))}
       columnTip={(i, total) => {
-        // 按天粒度保留构成/请求/缓存命中率明细；其余粒度用各自聚合提示
-        if (trendGran !== "day") return trend.tips[i];
-        const entry = (daily || [])[i] || {};
-        return `<b>${entry.date || ""}</b>` +
+        const entry = trendRows[i];
+        const label = hourly ? `${trendLabels[i]}:00 – ${trendLabels[i]}:59` : entry.date;
+        return `<b>${esc(label)}</b>` +
           SERIES_DEFS.map(([key, name, color]) =>
             `<div class="tt-row"><span class="swatch" style="background:${color}"></span>${name}` +
             `<span class="tt-val">${fmtTokens(entry[key])}</span></div>`).join("") +
           `<div class="tt-row">${t("dash.ttTotal")}<span class="tt-val">${fmtTokens(total)}</span></div>` +
           `<div class="tt-row">${t("dash.ttRequests")}<span class="tt-val">${fmt(entry.requests)}</span></div>` +
-          `<div class="tt-row">${t("dash.ttCacheHit")}<span class="tt-val">${fmtPct(entry.cache_hit_rate)}</span></div>`;
+          (hourly ? "" : `<div class="tt-row">${t("dash.ttCacheHit")}<span class="tt-val">${fmtPct(entry.cache_hit_rate)}</span></div>`);
       }}
     />
   );
@@ -1054,9 +960,7 @@ export default function Dashboard({ lastPayload, refreshing, onRefresh, visible 
   const kpi = (analytics && analytics.kpi) || {};
   const liveRate = useLiveRate(target, agent, expandedCard === "rate", visible && view === "overview");
   const rateData = liveRate || kpi.rate;
-  // 缓存命中率 KPI 用今日口径：取逐日桶最后一天（与后端逐日 cache_hit_rate 同口径），
-  // 原 kpi.cache_hit_rate 是所选范围窗口口径，与"本周/今日"两张固定窗口卡不一致
-  const todayCacheRate = daily && daily.length ? daily[daily.length - 1].cache_hit_rate : null;
+  const todayCacheRate = analytics?.today_cache_rate ?? analytics?.daily?.at(-1)?.cache_hit_rate ?? null;
   let wowHtml = "";
   if (kpi.week_over_week != null) {
     const percent = (kpi.week_over_week * 100).toFixed(1);
@@ -1110,57 +1014,13 @@ export default function Dashboard({ lastPayload, refreshing, onRefresh, visible 
     return `${agentLabel}/${bare}`;
   };
 
-  // 排序作用于全集；分组与 200 行渲染上限在排序之后套用。
-  // 列组织（v0.7.25 重组）：Token 三列合一（总量 + 构成迷你条，悬浮看明细）、
-  // 起止两列合一（活跃跨度 + 结束于），新增占比列——列数 12 → 9
-  const sessionsAll = useMemo(() => (analytics && analytics.sessions) || [], [analytics]);
-  const sessionsGrand = useMemo(
-    () => sessionsAll.reduce((sum, s) => sum + (s.total || 0), 0),
-    [sessionsAll],
-  );
-  // "x 分钟前"按分钟粒度刷新即可：避免 nowSec 每次渲染都让表格子树失效
   const nowMinute = Math.floor(Date.now() / 60000);
   const nowSec = nowMinute * 60;
-  // 默认 100 行，点击"显示全部"才展开到 200 行上限
-  const [showAllSessions, setShowAllSessions] = useState(false);
-  const sessionsRowLimit = showAllSessions ? SESSION_ROW_CAP : SESSION_ROW_DEFAULT;
-  // 首屏先画 KPI/图表，重会话表在浏览器空闲时再创建，避免一次性长任务
-  const [sessionsReady, setSessionsReady] = useState(false);
-  useEffect(() => {
-    const idle = window.requestIdleCallback || ((fn) => setTimeout(fn, 120));
-    const handle = idle(() => setSessionsReady(true), { timeout: 400 });
-    return () => {
-      if (window.cancelIdleCallback) window.cancelIdleCallback(handle);
-      else clearTimeout(handle);
-    };
-  }, []);
-  const sortedRows = useMemo(
-    () => sessionsAll.slice()
-      .sort((a, b) => ((a[sessionsSort.key] || 0) - (b[sessionsSort.key] || 0)) * sessionsSort.dir),
-    [sessionsAll, sessionsSort],
+  const sessions = useSessionPage(
+    view === "sessions" && visible ? analytics : null, period, agent, target, sessionsSort, sessionsGroup, speedMode,
   );
-  // 分组：组间按组内最近活跃时间降序（新建/刚改动的项目置顶），
-  // 同刻再按组总 token、名称排序；组内沿用当前排序键，全局最多渲染 200 行。
-  const groupPlan = useMemo(() => {
-    if (sessionsGroup === "none") return null;
-    const groups = new Map();
-    for (const s of sortedRows) {
-      const key = sessionsGroup === "project" ? (s.project || "(unknown)") : (s.agent || "?");
-      if (!groups.has(key)) groups.set(key, { key, workDir: s.work_dir || "", rows: [], total: 0, last: 0 });
-      const g = groups.get(key);
-      g.rows.push(s);
-      g.total += s.total || 0;
-      g.last = Math.max(g.last, s.last || 0);
-    }
-    let left = sessionsRowLimit;
-    return [...groups.values()]
-      .sort((a, b) => b.last - a.last || b.total - a.total || a.key.localeCompare(b.key))
-      .map((g) => {
-        const shown = g.rows.slice(0, Math.max(0, left));
-        left -= shown.length;
-        return { ...g, shown };
-      });
-  }, [sortedRows, sessionsGroup, sessionsRowLimit]);
+  const sessionsGrand = sessions.total;
+  const groupPlan = sessionGroups(sessions.rows, sessionsGroup);
   const header = (key, label, left = false) => {
     const sortable = SESSION_SORTABLE.includes(key);
     const arrow = sessionsSort.key === key ? (sessionsSort.dir < 0 ? " ▼" : " ▲") : "";
@@ -1239,8 +1099,7 @@ export default function Dashboard({ lastPayload, refreshing, onRefresh, visible 
     );
   };
 
-  // 会话明细表作为独立视图渲染：useMemo 必须无条件调用，不能放进条件分支
-  const sessionsCard = useMemo(() => sessionsReady ? (
+  const sessionsCard = view === "sessions" ? (
     <section
       {...cardMods("sessions")}
       className={`${cardCls("sessions")} card-w-full${dragCard === "sessions" ? " dragging" : ""}${dropTarget === "sessions" && dragCard && dragCard !== "sessions" ? " drop-target" : ""}`}
@@ -1268,7 +1127,7 @@ export default function Dashboard({ lastPayload, refreshing, onRefresh, visible 
       <div className="table-hint" style={{ opacity: 0.7 }}>
         {speedMode === "gen" ? t("dash.speedHint") : t("dash.speedHintThroughput")}
       </div>
-      <div className="table-wrap">
+      <div className="table-wrap" key={sessions.page}>
         <table>
           <thead>
             <tr>
@@ -1285,7 +1144,7 @@ export default function Dashboard({ lastPayload, refreshing, onRefresh, visible 
           </thead>
           {sessionsGroup === "none" ? (
             <tbody>
-              {sortedRows.slice(0, sessionsRowLimit).map(renderSessionRow)}
+              {sessions.rows.map(renderSessionRow)}
             </tbody>
           ) : (
             (groupPlan || []).map((g) => (
@@ -1295,7 +1154,7 @@ export default function Dashboard({ lastPayload, refreshing, onRefresh, visible 
                     {sessionsGroup === "agent" ? <BrandIcon of={g.key} size={13} /> : null}
                     {sessionsGroup === "agent" ? (AGENT_LABELS[g.key] || g.key) : g.key}
                     <span className="group-stats">
-                      {t("dash.sessionsCount").replace("{n}", String(g.rows.length))} · {fmtTokens(g.total)} {t("dash.tokens")}
+                      {t("dash.sessionsCount").replace("{n}", String(g.count))} · {fmtTokens(g.total)} {t("dash.tokens")}
                       {sessionsGrand > 0 ? ` · ${((g.total / sessionsGrand) * 100).toFixed(1)}%` : ""}
                     </span>
                   </td>
@@ -1306,21 +1165,21 @@ export default function Dashboard({ lastPayload, refreshing, onRefresh, visible 
           )}
         </table>
       </div>
-      {sortedRows.length > SESSION_ROW_DEFAULT ? (
-        <button
-          type="button"
-          className="login-btn sessions-more"
-          onClick={() => setShowAllSessions((value) => !value)}
-        >
-          {showAllSessions
-            ? t("dash.sessionsCollapse")
-            : t("dash.sessionsShowAll").replace("{n}", String(Math.min(sortedRows.length, SESSION_ROW_CAP)))}
-        </button>
-      ) : null}
+      {sessions.loading || sessions.failed || !sessions.count ? (
+        <div className="status">{t(sessions.failed || analyticsError ? "dash.analyticsFailed"
+          : sessions.loading ? "state.loading" : "state.noData")}</div>
+      ) : (
+        <div className="session-pages">
+          <span>{t("dash.sessionsCount").replace("{n}", fmt(sessions.count))} · {fmtTokens(sessionsGrand)} {t("dash.tokens")}</span>
+          {sessions.pages > 1 ? <>
+            <button className="tool-btn ghost" disabled={sessions.page <= 1} onClick={() => sessions.go(sessions.page - 1)}>{t("dash.previous")}</button>
+            <span>{sessions.page} / {sessions.pages}</span>
+            <button className="tool-btn ghost" disabled={sessions.page >= sessions.pages} onClick={() => sessions.go(sessions.page + 1)}>{t("dash.next")}</button>
+          </> : null}
+        </div>
+      )}
     </section>
-  ) : (
-    <section className="card-w-full sessions-placeholder"><div className="status">{t("state.loading")}</div></section>
-  ), [sessionsReady, groupPlan, sortedRows, sessionsGrand, sessionsGroup, sessionsSort, speedMode, lang, dragCard, dropTarget, expandedCard, nowMinute, sessionsRowLimit, showAllSessions]);
+  ) : null;
 
   // 速率 KPI 卡：hook 必须无条件调用。此前嵌在 view === "overview" 的条件 JSX 里，
   // 切分组时 hook 数量变化会触发 React #300，整页被错误边界接管后数据需重新加载。
@@ -1460,28 +1319,7 @@ export default function Dashboard({ lastPayload, refreshing, onRefresh, visible 
   return (
     <div className="page page-flex">
       <div className="analytics-shell">
-      <aside className="disk-sidebar">
-        {ANALYTICS_NAV.map((group) => (
-          <div key={group.group || "main"} className="disk-nav-group">
-            {group.group ? <span className="disk-nav-title">{t(group.group)}</span> : null}
-            {group.items.map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                className={`disk-nav-item${view === item.id ? " active" : ""}`}
-                aria-pressed={view === item.id}
-                onClick={() => selectView(item.id)}
-              >
-                <span className="disk-nav-icon">{item.icon}</span>
-                <span className="disk-nav-text">
-                  <span className="disk-nav-label">{t(item.labelKey)}</span>
-                  <span className="disk-nav-sub">{t(item.subKey)}</span>
-                </span>
-              </button>
-            ))}
-          </div>
-        ))}
-      </aside>
+      <SectionSidebar label={t("nav.analytics")} groups={ANALYTICS_NAV} view={view} onSelect={selectView} translate={t} />
       <div className="analytics-content">
       <header className="page-head">
         <div>
@@ -1497,6 +1335,7 @@ export default function Dashboard({ lastPayload, refreshing, onRefresh, visible 
           </div>
         </div>
         <div className="head-controls">
+          <AnalyticsRange period={period} dateRange={analytics?.date_range} onChange={setPeriod} />
           <label className="days-field">{t("dash.target")}
             <Select
               value={target}
@@ -1530,6 +1369,7 @@ export default function Dashboard({ lastPayload, refreshing, onRefresh, visible 
         </div>
       </header>
       <div className="page-body">
+      {analytics && !analytics.history_version && <div className="table-hint">{t("dash.legacyRange")}</div>}
       <div className={`error-card${analyticsError ? "" : " hidden"}`} style={{ margin: "0 0 12px" }}>
         {analyticsError}
       </div>
@@ -1653,7 +1493,7 @@ export default function Dashboard({ lastPayload, refreshing, onRefresh, visible 
         )}
       </section>
 
-      <QuotaWeeklyCard target={target} weekStart={weekStart} accounts={calibrationAccounts}
+      <QuotaWeeklyCard target={target} period={period} weekStart={weekStart} accounts={calibrationAccounts}
         visible={visible && view === "overview"} />
       </div>
 
@@ -1664,18 +1504,17 @@ export default function Dashboard({ lastPayload, refreshing, onRefresh, visible 
       >
         <div className="card-head-row">
           {dragHandle("daily")}
-          <h2>{t("dash.dailyTokens")}</h2>
+          <h2>{t("dash.trend")}</h2>
           <div className="card-head-actions">
-            {/* 粒度：按小时=今日 24 时 / 按天=近 30 天 / 按周=90 天 / 按月=365 天；
-                图表支持 Ctrl+滚轮或右键横向拖动缩放 x 轴 */}
             <Select
               value={trendGran}
-              ariaLabel={t("dash.dailyTokens")}
+              ariaLabel={t("dash.granularity")}
               onChange={(value) => {
                 setTrendGran(value);
                 try { localStorage.setItem(TREND_KEY, value); } catch {}
               }}
               options={[
+                ["auto", t("dash.auto") + (trendGran === "auto" ? " · " + unitLabel : "")],
                 ["hourly", t("dash.trendHourly")],
                 ["day", t("dash.trendDaily")],
                 ["week", t("dash.trendWeekly")],
@@ -1692,9 +1531,9 @@ export default function Dashboard({ lastPayload, refreshing, onRefresh, visible 
             </span>
           ))}
         </div>
-        {trendNeed && !trendSource
+        {!analytics && !analyticsError
           ? <div className="status">{t("state.loading")}</div>
-          : trend.labels.length
+          : trendLabels.length
             ? dailyChart
             : <div className="status">{t("state.noData")}</div>}
       </section>) : null}
@@ -1706,9 +1545,15 @@ export default function Dashboard({ lastPayload, refreshing, onRefresh, visible 
           <div className="card-head-row">
             {dragHandle("yearly")}
             <h2>{t("dash.yearly")}</h2>
-            {expandBtn("yearly")}
+            <div className="card-head-actions">
+              {activity.years.length > 1 ? (
+                <Select value={activity.year} onChange={setCalendarSelection}
+                  ariaLabel={t("dash.yearly")} options={activity.years.map((year) => [year, year])} />
+              ) : <span className="table-hint">{activity.year}</span>}
+              {expandBtn("yearly")}
+            </div>
           </div>
-          <CalendarHeatmap calendar={analytics && analytics.calendar} />
+          {activity.calendar && <CalendarHeatmap calendar={activity.calendar} />}
         </section>) : null}
         {view === "projects" ? (<section
           {...cardMods("share")}
@@ -1728,7 +1573,7 @@ export default function Dashboard({ lastPayload, refreshing, onRefresh, visible 
       >
         <div className="card-head-row">
           {dragHandle("dailyModel")}
-          <h2>{t("dash.dailyModel")}</h2>
+          <h2>{t("dash.dailyModel").replace("{unit}", unitLabel)}</h2>
           {expandBtn("dailyModel")}
         </div>
         <div className="legend">
@@ -1741,20 +1586,20 @@ export default function Dashboard({ lastPayload, refreshing, onRefresh, visible 
         </div>
         <StackedBars
           zoomable
-          labels={shortDays}
+          key={chartKey}
+          labels={labels}
           series={models.map((model, i) => ({
             color: MODEL_PALETTE[i % MODEL_PALETTE.length],
-            data: dayList.map((day) => (dailyModel[day] || [])[i] || 0),
+            data: buckets.map((row) => row.models[i] || 0),
           }))}
           columnTip={(i) => {
-            const date = dayList[i] || "";
-            const perModel = dailyModel[date] || [];
-            return `<b>${date}</b>` +
+            const { date, models: perModel, total } = buckets[i];
+            return `<b>${esc(date)}</b>` +
               models.map((model, j) => perModel[j]
-                ? `<div class="tt-row"><span class="swatch" style="background:${MODEL_PALETTE[j % MODEL_PALETTE.length]}"></span>${model}` +
+                ? `<div class="tt-row"><span class="swatch" style="background:${MODEL_PALETTE[j % MODEL_PALETTE.length]}"></span>${esc(model)}` +
                   `<span class="tt-val">${fmtTokens(perModel[j])}</span></div>`
                 : "").join("") +
-              `<div class="tt-row">${t("dash.ttTotal")}<span class="tt-val">${fmtTokens(((daily || [])[i] || {}).total || 0)}</span></div>`;
+              `<div class="tt-row">${t("dash.ttTotal")}<span class="tt-val">${fmtTokens(total)}</span></div>`;
           }}
         />
       </section>) : null}
@@ -1765,10 +1610,10 @@ export default function Dashboard({ lastPayload, refreshing, onRefresh, visible 
       >
           <div className="card-head-row">
             {dragHandle("cacheRate")}
-            <h2>{t("dash.cacheRate")}</h2>
+            <h2>{t("dash.cacheRate").replace("{unit}", unitLabel)}</h2>
             {expandBtn("cacheRate")}
           </div>
-          <LineChart zoomable labels={shortDays} values={(daily || []).map((entry) => entry.cache_hit_rate)} />
+          <LineChart key={chartKey} zoomable labels={labels} values={buckets.map((entry) => entry.cache_hit_rate)} />
         </section>) : null}
         {view === "projects" ? (<section
           {...cardMods("topProjects")}
@@ -1789,7 +1634,7 @@ export default function Dashboard({ lastPayload, refreshing, onRefresh, visible 
           })()}
         </section>) : null}
 
-      {view === "sessions" ? sessionsCard : null}
+      {sessionsCard}
       </div>
       {upgradeProvider && (
         <UpgradeOverlay

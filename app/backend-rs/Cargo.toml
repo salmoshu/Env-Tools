@@ -35,7 +35,11 @@ blake3 = "1"
 [target.'cfg(windows)'.dependencies]
 # 启动项 Run 键 / StartupApproved 开关 / 卸载表读取（Jharu startup.rs、apps.rs 同源方案）
 winreg = "0.52"
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Threading",
+    "Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
+    "Win32_Security_WinTrust", "Win32_Security_Cryptography_Catalog", "Win32_Security_Cryptography_Sip",
+] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

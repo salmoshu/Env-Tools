@@ -2,10 +2,11 @@
 //! An unknown offset (usage we didn't see) cancels in a clean interval. Never mix
 //! profiles, plans, window lengths, or measurement bases.
 
+use crate::analytics::Period;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use chrono::{DateTime, Days, Local, NaiveDate, Datelike};
-use std::io::Write;
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -135,22 +136,32 @@ fn rotate(path: &Path) {
     if lines.len() <= KEEP_LINES {
         return;
     }
+    // Archive before replacing the hot log. On interrupted rotation, repeated
+    // samples are harmless: calibration and references deduplicate timestamps.
+    let (older, recent) = lines.split_at(lines.len() - KEEP_LINES);
     let tmp = path.with_extension("rotating");
-    let backup = path.with_extension("rotate-backup");
-    if let Ok(mut file) = std::fs::File::create(&tmp) {
-        for line in &lines[lines.len() - KEEP_LINES..] {
-            if writeln!(file, "{line}").is_err() {
-                return;
-            }
+    let write = || -> std::io::Result<()> {
+        let mut hot = BufWriter::new(std::fs::File::create(&tmp)?);
+        for line in recent {
+            writeln!(hot, "{line}")?;
         }
-        drop(file);
-        if std::fs::rename(path, &backup).is_ok() {
-            if std::fs::rename(&tmp, path).is_ok() {
-                let _ = std::fs::remove_file(backup);
-            } else {
-                let _ = std::fs::rename(&backup, path);
-            }
+        hot.flush()?;
+        hot.get_ref().sync_all()?;
+        drop(hot);
+        let archive = std::fs::OpenOptions::new().create(true).append(true)
+            .open(path.with_extension("archive.jsonl"))?;
+        let mut cold = BufWriter::new(archive);
+        writeln!(cold)?;
+        for line in older {
+            writeln!(cold, "{line}")?;
         }
+        cold.flush()?;
+        cold.get_ref().sync_all()?;
+        std::fs::rename(&tmp, path)
+    };
+    if let Err(err) = write() {
+        let _ = std::fs::remove_file(tmp);
+        eprintln!("[quota] history rotation failed: {err}");
     }
 }
 
@@ -479,25 +490,26 @@ fn weekly_estimates(
     scope: &str,
     sunday: bool,
     now: DateTime<Local>,
+    period: Period,
 ) -> Vec<WeeklyEstimate> {
     let today = now.date_naive();
     let current_week = calendar_week_start(today, sunday);
-    let first_week = calendar_week_start(today - Days::new(89), sunday);
+    let last_week = calendar_week_start(period.end, sunday);
     let mut by_week: std::collections::BTreeMap<NaiveDate, Vec<&Row>> = Default::default();
     for row in history.iter().filter(|row| {
         row.p == provider && row.a == account && row.scope == scope
             && row.ts <= now.timestamp() && row.complete && row.valid()
     }) {
         let Some(at) = DateTime::from_timestamp(row.ts, 0) else { continue };
-        let week = calendar_week_start(at.with_timezone(&Local).date_naive(), sunday);
-        if week >= first_week {
-            by_week.entry(week).or_default().push(row);
+        let day = at.with_timezone(&Local).date_naive();
+        if day <= period.end && period.start.is_none_or(|first| day >= first) {
+            by_week.entry(calendar_week_start(day, sunday)).or_default().push(row);
         }
     }
     let Some(&first_sample_week) = by_week.keys().next() else { return Vec::new() };
     let mut start = first_sample_week;
     let mut weeks = Vec::new();
-    while start <= current_week {
+    while start <= last_week {
         let samples = by_week.get(&start).map_or(&[][..], Vec::as_slice);
         let plan = samples.iter().max_by_key(|row| row.ts).map_or("", |row| row.plan.as_str());
         let estimate_for = |window: i64| {
@@ -511,12 +523,15 @@ fn weekly_estimates(
             // Include the actual sample at the cutoff without adding another
             // point or overriding its recorded discontinuity marker.
             cutoff.complete = false;
-            let (_, points) = calibration_points(&cutoff, history);
+            // The display range limits bars, not the evidence available on that date.
+            let begin = history.partition_point(|r| r.ts < cutoff.ts - MAX_SAMPLE_AGE);
+            let end = history.partition_point(|r| r.ts <= cutoff.ts);
+            let (_, points) = calibration_points(&cutoff, &history[begin..end]);
             calibrate(&points).0
         };
         weeks.push(WeeklyEstimate {
-            start: start.to_string(),
-            end: (start + Days::new(6)).min(today).to_string(),
+            start: start.max(period.start.unwrap_or(start)).to_string(),
+            end: (start + Days::new(6)).min(period.end).to_string(),
             current: start == current_week,
             plan: plan.to_owned(),
             five_hour: estimate_for(FIVE_HOUR),
@@ -577,12 +592,27 @@ fn historical_references(history: &[Row], provider: &str, account: &str, scope: 
 }
 
 pub fn weekly(
-    path: &Path, provider: &str, account: &str, scope: &str, week_start: &str, now: DateTime<Local>,
+    path: &Path, provider: &str, account: &str, scope: &str, week_start: &str, now: DateTime<Local>, period: Period,
 ) -> Value {
-    let history = read(path);
+    // Only weekly charts read archived samples. Live estimates keep the small
+    // working set. Take a consistent snapshot even if a rotation is in progress.
+    let (mut history, archive) = {
+        let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        (read(path), std::fs::File::open(path.with_extension("archive.jsonl")).ok())
+    };
+    let relevant = |row: &Row| {
+        row.p == provider && row.a == account && row.scope == scope && row.ts <= now.timestamp()
+            && DateTime::from_timestamp(row.ts, 0).is_some_and(|ts| ts.with_timezone(&Local).date_naive() <= period.end)
+    };
+    history.retain(&relevant);
+    if let Some(file) = archive {
+        history.extend(BufReader::new(file).lines().map_while(Result::ok)
+            .filter_map(|line| serde_json::from_str(&line).ok()).filter(relevant));
+    }
+    history.sort_by_key(|row| row.ts);
     json!({
         "ok": true,
-        "weeks": weekly_estimates(&history, provider, account, scope, week_start == "sunday", now),
+        "weeks": weekly_estimates(&history, provider, account, scope, week_start == "sunday", now, period),
         "references": historical_references(&history, provider, account, scope, now.timestamp()),
     })
 }
@@ -641,6 +671,42 @@ mod tests {
     }
 
     #[test]
+    fn archived_observations_remain_visible_in_long_and_custom_ranges() {
+        use chrono::TimeZone;
+        let path = std::env::temp_dir().join(format!("envtools-quota-rotation-{}.jsonl", std::process::id()));
+        let archive = path.with_extension("archive.jsonl");
+        let _ = std::fs::remove_file(&archive);
+        let old = Local.with_ymd_and_hms(2024, 11, 11, 12, 0, 0).unwrap();
+        let now = Local.with_ymd_and_hms(2026, 12, 1, 12, 0, 0).unwrap();
+        let mut file = BufWriter::new(std::fs::File::create(&path).unwrap());
+        for pct in [0, 10, 20] {
+            let sample = observation(old.timestamp(), pct * 60, pct as f64, (pct * 100) as f64).row();
+            writeln!(file, "{}", serde_json::to_string(&sample).unwrap()).unwrap();
+        }
+        for _ in 0..KEEP_LINES {
+            writeln!(file, "{{}}").unwrap();
+        }
+        drop(file);
+        rotate(&path);
+        assert_eq!(read(&archive).len(), 3);
+        assert!(read(&path).is_empty());
+        let query = |period| weekly(&path, "codex", "work", "aggregate", "monday", now, period);
+        let result = query(Period { start: None, end: now.date_naive() });
+        assert!(result["weeks"].as_array().unwrap().len() > 100);
+        assert_eq!(result["weeks"][0]["seven_day"]["total"], 10_000.0);
+        assert_eq!(result["references"]["seven_day"]["windows"], 1);
+        let day = old.date_naive();
+        let result = query(Period { start: Some(day), end: day });
+        assert_eq!(result["weeks"].as_array().unwrap().len(), 1);
+        assert_eq!(result["weeks"][0]["end"], "2024-11-11");
+        let recent = query(Period { start: Some(now.date_naive() - Days::new(6)), end: now.date_naive() });
+        assert!(recent["weeks"].as_array().unwrap().is_empty());
+        assert_eq!(recent["references"]["seven_day"]["windows"], 1);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(archive).unwrap();
+    }
+
+    #[test]
     fn weekly_estimates_use_the_plan_and_samples_available_at_the_time() {
         use chrono::TimeZone;
 
@@ -679,7 +745,8 @@ mod tests {
         }));
 
         let now = third_week + chrono::Duration::hours(2);
-        let result = weekly_estimates(&history, "codex", "work", "aggregate", false, now);
+        history.sort_by_key(|row| row.ts);
+        let result = weekly_estimates(&history, "codex", "work", "aggregate", false, now, Period { start: None, end: now.date_naive() });
         assert_eq!(result.len(), 3);
         assert_eq!(result[0].start, "2026-11-16");
         assert_eq!(result[0].end, "2026-11-22");
@@ -705,11 +772,11 @@ mod tests {
         let sunday = Local.with_ymd_and_hms(2026, 11, 22, 12, 0, 0).unwrap();
         let history = [observation(sunday.timestamp(), 60, 1.0, 100.0).row()];
         let now = sunday.checked_add_days(Days::new(1)).unwrap();
-        let sunday_weeks = weekly_estimates(&history, "codex", "work", "aggregate", true, now);
+        let sunday_weeks = weekly_estimates(&history, "codex", "work", "aggregate", true, now, Period { start: None, end: now.date_naive() });
         assert_eq!(sunday_weeks.len(), 1);
         assert_eq!(sunday_weeks[0].start, "2026-11-22");
         assert!(sunday_weeks[0].current && sunday_weeks[0].seven_day.is_none());
-        let monday_weeks = weekly_estimates(&history, "codex", "work", "aggregate", false, now);
+        let monday_weeks = weekly_estimates(&history, "codex", "work", "aggregate", false, now, Period { start: None, end: now.date_naive() });
         assert_eq!(monday_weeks.len(), 2);
         assert_eq!(monday_weeks[0].start, "2026-11-16");
         assert!(!monday_weeks[0].current && monday_weeks[1].current);

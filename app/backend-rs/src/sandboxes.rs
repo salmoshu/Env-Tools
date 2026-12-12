@@ -273,22 +273,7 @@ fn is_inside(child: &Path, parent: &Path) -> bool {
     c.len() > p.len() && c.starts_with(&p) && c.as_bytes()[p.len()] == b'/'
 }
 
-/// A symbolic link, junction or other reparse point. Never followed: a
-/// container's `Documents` is often a link to your real Documents folder.
-fn is_link(meta: &std::fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return true;
-        }
-    }
-    false
-}
+use crate::walk::is_link;
 
 /// Real directories directly inside `dir`, by name.
 fn subdirs(dir: &Path) -> Vec<(String, PathBuf)> {
@@ -1417,8 +1402,10 @@ fn clear_contents(
     cancelled: &dyn Fn() -> bool,
     out: &mut RemoveOutcome,
 ) -> bool {
-    let entries: Vec<PathBuf> = match std::fs::read_dir(dir) {
-        Ok(rd) => rd.flatten().map(|e| e.path()).collect(),
+    let entries = match std::fs::read_dir(dir).and_then(|rd| {
+        rd.map(|e| e.map(|entry| entry.path())).collect::<std::io::Result<Vec<PathBuf>>>()
+    }) {
+        Ok(paths) => paths,
         Err(e) => {
             out.errors.push(format!("{}: {e}", dir.display()));
             return true;
@@ -1433,18 +1420,25 @@ fn clear_contents(
             break;
         }
         // A link or junction may lead anywhere; it stays where it is.
-        if p.symlink_metadata().is_ok_and(|m| is_link(&m)) {
-            left += 1;
-            if left_names.len() < NAME_LIMIT {
-                left_names.push(format!("{} (a link)", file_name(&p)));
+        match p.symlink_metadata() {
+            Ok(m) if is_link(&m) => {
+                left += 1;
+                if left_names.len() < NAME_LIMIT {
+                    left_names.push(format!("{} (a link)", file_name(&p)));
+                }
+                continue;
             }
-            continue;
+            Err(e) => {
+                left += 1;
+                out.errors.push(format!("{}: {e}", p.display()));
+                continue;
+            }
+            Ok(_) => {}
         }
         // Counted before it goes, so hard links kept alive elsewhere are not
         // claimed as freed.
         let size = usage::reclaimable(&p);
-        let _ = trash(&p);
-        if p.symlink_metadata().is_err() {
+        if trash(&p).and_then(|_| crate::trashlog::confirm_move(&p, size, "App sandboxes")).is_ok() {
             moved += 1;
             out.freed_bytes += size;
         } else {
@@ -1503,12 +1497,12 @@ fn remove_impl(
             out.skipped.push(format!("{label}: not inside the sandbox {}", pkg.name));
             continue;
         }
-        let Ok(meta) = path.symlink_metadata() else {
-            out.already_gone.push(r.path.clone());
-            continue;
-        };
-        if is_link(&meta) {
-            out.skipped.push(format!("{label}: it is a link to somewhere else, which Env-Tools never follows"));
+        if let Err(e) = crate::walk::ensure_no_links(&path) {
+            match e.kind() {
+                std::io::ErrorKind::NotFound => out.already_gone.push(r.path.clone()),
+                std::io::ErrorKind::InvalidInput => out.skipped.push(format!("{label}: {e}")),
+                _ => out.errors.push(format!("{label}: {e}")),
+            }
             continue;
         }
         let plan_list = plans.entry(root_key.clone()).or_insert_with(|| plan(pkg, ctx));
@@ -1546,7 +1540,7 @@ fn remove_impl(
             }
             Mode::Folder => {
                 let size = usage::reclaimable(&path);
-                match trash(&path) {
+                match trash(&path).and_then(|_| crate::trashlog::confirm_move(&path, size, "App sandboxes")) {
                     Ok(()) => {
                         out.freed_bytes += size;
                         out.removed.push(r.path.clone());
@@ -1566,7 +1560,7 @@ fn remove_impl(
 }
 
 fn trash_to_bin(path: &Path) -> Result<(), String> {
-    trash::delete(path).map_err(|e| e.to_string())
+    crate::trashlog::to_bin(&[path])
 }
 
 /// Moves the rated folders of app sandboxes to the Recycle Bin / Trash.
@@ -1609,6 +1603,8 @@ mod tests {
             let root = std::env::temp_dir().join(format!("jharu sb {tag} {}", std::process::id()));
             let _ = std::fs::remove_dir_all(&root);
             std::fs::create_dir_all(&root).unwrap();
+            #[cfg(unix)]
+            let root = root.canonicalize().unwrap();
             Fixture { root }
         }
 
@@ -1928,6 +1924,7 @@ mod tests {
 
     #[test]
     fn removal_moves_only_rated_folders_and_rechecks() {
+        let _journal = crate::trashlog::testing::TempJournal::new("sandboxes");
         let f = Fixture::new("remove");
         let ctx = f.windows();
         let r = scan(&ctx, &idle());
@@ -1958,6 +1955,10 @@ mod tests {
         let events = std::cell::RefCell::new(vec![]);
         let out = remove_impl(&ctx, &idle, &requests, &fake_bin, &|| false, &|d, t, c| events.borrow_mut().push((d, t, c.to_string())));
         println!("{out:#?}");
+        let rows = crate::trashlog::read_all();
+        assert_eq!(rows.len(), 4, "{rows:?}");
+        assert!(rows.iter().all(|row| row.source == "App sandboxes"));
+        assert_eq!(rows.iter().map(|row| row.size).sum::<u64>(), out.freed_bytes);
 
         // Contents go, the folders the app expects stay.
         assert!(acme_dir.join("TempState").is_dir() && !acme_dir.join("TempState/scratch.tmp").exists());

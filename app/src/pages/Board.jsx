@@ -1,6 +1,7 @@
 // 悬浮看板只展示额度窗口。账号管理、升级和重置留在主窗口。
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import Titlebar, { PinIcon } from "../components/Titlebar.jsx";
+import Titlebar, { PinIcon, RefreshIcon } from "../components/Titlebar.jsx";
+import Select from "../components/Select.jsx";
 import BrandIcon from "../components/BrandIcon.jsx";
 import { agentProviderKey, matchesViewedAccount, useAgentAccountStates } from "../agentAccounts.js";
 import { boardPercent, boardQuotaView } from "../boardQuota.js";
@@ -18,7 +19,7 @@ function readDisplay() {
 }
 
 function windowLabel(label) {
-  if (label === "Monthly Total") return t("board.monthly");
+  if (label === "Monthly Total") return "month";
   if (label === "Tools Quota") return t("board.tools");
   return String(label || "—").replace(/\s+window$/i, "");
 }
@@ -43,9 +44,10 @@ function QuotaRow({ account, quota }) {
   );
 }
 
-export default function Board({ lastPayload }) {
+export default function Board({ lastPayload, refreshing, onRefresh }) {
   const frame = useRef(null);
   const [pinned, setPinned] = useState(false);
+  const [filterOpen, setFilterOpen] = useState(false);
   const [display, setDisplay] = useState(readDisplay);
   const [preferred, setPreferred] = useState(() => {
     try { return localStorage.getItem(BOARD_PROVIDER_KEY) || ""; } catch { return ""; }
@@ -65,30 +67,55 @@ export default function Board({ lastPayload }) {
     return () => window.removeEventListener("storage", onStorage);
   }, []);
 
+  useEffect(() => {
+    const clearControlFocus = () => {
+      const active = document.activeElement;
+      if (frame.current?.contains(active) && active.matches("button, select")) active.blur();
+    };
+    // 窗口手动拉高后，内容下方的空白属于 #root，也要响应点击。
+    const onPointerDown = (event) => {
+      if (event.button === 0 && !event.target.closest("button, select")) clearControlFocus();
+    };
+    document.addEventListener("pointerdown", onPointerDown, true);
+    const offCaptionPress = window.api.onBoardCaptionPress(clearControlFocus);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown, true);
+      offCaptionPress();
+    };
+  }, []);
+
   // 测量内容自身，避免把 #root 的 100vh 最小高度当成内容高度。
+  // 展开下拉时把绝对定位的菜单也计入，避免矮窗口裁掉选项。
   useLayoutEffect(() => {
     const element = frame.current;
-    const observer = new ResizeObserver(() => window.api.fitHeight(element.offsetHeight));
+    const fit = () => window.api.fitHeight(Math.max(element.offsetHeight, element.scrollHeight));
+    const observer = new ResizeObserver(fit);
     observer.observe(element);
+    fit();
     return () => observer.disconnect();
-  }, [provider]);
+  }, [provider, filterOpen]);
 
-  const changeProvider = (event) => {
-    const next = event.target.value;
+  const changeProvider = (next) => {
     setPreferred(next);
     try { localStorage.setItem(BOARD_PROVIDER_KEY, next); } catch {}
-    window.api.resetFit();
     window.scrollTo(0, 0);
   };
   return (
     <div className="board-frame" ref={frame}>
       <Titlebar>
-        {/* 原生菜单可跨出只有一条额度的矮窗口，完整显示所有选项。 */}
-        <select className="control board-filter" aria-label={t("board.filter")} value={provider} onChange={changeProvider}>
-          <option value="">{t("dash.agentAll")}</option>
-          {providers.map((name) => <option value={name} key={name}>{SHORT_NAMES[name] || name}</option>)}
-        </select>
+        <Select
+          className="board-filter"
+          ariaLabel={t("board.filter")}
+          value={provider}
+          onChange={changeProvider}
+          onOpenChange={setFilterOpen}
+          options={[["", t("dash.agentAll")], ...providers.map((name) => [name, SHORT_NAMES[name] || name])]}
+        />
         <span className="btn-spacer" />
+        <button type="button" className="btn" title={`${t("tip.refresh")} (F5)`}
+          aria-label={t("tip.refresh")} disabled={refreshing} onClick={() => onRefresh?.()}>
+          <RefreshIcon spinning={refreshing} />
+        </button>
         <button type="button" className={`btn${pinned ? " active" : ""}`} aria-pressed={pinned}
           title={t("tip.pin")} onClick={async () => setPinned(await window.api.togglePin())}>
           <PinIcon />

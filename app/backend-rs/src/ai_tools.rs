@@ -186,7 +186,7 @@ impl Spec {
 /// A symlink or junction. Moving what such a folder lists would move files
 /// that live somewhere else.
 fn is_link(p: &Path) -> bool {
-    p.symlink_metadata().map(|m| m.file_type().is_symlink()).unwrap_or(false)
+    p.symlink_metadata().map(|m| crate::walk::is_link(&m)).unwrap_or(true)
 }
 
 /// Adds the spec if at least one of its folders exists. A location that is a
@@ -1198,28 +1198,47 @@ struct Trashed {
 /// Moves entries to the Recycle Bin / Trash in batches, then trusts only
 /// what is no longer there. Windows moves what it can and reports the rest
 /// as "aborted", so a program holding a file open leaves just that entry.
-fn trash_entries(paths: &[PathBuf], cancelled: &dyn Fn() -> bool, step: &mut dyn FnMut(usize, usize)) -> Trashed {
+fn trash_entries(
+    paths: &[PathBuf],
+    cancelled: &dyn Fn() -> bool,
+    step: &mut dyn FnMut(usize, usize),
+    mut to_bin: impl FnMut(&[&Path]) -> Result<(), String>,
+) -> Trashed {
     let mut r = Trashed::default();
+    let mut seen = HashSet::new();
+    let paths: Vec<&Path> = paths.iter().map(PathBuf::as_path).filter(|p| seen.insert(path_key(p))).collect();
+    let name = |p: &Path| p.file_name().unwrap_or_default().to_string_lossy().into_owned();
     step(0, paths.len());
-    for batch in paths.chunks(BATCH) {
+    for chunk in paths.chunks(BATCH) {
         if cancelled() {
             r.cancelled = true;
             break;
         }
-        // What deleting really releases, asked before the files are gone.
-        let sizes: Vec<u64> = batch.iter().map(|p| reclaimable(p)).collect();
-        if crate::trashlog::to_bin(batch).is_err() && batch.len() > 1 && batch.iter().all(|p| p.symlink_metadata().is_ok()) {
-            // Failed before moving anything; give every entry its own chance.
-            for p in batch {
-                let _ = crate::trashlog::to_bin(&[p]);
+        // Never attribute a file that was already missing before the batch
+        // to this operation, nor follow a link substituted since the scan.
+        let mut batch = Vec::new();
+        for &path in chunk {
+            if crate::walk::ensure_no_links(path).is_err() {
+                r.left.push(name(path));
+            } else {
+                batch.push(path);
             }
         }
-        for (p, size) in batch.iter().zip(sizes) {
-            if p.symlink_metadata().is_err() {
+        let sizes: Vec<u64> = batch.iter().map(|p| reclaimable(p)).collect();
+        let failed = !batch.is_empty() && to_bin(&batch).is_err();
+        let retry = failed && batch.len() > 1 && batch.iter().all(|p| p.symlink_metadata().is_ok());
+        for (&p, size) in batch.iter().zip(sizes) {
+            let moved = if retry {
+                crate::walk::ensure_no_links(p).is_ok() && to_bin(&[p]).is_ok()
+            } else {
+                // A partial batch may report failure even for paths that moved.
+                !failed || batch.len() > 1
+            };
+            if moved && crate::trashlog::confirm_move(p, size, "AI tools").is_ok() {
                 r.moved += 1;
                 r.freed += size;
             } else {
-                r.left.push(p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+                r.left.push(name(p));
             }
         }
         step((r.moved as usize + r.left.len()).min(paths.len()), paths.len());
@@ -1244,7 +1263,7 @@ fn whole_targets(spec: &Spec) -> (Vec<PathBuf>, usize) {
             // Finder writes a new one here anyway (see cleaning.rs).
             for e in rd.flatten().filter(|e| e.file_name() != ".DS_Store") {
                 let p = e.path();
-                if e.file_type().map(|t| t.is_symlink()).unwrap_or(false) {
+                if is_link(&p) {
                     links += 1;
                 } else {
                     v.push(p);
@@ -1308,10 +1327,10 @@ fn remove_with(
         let Some(spec) = specs.iter().find(|s| path_key(&s.paths[0]) == key) else {
             // Only locations Env-Tools itself lists can be removed; anything
             // else a request names is refused.
-            if Path::new(&req.path).exists() {
-                out.skipped.push(format!("{}: Env-Tools does not list this location, so it is not removed", req.path));
-            } else {
-                out.already_gone.push(req.path.clone());
+            match Path::new(&req.path).symlink_metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => out.already_gone.push(req.path.clone()),
+                Err(e) => out.errors.push(format!("{}: {e}", req.path)),
+                Ok(_) => out.skipped.push(format!("{}: Env-Tools does not list this location, so it is not removed", req.path)),
             }
             continue;
         };
@@ -1320,6 +1339,10 @@ fn remove_with(
         let Some(def) = tool_def(spec.tool) else { continue };
         if !spec.removable {
             out.skipped.push(format!("{label}: Env-Tools only lists this one; it does not remove it"));
+            continue;
+        }
+        if let Err(e) = spec.paths.iter().try_for_each(|root| crate::walk::ensure_no_links(root)) {
+            out.skipped.push(format!("{label}: cannot safely read this location ({e})"));
             continue;
         }
 
@@ -1367,7 +1390,10 @@ fn remove_with(
             continue;
         }
 
-        let r = trash_entries(&targets, cancelled, &mut |d, t| progress(done, total, &label, d, t));
+        let r = trash_entries(
+            &targets, cancelled, &mut |d, t| progress(done, total, &label, d, t),
+            |paths| crate::trashlog::to_bin(paths),
+        );
         out.freed_bytes += r.freed;
         out.moved += r.moved;
         if r.moved > 0 {
@@ -1376,9 +1402,8 @@ fn remove_with(
         if !r.left.is_empty() {
             let names: Vec<&str> = r.left.iter().take(NAME_LIMIT).map(String::as_str).collect();
             out.skipped.push(format!(
-                "{label}: {} left in place because a program has {} open ({}{}). Close what may be using them and try again.",
+                "{label}: {} left in place ({}{}). Check for open files, links or access restrictions.",
                 if r.left.len() == 1 { "1 entry was".to_string() } else { format!("{} entries were", r.left.len()) },
-                if r.left.len() == 1 { "it" } else { "them" },
                 names.join(", "),
                 if r.left.len() > NAME_LIMIT { ", ..." } else { "" }
             ));
@@ -1461,6 +1486,8 @@ mod tests {
         fn new(tag: &str) -> Fixture {
             let root = std::env::temp_dir().join(format!("jharu ai {tag} {}", std::process::id()));
             let _ = std::fs::remove_dir_all(&root);
+            #[cfg(unix)]
+            let root = root.parent().unwrap().canonicalize().unwrap().join(root.file_name().unwrap());
             let d = Dirs {
                 home: root.join("home dir"),
                 config: root.join("config dir"),
@@ -1787,6 +1814,29 @@ mod tests {
         // Its size is not part of the totals: the other tab owns it.
         let counted: u64 = codex.items.iter().filter(|i| i.class != Class::Link).map(|i| i.size_bytes).sum();
         assert_eq!(codex.total_bytes, counted);
+    }
+
+    #[test]
+    fn partial_batches_log_only_entries_actually_moved_and_only_once() {
+        let j = crate::trashlog::testing::TempJournal::new("AI tools");
+        let root = j.0.canonicalize().unwrap();
+        let keep = root.join("held");
+        let old = root.join("old");
+        std::fs::write(&keep, b"held").unwrap();
+        std::fs::write(&old, b"old").unwrap();
+        let paths = [old.clone(), old.clone(), keep.clone(), root.join("already gone")];
+        let out = trash_entries(&paths, &|| false, &mut |_, _| {}, |batch| {
+            assert_eq!(batch, &[old.as_path(), keep.as_path()]);
+            std::fs::rename(&old, j.0.join("bin")).unwrap();
+            Err("one busy entry".into())
+        });
+        assert_eq!((out.moved, out.freed), (1, 3));
+        assert_eq!(out.left.len(), 2);
+        assert!(keep.exists());
+        let rows = crate::trashlog::read_all();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].source, "AI tools");
+        assert_eq!(rows[0].path, old.to_string_lossy());
     }
 
     /// Items of the real Recycle Bin that came from `root`, to put back so

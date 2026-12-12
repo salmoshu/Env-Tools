@@ -338,10 +338,10 @@ pub fn recheck(c: &Candidate, rule: &Rule, facts: &Facts, idle_days: u32, now: S
     if !rule.paths().iter().any(|p| path_key(&p.to_string_lossy()) == path_key(&c.path.to_string_lossy())) {
         return Err("it is not one of the locations Env-Tools knows for this cache".into());
     }
-    let Ok(meta) = c.path.symlink_metadata() else { return Err("it is already gone".into()) };
-    if meta.file_type().is_symlink() {
-        return Err("it is a link to somewhere else, not a folder of its own".into());
-    }
+    crate::walk::ensure_no_links(&c.path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => "it is already gone".to_string(),
+        _ => format!("it is not a readable, unlinked cache path ({e})"),
+    })?;
     let (safety, reasons) = assess(rule, &c.path, facts);
     if safety != Safety::Safe {
         return Err(format!("it is now rated {}: {}", rated(safety), first_problem(&reasons)));
@@ -365,7 +365,9 @@ fn remove(c: &Candidate, s: &Settings) -> Result<u64, String> {
     let rule = all_rules().into_iter().find(|r| r.id == c.rule_id).ok_or("its rule no longer exists")?;
     let size = recheck(c, &rule, &Facts::gather(), s.clean_idle_days, SystemTime::now())?;
     match crate::trashlog::to_bin(&[&c.path]) {
-        Ok(()) => Ok(size),
+        // Automatic cleaning only moves development caches re-rated Safe
+        // immediately before this call. The bin recognises that source.
+        Ok(()) => crate::trashlog::confirm_move(&c.path, size, "Dev clean").map(|_| size),
         // Windows reports a file held open by another program only as
         // "Some operations were aborted", and then moves nothing.
         Err(e) if c.path.exists() && e.to_string().contains("aborted") => {

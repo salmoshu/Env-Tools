@@ -2395,6 +2395,9 @@ mod tests {
         #[cfg(not(windows))]
         let shell = |script: &str| {
             let mut c = command(Path::new("/bin/sh"));
+            // Settings tests temporarily replace the process PATH. Keep
+            // this child able to find sleep when the tests run in parallel.
+            c.env("PATH", "/usr/bin:/bin");
             c.args(["-c", script]);
             c
         };

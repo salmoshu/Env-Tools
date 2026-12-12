@@ -143,7 +143,7 @@ function SystemMapCard({ map, onNavigate }: { map: Quick["system_map"]; onNaviga
         {map && <span className="ov-k">{dt("Deep clean, {time}", { time: ago(map.ts) })}</span>}
       </div>
       {map ? (
-        <div className="ov-map" onClick={() => onNavigate("deep")} role="button" tabIndex={0} title={dt("Open Deep clean")}>
+        <div className="ov-map" onClick={() => onNavigate("deep")} role="button" tabIndex={0} title={dt("Open space analysis")}>
           {boxes.map((b, i) => (
             <div
               key={b.item.name}
@@ -164,7 +164,7 @@ function SystemMapCard({ map, onNavigate }: { map: Quick["system_map"]; onNaviga
       ) : (
         <div className="ov-empty">
           <span>{dt("Run Deep clean on {root} once and this map fills in.", { root: isWindows ? "C:" : "/" })}</span>
-          <button onClick={() => onNavigate("deep")}>{dt("Open Deep clean")}</button>
+          <button onClick={() => onNavigate("deep")}>{dt("Open space analysis")}</button>
         </div>
       )}
     </div>
@@ -336,7 +336,7 @@ export default function Overview({ onNavigate }: { onNavigate: (view: string) =>
         </button>
         <button onClick={() => onNavigate("history")}>{dt("See what grew")}</button>
         <button onClick={() => onNavigate("bin")}>{dt(BIN)}</button>
-        <button onClick={() => onNavigate("deep")}>{dt("Deep clean")}</button>
+        <button onClick={() => onNavigate("deep")}>{dt("Space analysis")}</button>
       </div>
     </>
   );

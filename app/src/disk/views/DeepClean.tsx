@@ -36,6 +36,7 @@ export default function DeepClean({ onRecovered }: { onRecovered: (bytes: number
   const [crumbs, setCrumbs] = useState<string[]>([]);
   const [entries, setEntries] = useState<DeepEntry[]>([]);
   const [scanning, setScanning] = useState(false);
+  const [cleaning, setCleaning] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [confirming, setConfirming] = useState<DeepEntry | null>(null);
   const [mode, setMode] = useState<"map" | "list">("map");
@@ -46,7 +47,9 @@ export default function DeepClean({ onRecovered }: { onRecovered: (bytes: number
 
   const scan = async (path: string | null, force = false) => {
     const key = path ?? ROOT;
-    if (!force && cache.current.has(key)) {
+    setError(null);
+    if (force) cache.current.clear();
+    if (cache.current.has(key)) {
       // Leaving a level that is still being measured: stop listening to it,
       // or its rows would land in this list and "Measuring…" would stay up.
       activeToken.current = "";
@@ -58,7 +61,6 @@ export default function DeepClean({ onRecovered }: { onRecovered: (bytes: number
     activeToken.current = token;
     setEntries([]);
     setScanning(true);
-    setError(null);
     try {
       const result = await invoke<DeepEntry[]>("deep_scan", { path, token });
       if (activeToken.current === token) {
@@ -68,7 +70,11 @@ export default function DeepClean({ onRecovered }: { onRecovered: (bytes: number
     } catch (e) {
       if (activeToken.current === token) setError(String(e));
     } finally {
-      if (activeToken.current === token) setScanning(false);
+      if (activeToken.current === token) {
+        // IPC progress may arrive after the final result, even after a clean.
+        activeToken.current = "";
+        setScanning(false);
+      }
     }
   };
 
@@ -87,30 +93,38 @@ export default function DeepClean({ onRecovered }: { onRecovered: (bytes: number
   }, []);
 
   const navigate = (entry: DeepEntry) => {
-    if (!entry.is_dir) return;
+    if (!entry.is_dir || cleaning || confirming) return;
     const next = [...crumbs, entry.path];
     setCrumbs(next);
     scan(entry.path);
   };
 
   const jumpTo = (index: number) => {
+    if (cleaning || confirming) return;
     const next = crumbs.slice(0, index + 1);
     setCrumbs(next);
     scan(next.length ? next[next.length - 1] : null);
   };
 
   const clean = async (entry: DeepEntry) => {
+    if (cleaning || scanning || entry.protected || entry.is_virtual || entry.verdict?.clean_here === false) return;
+    setCleaning(true);
+    setError(null);
     setConfirming(null);
     try {
       const outcome = await invoke<CleanOutcome>("clean_paths", { paths: [entry.path], source: "Deep clean" });
-      if (outcome.errors.length) setError(outcome.errors.join("; "));
+      if (outcome.errors.length) {
+        setError(outcome.errors.join("; "));
+        return;
+      }
       onRecovered(outcome.freed_bytes);
-      const key = currentPath ?? ROOT;
-      const updated = entries.filter((e) => e.path !== entry.path);
-      cache.current.set(key, updated);
-      setEntries(updated);
+      // The cached ancestors' totals and descendants are no longer valid.
+      cache.current.clear();
+      setEntries((prev) => prev.filter((e) => e.path !== entry.path));
     } catch (e) {
       setError(String(e));
+    } finally {
+      setCleaning(false);
     }
   };
 
@@ -120,7 +134,7 @@ export default function DeepClean({ onRecovered }: { onRecovered: (bytes: number
   // A folder Env-Tools could not read measures less than it holds, maybe 0 B, so
   // the map draws it small or not at all: name it rather than let it vanish.
   const unreadable = entries.filter((e) => e.unreadable > 0);
-  const maxSize = entries.length ? Math.max(...entries.map((e) => e.size_bytes)) : 1;
+  const maxSize = entries.reduce((max, e) => Math.max(max, e.size_bytes), 1);
   const totalSize = entries.reduce((a, e) => a + e.size_bytes, 0);
 
   return (
@@ -128,7 +142,7 @@ export default function DeepClean({ onRecovered }: { onRecovered: (bytes: number
       {confirming && (
         <ConfirmClean
           request={{
-            kind: confirming.kind === "user_data" ? "userfile" : "cache",
+            kind: confirming.verdict?.safety === "safe" && confirming.kind !== "user_data" ? "cache" : "userfile",
             title: dt("Move {name} to the {bin}?", { name: confirming.name, bin: dt(isWindows ? "Recycle Bin" : "Trash") }),
             items: [confirming.path],
             bytes: confirming.size_bytes,
@@ -141,11 +155,11 @@ export default function DeepClean({ onRecovered }: { onRecovered: (bytes: number
 
       <div className="view-head">
         <div>
-          <h2 className="view-title">{dt("Deep clean")}</h2>
+          <h2 className="view-title">{dt("Space analysis")}</h2>
           <p className="view-sub">{dt("Full-disk analysis — see what every folder actually holds")}</p>
         </div>
-        <button className="btn" onClick={() => scan(currentPath, true)} disabled={scanning}>
-          {dt(scanning ? "Scanning…" : "Rescan")}
+        <button className="btn" onClick={() => scan(currentPath, true)} disabled={scanning || cleaning || confirming != null}>
+          {dt(cleaning ? "Cleaning…" : scanning ? "Scanning…" : "Rescan")}
         </button>
       </div>
 
@@ -157,12 +171,12 @@ export default function DeepClean({ onRecovered }: { onRecovered: (bytes: number
       )}
 
       <div className="crumbs">
-        <button className="crumb" onClick={() => jumpTo(-1)}>{dt("This computer")}</button>
+        <button className="crumb" onClick={() => jumpTo(-1)} disabled={cleaning}>{dt("This computer")}</button>
         {crumbs.map((c, i) => (
           <span key={c}>
             <span className="crumb-sep">/</span>
-            <button className="crumb" onClick={() => jumpTo(i)}>
-              {c.split("/").filter(Boolean).pop() ?? c}
+            <button className="crumb" onClick={() => jumpTo(i)} disabled={cleaning}>
+              {c.split(/[\\/]/).filter(Boolean).pop() ?? c}
             </button>
           </span>
         ))}
@@ -233,7 +247,7 @@ export default function DeepClean({ onRecovered }: { onRecovered: (bytes: number
             <button
               className="deep-name"
               onClick={() => navigate(e)}
-              disabled={!e.is_dir}
+              disabled={!e.is_dir || cleaning}
               title={dt(e.hint)}
             >
               <span className="deep-icon">{e.is_dir ? dt("▸") : dt("·")}</span>
@@ -291,8 +305,8 @@ export default function DeepClean({ onRecovered }: { onRecovered: (bytes: number
               {!e.is_virtual && (
                 <button className="btn-ghost sm" onClick={() => reveal(e.path)}>{dt("Show")}</button>
               )}
-              {!e.protected && (e.verdict?.clean_here ?? true) && (
-                <button className="btn-clean sm" onClick={() => setConfirming(e)}>{dt("Clean")}</button>
+              {!e.protected && !e.is_virtual && (e.verdict?.clean_here ?? true) && (
+                <button className="btn-clean sm" disabled={scanning || cleaning} onClick={() => setConfirming(e)}>{dt("Clean")}</button>
               )}
             </div>
           </div>

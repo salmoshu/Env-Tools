@@ -198,7 +198,7 @@ export default function SystemSpace({ onRecovered }: { onRecovered: (bytes: numb
     if (busy) invoke("system_space_cancel", { token: busy.token }).catch(() => {});
   };
 
-  const working = busy != null;
+  const working = scanning || busy != null;
 
   return (
     <>
@@ -257,7 +257,7 @@ export default function SystemSpace({ onRecovered }: { onRecovered: (bytes: numb
             {isWindows ? dt("hibernation, restore points, snapshots, Docker") : dt("local snapshots, the sleep image, Docker")}
           </p>
         </div>
-        <button className="btn" onClick={scan} disabled={scanning || working}>
+        <button className="btn" onClick={scan} disabled={working || confirming != null}>
           {scanning ? dt("Scanning…") : dt("Rescan")}
         </button>
       </div>

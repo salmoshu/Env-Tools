@@ -5,6 +5,7 @@ import { formatBytes, isWindows } from "../format";
 import ConfirmClean from "../components/ConfirmClean";
 import type { WorktreeItem, WorktreeRemoveOutcome, WorktreeReport } from "../types";
 import { dt, useLang } from "../i18n";
+import { useDiskScan } from "./useDiskScan";
 
 type Filter = "all" | "removable" | "keep";
 
@@ -36,8 +37,6 @@ interface Progress {
 export default function Worktrees({ onRecovered }: { onRecovered: (bytes: number) => void }) {
   useLang();
   const [report, setReport] = useState<WorktreeReport | null>(null);
-  const [scanning, setScanning] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState<Filter>("all");
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [confirming, setConfirming] = useState(false);
@@ -47,21 +46,14 @@ export default function Worktrees({ onRecovered }: { onRecovered: (bytes: number
 
   const items = useMemo(() => report?.repos.flatMap((r) => r.items) ?? [], [report]);
 
-  const scan = async () => {
-    setScanning(true);
-    setError(null);
-    try {
-      const r = await invoke<WorktreeReport>("worktree_scan");
-      setReport(r);
-      setSelected(
-        new Set(r.repos.flatMap((repo) => repo.items).filter((i) => i.preselect).map((i) => i.path))
-      );
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setScanning(false);
-    }
-  };
+  const { scanning, error, setError, scan, refreshAfter } = useDiskScan(async () => {
+    const r = await invoke<WorktreeReport>("worktree_scan");
+    setReport(r);
+    setSelected(
+      new Set(r.repos.flatMap((repo) => repo.items).filter((i) => i.preselect).map((i) => i.path))
+    );
+  });
+  const busy = scanning || progress != null;
 
   useEffect(() => {
     scan();
@@ -83,14 +75,16 @@ export default function Worktrees({ onRecovered }: { onRecovered: (bytes: number
     });
   };
 
-  const selectedItems = items.filter((i) => selected.has(i.path) && i.verdict !== "keep");
+  const selectedItems = filter === "keep" ? [] : items.filter((i) => selected.has(i.path) && i.verdict !== "keep");
   const selectedBytes = selectedItems.reduce((a, i) => a + i.size_bytes, 0);
   const selectedFolders = selectedItems.filter((i) => i.verdict !== "record");
   const selectedRecords = selectedItems.length - selectedFolders.length;
 
   const removeSelected = async () => {
+    if (busy || !selectedItems.length) return;
     setConfirming(false);
     setOutcome(null);
+    setError(null);
     const token = `wt:${Math.random()}`;
     activeToken.current = token;
     setProgress({ done: 0, total: selectedItems.length, current: "" });
@@ -104,9 +98,8 @@ export default function Worktrees({ onRecovered }: { onRecovered: (bytes: number
         token,
       });
       setOutcome(result);
-      if (result.errors.length) setError(result.errors.join("; "));
       onRecovered(result.freed_bytes);
-      await scan();
+      await refreshAfter(result.errors);
     } catch (e) {
       setError(String(e));
     } finally {
@@ -143,7 +136,7 @@ export default function Worktrees({ onRecovered }: { onRecovered: (bytes: number
             bytes: selectedBytes,
             risky: selectedItems.some((i) => i.verdict === "probably_merged" || i.owner != null),
           }}
-          busy={progress != null}
+          busy={busy}
           onConfirm={removeSelected}
           onCancel={() => setConfirming(false)}
         />
@@ -154,7 +147,7 @@ export default function Worktrees({ onRecovered }: { onRecovered: (bytes: number
           <h2 className="view-title">{dt("Git worktrees")}</h2>
           <p className="view-sub">{dt("Spare checkouts left by git worktree, Claude Code and Codex — remove the ones already merged")}</p>
         </div>
-        <button className="btn" onClick={scan} disabled={scanning || progress != null}>
+        <button className="btn" onClick={scan} disabled={busy || confirming}>
           {dt(scanning ? "Scanning…" : "Rescan")}
         </button>
       </div>
@@ -267,7 +260,7 @@ export default function Worktrees({ onRecovered }: { onRecovered: (bytes: number
               {selectedItems.length > 0 && (
                 <button
                   className="btn-clean"
-                  disabled={progress != null}
+                  disabled={busy}
                   onClick={() => setConfirming(true)}
                 >
                   {selectedFolders.length > 0
@@ -308,7 +301,7 @@ export default function Worktrees({ onRecovered }: { onRecovered: (bytes: number
                       <input
                         type="checkbox"
                         checked={selected.has(i.path)}
-                        disabled={i.verdict === "keep" || progress != null}
+                        disabled={i.verdict === "keep" || busy}
                         onChange={() => toggle(i)}
                         title={i.verdict === "keep" ? dt("Env-Tools will not remove this one") : undefined}
                       />

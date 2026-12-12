@@ -1261,8 +1261,9 @@ impl Identity {
 /// A file right now: a regular file (not a link, not a cloud placeholder) of
 /// the expected size whose content hashes to `want`. Returns its identity.
 fn verify(path: &Path, size: u64, want: &Digest, job: &Job) -> Result<(Identity, u64, u64), String> {
+    crate::walk::ensure_no_links(path).map_err(|e| format!("cannot safely read this path ({e})"))?;
     let meta = std::fs::symlink_metadata(path).map_err(|e| format!("cannot be read ({e})"))?;
-    if !meta.is_file() {
+    if crate::walk::is_link(&meta) || !meta.is_file() {
         return Err("it is not a regular file any more".into());
     }
     let fi = crate::usage::file_info(path, &meta);
@@ -1285,7 +1286,7 @@ fn verify(path: &Path, size: u64, want: &Digest, job: &Job) -> Result<(Identity,
 pub type BinFn<'a> = &'a dyn Fn(&Path) -> Result<(), String>;
 
 fn real_bin(p: &Path) -> Result<(), String> {
-    trash::delete(p).map_err(|e| e.to_string())
+    crate::trashlog::to_bin(&[p])
 }
 
 /// True when two paths lead to the same place, however they are spelled.
@@ -1332,7 +1333,7 @@ pub fn remove_impl(groups: &[RemoveGroup], locations: &Locations, facts: &Facts,
             continue;
         };
 
-        for copy in &g.remove {
+        'copies: for copy in &g.remove {
             if job.cancelled() {
                 out.cancelled = true;
                 break 'groups;
@@ -1342,7 +1343,17 @@ pub fn remove_impl(groups: &[RemoveGroup], locations: &Locations, facts: &Facts,
             done += 1;
             let name = if first.is_empty() { label.clone() } else { first.clone() };
 
-            let present: Vec<PathBuf> = copy.paths.iter().map(PathBuf::from).filter(|p| p.symlink_metadata().is_ok()).collect();
+            let mut present = Vec::new();
+            for path in copy.paths.iter().map(PathBuf::from) {
+                match path.symlink_metadata() {
+                    Ok(_) => present.push(path),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => {
+                        out.errors.push(format!("{}: cannot verify this copy ({e})", path.display()));
+                        continue 'copies;
+                    }
+                }
+            }
             if present.is_empty() {
                 out.skipped.push(format!("{name}: already gone"));
                 continue;
@@ -1410,7 +1421,7 @@ pub fn remove_impl(groups: &[RemoveGroup], locations: &Locations, facts: &Facts,
             for (p, _) in &verified {
                 // Hard-link siblings are freed only by the last one to go.
                 let size = crate::usage::reclaimable(p);
-                match bin(p) {
+                match bin(p).and_then(|_| crate::trashlog::confirm_move(p, size, "Duplicates")) {
                     Ok(()) => {
                         out.freed_bytes += size;
                         out.removed.push(p.to_string_lossy().into_owned());
@@ -1524,6 +1535,8 @@ mod tests {
             let root = std::env::temp_dir().join(format!("jharu dupes {tag} {}", std::process::id()));
             let _ = std::fs::remove_dir_all(&root);
             std::fs::create_dir_all(&root).unwrap();
+            #[cfg(unix)]
+            let root = root.canonicalize().unwrap();
             let bin = root.with_file_name(format!("jharu dupes {tag} {} bin", std::process::id()));
             let _ = std::fs::remove_dir_all(&bin);
             std::fs::create_dir_all(&bin).unwrap();
@@ -1894,6 +1907,7 @@ mod tests {
 
     #[test]
     fn removal_keeps_one_copy_and_moves_the_other_to_the_bin() {
+        let _journal = crate::trashlog::testing::TempJournal::new("duplicates");
         let f = Fixture::new("remove");
         let data = blob(250_000, 13);
         let keep = f.file("Documents/keep me.bin", &data);
@@ -1909,6 +1923,11 @@ mod tests {
         assert!(!gone.exists());
         // It went to the bin (the fixture's own), not into oblivion.
         assert_eq!(f.binned(), 1);
+        let rows = crate::trashlog::read_all();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].source, "Duplicates");
+        assert_eq!(Path::new(&rows[0].path), gone);
+        assert_eq!(rows[0].size, out.freed_bytes);
     }
 
     #[test]
@@ -1923,6 +1942,14 @@ mod tests {
         let victim_path = g.copies.iter().find(|c| !c.keep).unwrap().path.clone();
         let victim = g.copies.iter().find(|c| !c.keep).unwrap();
         let req = removal(g, &[victim]);
+
+        // A stat error on any sibling must stop the whole copy, even if
+        // the first path is readable. Only NotFound means already gone.
+        let mut unreadable = req.clone();
+        unreadable.remove[0].paths.push("invalid\0name".into());
+        let out = run_remove(&f, &[unreadable], &Locations::none(), &Facts::default());
+        assert_eq!(out.errors.len(), 1);
+        assert!(out.removed.is_empty() && Path::new(&victim_path).exists());
 
         // The copy changes after the scan (same length, new content).
         let mut edited = data.clone();

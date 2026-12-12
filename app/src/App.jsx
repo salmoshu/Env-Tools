@@ -167,7 +167,7 @@ export default function App() {
   }, [triggerRefresh]);
 
   if (route === "disk-gadget") return <DiskGadget />;
-  if (route === "board") return <Board lastPayload={lastPayload} />;
+  if (route === "board") return <Board lastPayload={lastPayload} refreshing={refreshing} onRefresh={triggerRefresh} />;
 
   return (
     <div className="app-frame">

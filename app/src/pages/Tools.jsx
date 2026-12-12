@@ -579,17 +579,14 @@ export default function Tools({ lastPayload }) {
                 : log.length ? "— finished" : "idle"}
           </span>
           <span className="term-spacer" />
-          <select
+          <Select
             className="term-log-filter"
             value={logFilter}
-            aria-label={t("tools.installLog")}
-            onChange={(event) => setLogFilter(event.target.value)}
-          >
-            <option value="all">{t("tools.logAll")}</option>
-            {logKeys.map((key) => (
-              <option value={key} key={key}>{logLabels[key] || key}</option>
-            ))}
-          </select>
+            ariaLabel={t("tools.installLog")}
+            onChange={setLogFilter}
+            align="right"
+            options={[["all", t("tools.logAll")], ...logKeys.map((key) => [key, logLabels[key] || key])]}
+          />
           {runCount > 0 && (
             <button
               type="button"

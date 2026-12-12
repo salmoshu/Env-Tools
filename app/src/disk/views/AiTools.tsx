@@ -4,6 +4,8 @@ import { listen, type UnlistenFn } from "../adapter";
 import { formatBytes, isWindows } from "../format";
 import type { Reason, Safety } from "../types";
 import { dt } from "../i18n";
+import Select from "../../components/Select.jsx";
+import { useDiskScan } from "./useDiskScan";
 
 type Class =
   | "cache"
@@ -120,8 +122,6 @@ export default function AiTools({
   onOpen?: (view: string) => void;
 }) {
   const [report, setReport] = useState<AiReport | null>(null);
-  const [scanning, setScanning] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState<Filter>("all");
   // Items ticked one by one; history that is picked by age lives in `cutoffs`.
   const [selected, setSelected] = useState<Set<string>>(new Set());
@@ -136,22 +136,15 @@ export default function AiTools({
 
   const items = useMemo(() => report?.tools.flatMap((t) => t.items) ?? [], [report]);
 
-  const scan = async () => {
-    setScanning(true);
-    setError(null);
-    try {
-      const r = await invoke<AiReport>("ai_tools_scan");
-      setReport(r);
-      setSelected(
-        new Set(r.tools.flatMap((t) => t.items).filter((i) => i.preselect).map((i) => i.id))
-      );
-      setCutoffs({});
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setScanning(false);
-    }
-  };
+  const { scanning, error, setError, scan, refreshAfter } = useDiskScan(async () => {
+    const r = await invoke<AiReport>("ai_tools_scan");
+    setReport(r);
+    setSelected(
+      new Set(r.tools.flatMap((t) => t.items).filter((i) => i.preselect).map((i) => i.id))
+    );
+    setCutoffs({});
+  });
+  const busy = scanning || progress != null;
 
   useEffect(() => {
     scan();
@@ -188,21 +181,31 @@ export default function AiTools({
     });
   };
 
-  const chosen = items.filter((i) => i.removable && isSelected(i));
+  const visible = (list: AiItem[]) =>
+    filter === "all"
+      ? list
+      : filter === "history"
+        ? list.filter((i) => i.safety === "risky")
+        : list.filter((i) => i.safety !== "risky" && i.class !== "link");
+
+  const chosen = visible(items).filter((i) => !blocked(i) && isSelected(i));
   const bytesOf = (i: AiItem) => (aged(i) ? (bucket(i)?.bytes ?? 0) : i.size_bytes);
   const chosenBytes = chosen.reduce((a, i) => a + bytesOf(i), 0);
   const chosenHistory = chosen.filter((i) => i.safety === "risky");
 
-  const selectSafe = () =>
+  const selectSafe = () => {
+    setCutoffs({});
     setSelected(
-      new Set(items.filter((i) => i.removable && i.safety === "safe" && !blocked(i)).map((i) => i.id))
+      new Set(visible(items).filter((i) => i.safety === "safe" && !blocked(i)).map((i) => i.id))
     );
+  };
   const clearSelection = () => {
     setSelected(new Set());
     setCutoffs({});
   };
 
   const removeSelected = async () => {
+    if (busy || !chosen.length || (chosenHistory.length && !understood)) return;
     setConfirming(false);
     setOutcome(null);
     setError(null);
@@ -220,9 +223,8 @@ export default function AiTools({
         token,
       });
       setOutcome(result);
-      if (result.errors.length) setError(result.errors.join("; "));
       onRecovered(result.freed_bytes);
-      await scan();
+      await refreshAfter(result.errors);
     } catch (e) {
       setError(String(e));
     } finally {
@@ -238,16 +240,8 @@ export default function AiTools({
     invoke("cancel_ai_removal", { token: activeToken.current }).catch(() => {});
   };
 
-  const visible = (list: AiItem[]) =>
-    filter === "all"
-      ? list
-      : filter === "history"
-        ? list.filter((i) => i.safety === "risky")
-        : list.filter((i) => i.safety !== "risky" && i.class !== "link");
-
   const clearableCount = items.filter((i) => i.safety !== "risky" && i.class !== "link").length;
   const historyCount = items.filter((i) => i.safety === "risky").length;
-  const busy = progress != null;
 
   return (
     <>
@@ -306,7 +300,7 @@ export default function AiTools({
           <h2 className="view-title">{dt("AI tools")}</h2>
           <p className="view-sub">{dt("What Claude Code, Codex, Cursor, Windsurf, Copilot, Continue and Aider leave behind — caches to clear, history to keep or trim")}</p>
         </div>
-        <button className="btn" onClick={scan} disabled={scanning || busy}>
+        <button className="btn" onClick={scan} disabled={busy || confirming}>
           {scanning ? dt("Scanning…") : dt("Rescan")}
         </button>
       </div>
@@ -420,7 +414,7 @@ export default function AiTools({
               </button>
             </div>
             <div className="confirm">
-              <button className="btn-ghost" onClick={selectSafe} disabled={busy}>{dt("Select all safe")}</button>
+              <button className="btn-ghost" onClick={selectSafe} disabled={busy || filter === "history"}>{dt("Select all safe")}</button>
               <button className="btn-ghost" onClick={clearSelection} disabled={busy || chosen.length === 0}>{dt("Clear selection")}</button>
               {chosen.length > 0 && (
                 <button
@@ -467,18 +461,20 @@ export default function AiTools({
                     <label key={i.id} className={`model-row ai-row ${blocked(i) && !aged(i) ? "is-locked" : ""}`}>
                       {aged(i) && i.removable ? (
                         <div className="ai-pick">
-                          <select
-                            value={cutoffs[i.id] ?? ""}
+                          <Select
+                            value={String(cutoffs[i.id] ?? "")}
                             disabled={busy}
-                            onChange={(e) => pickAge(i, e.target.value)}
-                            aria-label={dt("Move {p0} older than", { p0: i.label })}
-                          >
-                            <option value="">{dt("Keep all")}</option>
-                            {i.ages.map((b) => (
-                              <option key={b.days} value={b.days} disabled={b.files === 0}>{dt("Older than")}{dt(" ")}{b.days}{dt(" ")}{dt("days (")}{formatBytes(b.bytes)})
-                              </option>
-                            ))}
-                          </select>
+                            onChange={value => pickAge(i, value)}
+                            ariaLabel={dt("Move {p0} older than", { p0: i.label })}
+                            options={[
+                              { value: "", label: dt("Keep all") },
+                              ...i.ages.map(b => ({
+                                value: String(b.days),
+                                label: `${dt("Older than")} ${b.days} ${dt("days (")}${formatBytes(b.bytes)})`,
+                                disabled: b.files === 0,
+                              })),
+                            ]}
+                          />
                           <span>
                             {cutoffs[i.id]
                               ? dt("{p0} selected", { p0: plural(bucket(i)?.files ?? 0, "file", "files") })

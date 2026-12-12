@@ -6,6 +6,7 @@ import ConfirmClean from "../components/ConfirmClean";
 import type { SpaceForecast } from "../components/ForecastNote";
 import type { Verdict } from "../types";
 import { dt } from "../i18n";
+import Select from "../../components/Select.jsx";
 
 const BIN = isWindows ? "Recycle Bin" : "Trash";
 
@@ -479,7 +480,7 @@ export default function History({ onRecovered }: { onRecovered: (bytes: number) 
               </div>
             ))}
           </div>
-          <p className="footnote left">{dt("Readings are kept for")}{dt(" ")}{overview.retention_days}{dt(" ")}{dt("days, one per day once they are older than two days. The forecast is the median of the day-to-day trend over the last 30 days, so one big download or cleanup does not swing it.")}</p>
+          <p className="footnote left">{dt("Daily drive totals are kept indefinitely. Folder history covers {days} days. Forecasts use the last 30 days.", { days: overview.retention_days })}</p>
 
           <h2 className="section-title">{dt("What grew")}</h2>
           {compare && !compare.available && (
@@ -499,20 +500,16 @@ export default function History({ onRecovered }: { onRecovered: (bytes: number) 
               <div className="hs-controls">
                 {roots.length > 1 && (
                   <label>{dt("Folder")}{dt(" ")}
-                    <select value={activeRoot ?? ""} onChange={(e) => chooseRoot(e.target.value)}>
-                      {roots.map((r) => (
-                        <option key={r.root} value={r.root}>{r.root}</option>
-                      ))}
-                    </select>
+                    <Select value={activeRoot ?? ""} ariaLabel={dt("Folder")} onChange={chooseRoot}
+                      options={roots.map(r => [r.root, r.root])} />
                   </label>
                 )}
                 <label>{dt("Compare")}{dt(" ")}{dateTime(compare.to_ts)}{dt(" ")}{dt("with")}{dt(" ")}
-                  <select value={from == null ? "auto" : String(from)} onChange={(e) => chooseFrom(e.target.value)}>
-                    <option value="auto">{dt("about a week earlier (")}{date(compare.from_ts)})</option>
-                    {baselines.map((s) => (
-                      <option key={s.ts} value={s.ts}>{dateTime(s.ts)}</option>
-                    ))}
-                  </select>
+                  <Select value={from == null ? "auto" : String(from)} ariaLabel={dt("Compare")} onChange={chooseFrom}
+                    options={[
+                      ["auto", `${dt("about a week earlier (")}${date(compare.from_ts)})`],
+                      ...baselines.map(s => [String(s.ts), dateTime(s.ts)]),
+                    ]} />
                 </label>
               </div>
 
@@ -633,11 +630,9 @@ export default function History({ onRecovered }: { onRecovered: (bytes: number) 
                       disabled={!draft.alerts_enabled}
                     />{dt(" ")}{dt(" ")}{dt("GB free")}</label>
                   <label>{dt("Check every")}{dt(" ")}
-                    <select value={draft.check_hours} onChange={(e) => patch({ check_hours: Number(e.target.value) })}>
-                      {[1, 3, 6, 12, 24].map((h) => (
-                        <option key={h} value={h}>{plural(h, dt("hour"), dt("hours"))}</option>
-                      ))}
-                    </select>
+                    <Select value={String(draft.check_hours)} ariaLabel={dt("Check every")}
+                      onChange={value => patch({ check_hours: Number(value) })}
+                      options={[1, 3, 6, 12, 24].map(h => [String(h), plural(h, dt("hour"), dt("hours"))])} />
                   </label>
                   <button className="btn-ghost sm" onClick={() => invoke("autocare_test_alert").catch((e) => setError(String(e)))}>{dt("Send a test alert")}</button>
                 </div>

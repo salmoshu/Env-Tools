@@ -76,7 +76,9 @@ impl Facts {
 /// sysinfo may report `C:\Users\X\...` for a folder scanned as `c:\users\x`.
 pub(crate) fn is_under(path: &Path, dir: &Path) -> bool {
     let key = |p: &Path| {
-        let s = p.to_string_lossy().replace('\\', "/");
+        let s = p.components().collect::<std::path::PathBuf>().to_string_lossy().replace('\\', "/");
+        #[cfg(windows)]
+        let s = s.strip_prefix("//?/").unwrap_or(&s);
         let s = s.trim_end_matches('/').to_string();
         if cfg!(any(target_os = "windows", target_os = "macos")) {
             s.to_lowercase()

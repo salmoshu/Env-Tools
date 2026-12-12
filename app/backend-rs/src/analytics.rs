@@ -13,6 +13,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Datelike, Local, TimeZone, Timelike};
 
+mod daily;
+pub use daily::{Page, Period};
+
 pub const RECORD_RETENTION_DAYS: i64 = 400;
 pub const SESSION_CAP: usize = 500;
 pub const AGENTS: [&str; 8] = [
@@ -96,6 +99,9 @@ pub struct FileState {
 /// 进程内增量状态：跨请求累积，重复调用只读取各文件新增字节。
 #[derive(Default)]
 pub struct AnalyticsState {
+    history: daily::History,
+    recent_only: bool,
+    retry_save: bool,
     pub files: HashMap<String, FileState>,
     /// kimi session_index.jsonl：session_id → 工作目录（每次扫描重新读取）
     pub session_index: HashMap<String, String>,
@@ -132,12 +138,22 @@ struct ScanCache {
 const SCAN_CACHE_VERSION: u32 = 5;
 
 impl AnalyticsState {
+    /// Quota engines use a separate scan cache for recent reset windows.
+    /// Do not rebuild or persist duplicate daily indexes for these scopes.
+    pub fn hydrate_quota_once(&mut self, path: &Path) {
+        self.recent_only = true;
+        self.hydrate_once(path);
+    }
+
     /// 首轮扫描前从磁盘水合增量缓存（只生效一次）。水合后首轮扫描照常跑：
     /// 文件消失置 offset=-1 保留历史、截断检测（size < offset）丢弃重扫、
     /// 未变文件读 0 字节——语义与纯内存增量完全一致。
     pub fn hydrate_once(&mut self, path: &Path) {
         if self.scanned {
             return;
+        }
+        if !self.recent_only {
+            self.history = daily::History::load(path);
         }
         let Ok(text) = std::fs::read_to_string(path) else {
             return;
@@ -152,11 +168,20 @@ impl AnalyticsState {
     }
 
     /// 落盘（tmp + rename 原子替换；失败静默，下轮扫描再试）。
-    pub fn save_cache(&self, path: &Path) {
+    pub fn save_cache(&mut self, path: &Path) {
         use std::io::Write;
+        self.retry_save = true;
         let Some(dir) = path.parent() else { return };
         if std::fs::create_dir_all(dir).is_err() {
             return;
+        }
+        // Commit rollups first. If the two files get out of sync, the next
+        // scan detects the differing source offsets and replays that log.
+        if !self.recent_only {
+            if let Err(err) = self.history.save(path) {
+                eprintln!("[analytics] daily history write failed: {err}");
+                return;
+            }
         }
         let cache = ScanCacheRef {
             version: SCAN_CACHE_VERSION,
@@ -172,7 +197,7 @@ impl AnalyticsState {
             return;
         }
         drop(writer);
-        let _ = std::fs::rename(&tmp, path);
+        self.retry_save = std::fs::rename(&tmp, path).is_err();
     }
 
     /// 滚动窗口 token 汇总（额度估算用）：cutoff_ts（秒）起的
@@ -1160,7 +1185,8 @@ impl AnalyticsState {
     ) -> bool {
         let cutoff = now - if live { LIVE_LOOKBACK_SECS } else { RECORD_RETENTION_DAYS * 86400 };
         let discover = !live || !self.live_discovered_at.is_some_and(|at| at.elapsed() < LIVE_DISCOVERY_PERIOD);
-        let mut dirty = !self.scanned;
+        let index_history = !live && !self.recent_only;
+        let mut dirty = !self.scanned || self.retry_save;
         self.scanned = true;
         if discover {
             self.session_index.clear();
@@ -1256,16 +1282,21 @@ impl AnalyticsState {
                     state.quota_account = quota_account.clone();
                     dirty = true;
                 }
-                if state.offset == -1 {
-                    state.offset = 0;
-                    state.records.clear();
-                    state.cwds.clear();
-                    dirty = true;
+                let replay = state.offset < 0 || (index_history && state.offset > 0
+                    && !self.history.prepare_log(&key, state, &self.session_index, cutoff));
+                let old_offset = if replay { 0 } else { state.offset };
+                let (text, new_offset, restarted) = read_new_lines(&wire, old_offset);
+                if (replay || old_offset > 0) && new_offset == 0 && !restarted {
+                    // Keep existing totals during a failed read or a partial
+                    // rewrite. Replay once a complete first line is available.
+                    dirty |= state.offset != -1;
+                    state.offset = -1;
+                    continue;
                 }
-                let (text, new_offset, restarted) = read_new_lines(&wire, state.offset);
-                dirty |= state.offset != new_offset;
+                let replace = replay || restarted || old_offset == 0;
+                dirty |= state.offset != new_offset || replay;
                 state.offset = new_offset;
-                if restarted {
+                if restarted || replay {
                     state.records.clear();
                     state.cwds.clear();
                     state.current_model.clear();
@@ -1275,6 +1306,7 @@ impl AnalyticsState {
                     state.live_usage = None;
                     dirty = true;
                 }
+                let from = state.records.len();
                 for line in text.split('\n') {
                     if matches!(source, Source::Kimi | Source::KimiWork) {
                         // llm.request：记录起始时刻，供下一个 usage.record 配对
@@ -1378,6 +1410,9 @@ impl AnalyticsState {
                         dirty = true;
                     }
                 }
+                if index_history && (replace || old_offset != new_offset) {
+                    self.history.update(&key, state, &self.session_index, from, replace);
+                }
                 let before = state.records.len();
                 state
                     .records
@@ -1438,10 +1473,19 @@ impl AnalyticsState {
                 );
                 dirty = true;
             }
-            let watermark = self.files.get(&key).unwrap().offset;
+            let previous = self.files[&key].offset;
+            let replay = index_history && !self.history.matches(&key, previous);
+            let watermark = if replay { 0 } else { previous };
             match scan_zcode_db(&db_path, watermark) {
                 Ok((new_watermark, cwds, mut records)) => {
                     let state = self.files.get_mut(&key).unwrap();
+                    if replay {
+                        state.records.clear();
+                        state.cwds.clear();
+                        state.offset = 0;
+                        dirty = true;
+                    }
+                    let from = state.records.len();
                     let quota_account = quota_account_for_home(Source::ZCode, &home);
                     if state.quota_account != quota_account {
                         state.quota_account = quota_account.clone();
@@ -1465,6 +1509,9 @@ impl AnalyticsState {
                     if new_watermark > state.offset {
                         state.offset = new_watermark;
                     }
+                    if index_history && (replay || previous != state.offset) {
+                        self.history.update(&key, state, &self.session_index, from, replay);
+                    }
                     let before = state.records.len();
                     state
                         .records
@@ -1487,7 +1534,33 @@ impl AnalyticsState {
                 }
             }
         }
+        if index_history {
+            // Migrate records for missing logs from older cache versions too.
+            dirty |= self.history.seed_missing(&self.files, &self.session_index);
+        }
         dirty
+    }
+
+    pub fn history_report(
+        &self, period: Period, page: Option<&Page>, agent: &str, now: DateTime<Local>, week_start: &str,
+    ) -> serde_json::Value {
+        let mut result = if let Some(query) = page {
+            self.history.sessions(period, agent, query)
+        } else {
+            let mut report = self.history.report(period, agent);
+            // Fixed KPIs never inherit a historical end date. Keep the
+            // previous recent-session fallback when live rates are unavailable.
+            let mut current = self.aggregate_with_week_start(30, agent, now, week_start);
+            report["today_cache_rate"] = current["daily"].as_array()
+                .and_then(|days| days.last()).map(|day| day["cache_hit_rate"].clone()).unwrap_or_default();
+            for key in ["kpi", "generated_at", "today_hourly", "agent"] {
+                report[key] = current[key].take();
+            }
+            report
+        };
+        result["history_version"] = 1.into();
+        result["content_hash"] = content_hash(&result).into();
+        result
     }
 
     pub fn aggregate(&self, days: u32, agent: &str, now: DateTime<Local>) -> serde_json::Value {

@@ -21,7 +21,7 @@ function Check() {
   );
 }
 
-export default function Select({ value, onChange, options, className = "", ariaLabel, align = "left" }) {
+export default function Select({ value, onChange, options, className = "", ariaLabel, align = "left", disabled = false, onOpenChange }) {
   const entries = (options || []).map((option) =>
     Array.isArray(option) ? { value: option[0], label: option[1] } : option);
   const selected = entries.find((entry) => entry.value === value) || entries[0];
@@ -37,8 +37,17 @@ export default function Select({ value, onChange, options, className = "", ariaL
     const rect = buttonRef.current?.getBoundingClientRect();
     const menuHeight = Math.min(280, entries.length * 36 + 10);
     setOpenUp(Boolean(rect && rect.bottom + menuHeight > window.innerHeight && rect.top > menuHeight));
-    setHighlight(Math.max(0, entries.findIndex((entry) => entry.value === selected?.value)));
+    const selectedIndex = entries.findIndex((entry) => entry.value === selected?.value && !entry.disabled);
+    setHighlight(selectedIndex >= 0 ? selectedIndex : Math.max(0, entries.findIndex((entry) => !entry.disabled)));
   }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    onOpenChange?.(open);
+  }, [open, onOpenChange]);
+
+  useEffect(() => {
+    if (disabled && open) setOpen(false);
+  }, [disabled, open]);
 
   useEffect(() => {
     if (!open) return;
@@ -56,12 +65,24 @@ export default function Select({ value, onChange, options, className = "", ariaL
 
   const choose = (entry) => {
     // 选中即关闭（含"全部 Agent"等重复选中当前值的场景），并避免聚焦触发整页滚动
-    if (entry) onChange?.(entry.value);
+    if (!entry || entry.disabled) return;
+    onChange?.(entry.value);
     setOpen(false);
     buttonRef.current?.focus({ preventScroll: true });
   };
 
+  const moveHighlight = (current, delta) => {
+    if (!entries.length) return 0;
+    let next = current;
+    for (let count = 0; count < entries.length; count++) {
+      next = (next + delta + entries.length) % entries.length;
+      if (!entries[next].disabled) return next;
+    }
+    return current;
+  };
+
   const onKeyDown = (event) => {
+    if (disabled) return;
     if (!open) {
       if (event.key === "ArrowDown" || event.key === "ArrowUp" || event.key === "Enter" || event.key === " ") {
         event.preventDefault();
@@ -74,14 +95,11 @@ export default function Select({ value, onChange, options, className = "", ariaL
       setOpen(false);
     } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
-      setHighlight((prev) => {
-        const delta = event.key === "ArrowDown" ? 1 : -1;
-        const next = prev + delta;
-        return next < 0 ? entries.length - 1 : next >= entries.length ? 0 : next;
-      });
+      setHighlight((prev) => moveHighlight(prev, event.key === "ArrowDown" ? 1 : -1));
     } else if (event.key === "Home" || event.key === "End") {
       event.preventDefault();
-      setHighlight(event.key === "Home" ? 0 : entries.length - 1);
+      const enabled = entries.map((entry, index) => entry.disabled ? -1 : index).filter((index) => index >= 0);
+      if (enabled.length) setHighlight(event.key === "Home" ? enabled[0] : enabled.at(-1));
     } else if (event.key === "Enter" || event.key === " ") {
       event.preventDefault();
       choose(entries[highlight]);
@@ -97,6 +115,7 @@ export default function Select({ value, onChange, options, className = "", ariaL
         aria-label={ariaLabel}
         aria-haspopup="listbox"
         aria-expanded={open}
+        disabled={disabled}
         onClick={() => setOpen((v) => !v)}
       >
         <span className="kselect-label">{selected ? selected.label : ""}</span>
@@ -109,10 +128,11 @@ export default function Select({ value, onChange, options, className = "", ariaL
               type="button"
               role="option"
               aria-selected={entry.value === selected?.value}
+              disabled={entry.disabled}
               data-highlight={index === highlight ? "1" : undefined}
               key={String(entry.value)}
               className={`kselect-item${entry.value === selected?.value ? " selected" : ""}${index === highlight ? " active" : ""}`}
-              onMouseEnter={() => setHighlight(index)}
+              onMouseEnter={() => { if (!entry.disabled) setHighlight(index); }}
               onClick={() => choose(entry)}
             >
               <span className="kselect-item-label">{entry.label}</span>

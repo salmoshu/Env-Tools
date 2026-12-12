@@ -15,6 +15,7 @@
 //!   shows one Windows permission prompt.
 
 use serde::{Deserialize, Serialize};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -46,6 +47,13 @@ pub struct LocationOutcome {
 }
 
 impl LocationOutcome {
+    fn leave(&mut self, path: &Path) {
+        self.left += 1;
+        if self.left_names.len() < NAME_LIMIT {
+            self.left_names.push(path.file_name().unwrap_or_default().to_string_lossy().into_owned());
+        }
+    }
+
     fn merge(&mut self, other: LocationOutcome) {
         self.freed_bytes += other.freed_bytes;
         self.moved += other.moved;
@@ -76,10 +84,13 @@ pub fn location(id: &str) -> Option<Location> {
         let local = dirs::data_local_dir().unwrap_or_else(|| home.join("AppData/Local"));
         let windir = PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into()));
         let wer = PathBuf::from("C:\\ProgramData\\Microsoft\\Windows\\WER");
+        let reports = |base: PathBuf| vec![base.join("ReportArchive"), base.join("ReportQueue"), base.join("Temp")];
         let delivery = windir.join("ServiceProfiles/NetworkService/AppData/Local/Microsoft/Windows/DeliveryOptimization");
         let (roots, admin) = match id {
             "user-temp" => (vec![local.join("Temp")], false),
             "crash-dumps" => (vec![local.join("CrashDumps")], false),
+            "shader-cache" => (vec![local.join("D3DSCache")], false),
+            "user-error-reports" => (reports(local.join("Microsoft/Windows/WER")), false),
             "system-temp" => (vec![windir.join("Temp")], true),
             "update-downloads" => (vec![windir.join("SoftwareDistribution/Download")], true),
             // Only the cache and logs; the State folder is the service's own
@@ -87,7 +98,7 @@ pub fn location(id: &str) -> Option<Location> {
             "delivery-optimization" => (vec![delivery.join("Cache"), delivery.join("Logs")], true),
             // The report folders, not WER itself, whose layout the error
             // reporting service expects to find.
-            "error-reports" => (vec![wer.join("ReportArchive"), wer.join("ReportQueue"), wer.join("Temp")], true),
+            "error-reports" => (reports(wer), true),
             _ => return None,
         };
         return Some(Location { roots, admin });
@@ -101,6 +112,10 @@ pub fn location(id: &str) -> Option<Location> {
         };
         return Some(Location { roots, admin: false });
     }
+    #[cfg(target_os = "linux")]
+    if id == "user-thumbnails" {
+        return Some(Location { roots: vec![dirs::cache_dir()?.join("thumbnails")], admin: false });
+    }
     #[allow(unreachable_code)]
     {
         let _ = (home, id);
@@ -108,87 +123,159 @@ pub fn location(id: &str) -> Option<Location> {
     }
 }
 
-/// Size of an entry and the newest modification time anywhere inside it. A
-/// folder's own time only changes when its direct children do, so a browser
-/// profile in use can look days old from the outside.
-fn entry_stats(path: &Path) -> (u64, Option<SystemTime>) {
-    let own = path.symlink_metadata().ok();
-    let mut newest = own.as_ref().and_then(|m| m.modified().ok());
-    if !path.is_dir() {
-        return (own.map(|m| m.len()).unwrap_or(0), newest);
-    }
-    let mut size = 0u64;
-    for entry in crate::walk::walk(path).skip_hidden(false).into_iter().flatten() {
-        let Ok(meta) = entry.metadata() else { continue };
-        if entry.file_type().is_file() {
-            size += meta.len();
+/// Inspect one whole entry. None means it is recent. A partial walk is never
+/// enough to move a folder: it may hide a fresh file, a link, or a junction.
+fn entry_size(path: &Path, now: SystemTime, min_age: Duration) -> io::Result<Option<u64>> {
+    let mut usage = crate::usage::Usage::default();
+    let mut seen = crate::usage::Seen::thorough();
+    let mut pending = vec![path.to_path_buf()];
+    while let Some(item) = pending.pop() {
+        let meta = item.symlink_metadata()?;
+        if crate::walk::is_link(&meta) || (!meta.is_file() && !meta.is_dir()) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("Skipped link or special file: {}", item.display())));
         }
-        if let Ok(m) = meta.modified() {
-            if newest.map_or(true, |n| m > n) {
-                newest = Some(m);
+        if !now.duration_since(meta.modified()?).is_ok_and(|age| age >= min_age) {
+            return Ok(None);
+        }
+        if meta.is_file() {
+            usage.add_file(&item, &meta, &mut seen);
+        } else {
+            for child in std::fs::read_dir(item)? {
+                pending.push(child?.path());
             }
         }
     }
-    (size, newest)
+    Ok(Some(usage.bytes.saturating_sub(seen.linked_outside())))
 }
 
-/// Moves everything inside `root` to the Trash / Recycle Bin, keeping `root`
-/// itself. Entries with anything changed within `min_age`, and entries in
-/// use, stay where they are. `progress` hears (done, total) per batch.
-pub fn clean_contents(root: &Path, min_age: Duration, out: &mut LocationOutcome, progress: &mut dyn FnMut(usize, usize)) {
-    let rd = match std::fs::read_dir(root) {
-        Ok(rd) => rd,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
-        Err(e) => {
-            out.errors.push(format!("{}: {e}", root.display()));
-            return;
-        }
-    };
-    let now = SystemTime::now();
-    // Finder's view settings are not junk, and moving anything to the Trash
-    // through Finder writes a fresh one into this folder, so trashing it only
-    // trades one for another on every clean.
-    let entries: Vec<PathBuf> = rd.flatten().filter(|e| e.file_name() != ".DS_Store").map(|e| e.path()).collect();
-    let total = entries.len();
-    let mut candidates: Vec<(PathBuf, u64)> = vec![];
-    for path in entries {
-        let (size, newest) = entry_stats(&path);
-        let old_enough = newest
-            .and_then(|m| now.duration_since(m).ok())
-            .is_some_and(|age| age >= min_age);
-        if old_enough {
-            candidates.push((path, size));
-        } else {
-            out.recent += 1;
-        }
-    }
-    let mut done = total - candidates.len();
-    progress(done, total);
-
-    for batch in candidates.chunks(BATCH) {
-        let paths: Vec<&PathBuf> = batch.iter().map(|(p, _)| p).collect();
-        // Windows moves what it can and reports the rest as "aborted", so the
-        // truth is whatever is no longer there afterwards.
-        let result = crate::trashlog::to_bin(&paths);
-        if result.is_err() && batch.len() > 1 && batch.iter().all(|(p, _)| p.symlink_metadata().is_ok()) {
-            // The batch failed before moving anything (one bad path can stop
-            // it up front); give every entry its own chance.
-            for (p, _) in batch {
-                let _ = crate::trashlog::to_bin(&[p]);
-            }
-        }
-        for (p, size) in batch {
-            if p.symlink_metadata().is_err() {
-                out.moved += 1;
-                out.freed_bytes += size;
-                crate::trashlog::record(p, *size, "System folders");
-            } else {
-                out.left += 1;
-                if out.left_names.len() < NAME_LIMIT {
-                    out.left_names.push(p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+fn entries(root: &Path, out: &mut LocationOutcome) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let dir = crate::walk::ensure_no_links(root).and_then(|_| std::fs::read_dir(root));
+    match dir {
+        Ok(dir) => {
+            for entry in dir {
+                match entry {
+                    // Finder recreates view settings on every operation.
+                    Ok(entry) if entry.file_name() == ".DS_Store" => {}
+                    Ok(entry) => paths.push(entry.path()),
+                    Err(e) => out.errors.push(format!("{}: {e}", root.display())),
                 }
             }
         }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => out.errors.push(format!("{}: {e}", root.display())),
+    }
+    paths
+}
+
+fn candidates<'a>(
+    root: &Path,
+    paths: &'a [PathBuf],
+    now: SystemTime,
+    min_age: Duration,
+    out: &mut LocationOutcome,
+) -> Vec<(&'a Path, u64)> {
+    let mut items = Vec::new();
+    if paths.is_empty() {
+        return items;
+    }
+    // A previous batch or an external process can have replaced the root.
+    if let Err(e) = crate::walk::ensure_no_links(root) {
+        out.errors.push(format!("{}: {e}", root.display()));
+        out.left += paths.len() as u64;
+        return items;
+    }
+    for path in paths {
+        match entry_size(path, now, min_age) {
+            Ok(Some(size)) => items.push((path.as_path(), size)),
+            Ok(None) => out.recent += 1,
+            Err(e) => {
+                out.leave(path);
+                if out.errors.len() < NAME_LIMIT {
+                    out.errors.push(format!("{}: {e}", path.display()));
+                }
+            }
+        }
+    }
+    items
+}
+
+/// Only measure the exact roots and age-filtered entries that cleaning uses.
+/// A missing optional folder is normal. Surface the first actual read error.
+pub(crate) fn preview_location(id: &str) -> Option<(u64, Option<String>)> {
+    Some(preview_roots(&location(id)?.roots))
+}
+
+fn preview_roots(roots: &[PathBuf]) -> (u64, Option<String>) {
+    let now = SystemTime::now();
+    let mut out = LocationOutcome::default();
+    let mut total = 0u64;
+    for root in roots {
+        let paths = entries(root, &mut out);
+        for (_, size) in candidates(root, &paths, now, MIN_AGE, &mut out) {
+            total = total.saturating_add(size);
+        }
+    }
+    (total, out.errors.into_iter().next())
+}
+
+fn move_batch(
+    batch: &[(&Path, u64)],
+    now: SystemTime,
+    min_age: Duration,
+    out: &mut LocationOutcome,
+    mut to_bin: impl FnMut(&[&Path]) -> Result<(), String>,
+) {
+    if batch.is_empty() {
+        return;
+    }
+    let paths: Vec<&Path> = batch.iter().map(|(path, _)| *path).collect();
+    let result = to_bin(&paths);
+    for &(path, size) in batch {
+        // A shell operation can abort after moving only some entries. Retry
+        // those still present individually, rechecking age and links first.
+        let mut size = size;
+        if result.is_err() && paths.len() > 1 && path.symlink_metadata().is_ok() {
+            match crate::walk::ensure_no_links(path).and_then(|_| entry_size(path, now, min_age)) {
+                Ok(Some(current)) => size = current,
+                Ok(None) => {
+                    out.recent += 1;
+                    continue;
+                }
+                Err(e) => {
+                    out.leave(path);
+                    out.errors.push(format!("{}: {e}", path.display()));
+                    continue;
+                }
+            }
+            let _ = to_bin(&[path]);
+        }
+        match path.symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                out.moved += 1;
+                out.freed_bytes = out.freed_bytes.saturating_add(size);
+                crate::trashlog::record(path, size, "System folders");
+            }
+            Ok(_) => out.leave(path),
+            Err(e) => {
+                out.leave(path);
+                out.errors.push(format!("{}: {e}", path.display()));
+            }
+        }
+    }
+}
+
+/// Keep the root itself. Re-evaluate eligibility per batch at cleanup time:
+/// the contents may have changed since the user opened the preview.
+pub fn clean_contents(root: &Path, min_age: Duration, out: &mut LocationOutcome, progress: &mut dyn FnMut(usize, usize)) {
+    let now = SystemTime::now();
+    let paths = entries(root, out);
+    let total = paths.len();
+    let mut done = 0;
+    progress(done, total);
+    for batch in paths.chunks(BATCH) {
+        let items = candidates(root, batch, now, min_age, out);
+        move_batch(&items, now, min_age, out, |paths| crate::trashlog::to_bin(paths));
         done += batch.len();
         progress(done, total);
     }
@@ -219,7 +306,8 @@ pub async fn clean_locations(
         let _busy = crate::autocare::activity();
         let mut out = LocationOutcome::default();
         let mut needs_admin: Vec<String> = vec![];
-        for id in ids {
+        let mut seen = std::collections::HashSet::new();
+        for id in ids.into_iter().filter(|id| seen.insert(id.clone())) {
             match location(&id) {
                 None => out.errors.push(format!("Unknown location {id}")),
                 Some(loc) if loc.admin && !elevation::is_elevated() => needs_admin.push(id),
@@ -257,7 +345,8 @@ pub fn helper_main(args: &[String]) -> Option<i32> {
     }
     let Some(result_path) = args.get(2) else { return Some(2) };
     let mut out = LocationOutcome::default();
-    for id in &args[3..] {
+    let mut seen = std::collections::HashSet::new();
+    for id in args[3..].iter().filter(|id| seen.insert(*id)) {
         // Only the fixed administrator locations; anything else is refused.
         match location(id) {
             Some(loc) if loc.admin => clean_location(&loc, &mut out, &mut |_, _| {}),
@@ -444,15 +533,135 @@ mod tests {
     use super::*;
 
     fn fixture(tag: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!("jharu clean {tag} {}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
+        let nonce = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("jharu clean {tag} {} {nonce}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        #[cfg(unix)]
+        let root = root.canonicalize().unwrap();
         root
     }
 
     fn age(path: &Path, days: u64) {
         let t = SystemTime::now() - Duration::from_secs(days * 86_400);
         std::fs::File::options().write(true).open(path).unwrap().set_modified(t).unwrap();
+    }
+
+    fn age_dir(path: &Path) {
+        #[cfg(target_os = "windows")]
+        let dir = {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            std::fs::OpenOptions::new()
+                .access_mode(FILE_WRITE_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(path)
+                .unwrap()
+        };
+        #[cfg(not(target_os = "windows"))]
+        let dir = std::fs::File::open(path).unwrap();
+        dir.set_modified(SystemTime::now() - 10 * MIN_AGE).unwrap();
+    }
+
+    #[test]
+    fn preview_counts_only_eligible_entries_under_the_requested_roots() {
+        let root = fixture("preview");
+        let cache = root.join("Cache");
+        let logs = root.join("Logs");
+        let busy = cache.join("busy");
+        std::fs::create_dir_all(&busy).unwrap();
+        std::fs::create_dir(&logs).unwrap();
+        std::fs::write(busy.join("active"), b"new").unwrap();
+        age_dir(&busy);
+        for path in [cache.join("old"), logs.join("old"), cache.join(".DS_Store"), root.join("State")] {
+            std::fs::write(&path, b"old").unwrap();
+            age(&path, 3);
+        }
+        std::fs::write(cache.join("new"), b"recent").unwrap();
+        std::fs::hard_link(root.join("State"), cache.join("linked")).unwrap();
+        let roots = [cache.clone(), logs, root.join("missing")];
+        assert_eq!(preview_roots(&roots), (6, None));
+        assert!(cache.join("old").exists());
+        assert!(preview_location("not-a-location").is_none());
+
+        // A file in place of a directory must surface a read error, even
+        // when another root in the same location was readable.
+        let (size, error) = preview_roots(&[cache, root.join("State")]);
+        assert_eq!(size, 3);
+        assert!(error.is_some());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn preview_rejects_redirected_roots_and_nested_links() {
+        let root = fixture("links");
+        let target = root.join("keep");
+        let cache = root.join("Cache");
+        let nested = cache.join("nested");
+        std::fs::create_dir_all(target.join("folder")).unwrap();
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(target.join("folder/file"), b"old").unwrap();
+        age(&target.join("folder/file"), 3);
+        let link = nested.join("redirect");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            // Junctions exercise the reparse-point check without requiring
+            // administrator rights or Developer Mode.
+            let status = std::process::Command::new("cmd.exe")
+                .creation_flags(0x0800_0000)
+                .current_dir(&root)
+                .args(["/d", "/c", "mklink", "/J", r"Cache\nested\redirect", "keep"])
+                .output()
+                .unwrap();
+            assert!(status.status.success(), "could not create junction: {status:?}");
+        }
+        assert!(link.join("folder/file").exists());
+        age_dir(&nested);
+        for path in [cache, link.clone(), link.join("folder")] {
+            let (size, error) = preview_roots(&[path]);
+            assert_eq!(size, 0);
+            assert!(error.is_some());
+        }
+        assert!(target.join("folder/file").exists());
+        #[cfg(windows)]
+        std::fs::remove_dir(link).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rechecks_changed_entries_and_reports_partial_moves_without_touching_the_bin() {
+        let root = fixture("partial");
+        let cache = root.join("cache");
+        std::fs::create_dir(&cache).unwrap();
+        let paths = [cache.join("moved"), cache.join("changed"), cache.join("held")];
+        for path in &paths {
+            std::fs::write(path, b"old").unwrap();
+            age(path, 3);
+        }
+        let mut out = LocationOutcome::default();
+        let now = SystemTime::now();
+        let items = candidates(&cache, &paths, now, MIN_AGE, &mut out);
+        let mut calls = 0;
+        move_batch(&items, now, MIN_AGE, &mut out, |batch| {
+            calls += 1;
+            if calls == 1 {
+                std::fs::rename(&paths[0], root.join("bin")).unwrap();
+                std::fs::write(&paths[1], b"new").unwrap();
+                Err("batch interrupted".into())
+            } else {
+                assert_eq!(batch, &[paths[2].as_path()]);
+                Ok(()) // A shell call may report success without moving a file.
+            }
+        });
+        assert_eq!(calls, 2);
+        assert_eq!((out.moved, out.freed_bytes, out.left, out.recent), (1, 3, 1, 1));
+        assert_eq!(out.left_names, ["held"]);
+        assert!(out.errors.is_empty());
+        assert_eq!(std::fs::read(&paths[1]).unwrap(), b"new");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -478,23 +687,8 @@ mod tests {
             use std::os::windows::fs::OpenOptionsExt;
             std::fs::OpenOptions::new().read(true).share_mode(0).open(root.join("held.dat")).unwrap()
         };
-        let dir_time = SystemTime::now() - Duration::from_secs(10 * 86_400);
-        for name in ["old dir", "busy dir"] {
-            #[cfg(target_os = "windows")]
-            let dir = {
-                use std::os::windows::fs::OpenOptionsExt;
-                const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
-                const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-                std::fs::OpenOptions::new()
-                    .access_mode(FILE_WRITE_ATTRIBUTES)
-                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-                    .open(root.join(name))
-                    .unwrap()
-            };
-            #[cfg(not(target_os = "windows"))]
-            let dir = std::fs::File::open(root.join(name)).unwrap();
-            dir.set_modified(dir_time).unwrap();
-        }
+        age_dir(&root.join("old dir"));
+        age_dir(&root.join("busy dir"));
 
         let mut out = LocationOutcome::default();
         let mut steps = vec![];

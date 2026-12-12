@@ -2,7 +2,7 @@
   font-family: -apple-system, "Segoe UI", Inter, Helvetica, Arial, sans-serif;
   font-size: 15px;
   line-height: 1.5;
-  color-scheme: light dark;
+  color-scheme: light;
 
   --bg: #f7f6f3;
   --surface: #ffffff;
@@ -24,7 +24,8 @@
   --c-user: #378ADD;
   --c-free: #e7e5df;
 }
-@media (prefers-color-scheme: dark){.jharu-root{
+html[data-theme="dark"] .jharu-root{
+    color-scheme: dark;
     --bg: #1b1b19;
     --surface: #262624;
     --surface-2: #30302d;
@@ -37,7 +38,7 @@
     --danger: #f09595;
     --danger-bg: #501313;
     --c-free: #3a3a37;
-  }}
+  }
 .jharu-root *{
   margin: 0;
   padding: 0;
@@ -108,6 +109,29 @@
   background: var(--danger);
   opacity: 0.9;
 }
+.jharu-root .kselect-trigger{
+  background: var(--surface);
+  color: var(--text);
+}
+.jharu-root .kselect-menu{
+  width: max-content;
+  max-width: min(420px, 80vw);
+  background: var(--surface);
+  border-color: var(--border);
+  z-index: 100;
+}
+.jharu-root .kselect-item{
+  min-height: 32px;
+  background: transparent;
+  color: var(--text);
+  font-size: 12.5px;
+  line-height: 18px;
+}
+.jharu-root .kselect-item:hover:not(:disabled), .jharu-root .kselect-item.active:not(:disabled){
+  background: var(--surface-2);
+}
+.jharu-root .kselect-item.selected{ background: var(--accent-bg); }
+.jharu-root .kselect-check{ color: var(--accent); }
 .jharu-root .banner-error{
   display: flex;
   align-items: center;
@@ -264,12 +288,12 @@
 .jharu-root .safety-caution{ background: #faeeda; color: #633806; }
 .jharu-root .safety-risky{ background: #fcebeb; color: #791f1f; }
 .jharu-root .stale{ background: var(--surface-2); color: var(--text-2); }
-@media (prefers-color-scheme: dark){.jharu-root .cat-ml_models{ background: #26215c; color: #cecbf6; }
-.jharu-root .cat-dev_cache{ background: #04342c; color: #9fe1cb; }
-.jharu-root .cat-app_data{ background: #4a1b0c; color: #f5c4b3; }
-.jharu-root .safety-safe{ background: #173404; color: #c0dd97; }
-.jharu-root .safety-caution{ background: #412402; color: #fac775; }
-.jharu-root .safety-risky{ background: #501313; color: #f7c1c1; }}
+html[data-theme="dark"] .jharu-root .cat-ml_models{ background: #26215c; color: #cecbf6; }
+html[data-theme="dark"] .jharu-root .cat-dev_cache{ background: #04342c; color: #9fe1cb; }
+html[data-theme="dark"] .jharu-root .cat-app_data{ background: #4a1b0c; color: #f5c4b3; }
+html[data-theme="dark"] .jharu-root .safety-safe{ background: #173404; color: #c0dd97; }
+html[data-theme="dark"] .jharu-root .safety-caution{ background: #412402; color: #fac775; }
+html[data-theme="dark"] .jharu-root .safety-risky{ background: #501313; color: #f7c1c1; }
 .jharu-root .finding-path{
   font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
   font-size: 11.5px;
@@ -355,102 +379,6 @@
 .jharu-root .footnote.left{
   text-align: left;
   margin-top: 12px;
-}
-.jharu-root .shell{
-  display: grid;
-  grid-template-columns: 232px 1fr;
-  min-height: 100vh;
-}
-.jharu-root .sidebar{
-  border-right: 1px solid var(--border);
-  background: var(--surface);
-  padding: 20px 14px;
-  display: flex;
-  flex-direction: column;
-  gap: 20px;
-  position: sticky;
-  top: 0;
-  height: 100vh;
-}
-.jharu-root .nav{
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  margin: 0 -6px;
-  padding: 0 6px;
-}
-.jharu-root .nav-group{
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-}
-.jharu-root .nav-group-title{
-  font-size: 10.5px;
-  font-weight: 600;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  color: var(--text-3);
-  padding: 0 10px 2px;
-}
-.jharu-root .nav-item{
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  border: none;
-  background: none;
-  text-align: left;
-  padding: 6px 10px;
-  border-radius: 10px;
-}
-.jharu-root .nav-item.is-active{
-  background: var(--accent-bg);
-}
-.jharu-root .nav-item.is-active .nav-label{
-  color: var(--accent);
-}
-.jharu-root .nav-icon{
-  width: 26px;
-  height: 26px;
-  border-radius: 7px;
-  background: var(--surface-2);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 13px;
-  color: var(--text-2);
-  flex: none;
-}
-.jharu-root .nav-text{
-  display: flex;
-  flex-direction: column;
-  line-height: 1.25;
-}
-.jharu-root .nav-label{
-  font-size: 13.5px;
-  font-weight: 600;
-}
-.jharu-root .nav-sub{
-  font-size: 11.5px;
-  color: var(--text-3);
-}
-.jharu-root .sidebar-foot{
-  margin-top: auto;
-}
-.jharu-root .recovered-tile{
-  background: var(--accent-bg);
-  border-radius: 10px;
-  padding: 10px 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-.jharu-root .recovered-value{
-  font-size: 18px;
-  font-weight: 600;
-  color: var(--accent);
 }
 .jharu-root .content{
   padding: 24px 28px 48px;
@@ -576,10 +504,10 @@
 .jharu-root .kind-app_data{ background: #faece7; color: #712b13; }
 .jharu-root .kind-dev{ background: #e1f5ee; color: #085041; }
 .jharu-root .kind-other{ background: var(--surface-2); color: var(--text-2); }
-@media (prefers-color-scheme: dark){.jharu-root .kind-applications{ background: #26215c; color: #cecbf6; }
-.jharu-root .kind-user_data{ background: #0c447c; color: #b5d4f4; }
-.jharu-root .kind-app_data{ background: #4a1b0c; color: #f5c4b3; }
-.jharu-root .kind-dev{ background: #04342c; color: #9fe1cb; }}
+html[data-theme="dark"] .jharu-root .kind-applications{ background: #26215c; color: #cecbf6; }
+html[data-theme="dark"] .jharu-root .kind-user_data{ background: #0c447c; color: #b5d4f4; }
+html[data-theme="dark"] .jharu-root .kind-app_data{ background: #4a1b0c; color: #f5c4b3; }
+html[data-theme="dark"] .jharu-root .kind-dev{ background: #04342c; color: #9fe1cb; }
 .jharu-root .deep-size{
   font-weight: 600;
   font-size: 13px;
@@ -640,19 +568,58 @@
   gap: 16px;
   align-items: start;
 }
+.jharu-root .uninstall-batch{
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+}
+.jharu-root .uninstall-batch label{
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  color: var(--text-2);
+  font-size: 13px;
+}
+.jharu-root .uninstall-batch label span{
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.jharu-root .uninstall-batch .btn-danger{ margin-left: auto; flex: none; }
 .jharu-root .uninstall-layout.with-panel{
   grid-template-columns: minmax(0, 1fr) 340px;
 }
 .jharu-root .app-row{
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   width: 100%;
+  padding: 0 16px 0 12px;
+  background: none;
+}
+.jharu-root .app-row-main{
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 1;
+  min-width: 0;
   border: none;
   background: none;
-  padding: 10px 16px;
+  padding: 10px 0;
   text-align: left;
   border-radius: 0;
+}
+.jharu-root .app-row-main .finding-name{
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .jharu-root .app-row + .app-row{
   border-top: 1px solid var(--border);
@@ -660,8 +627,12 @@
 .jharu-root .app-row.is-selected{
   background: var(--accent-bg);
 }
+.jharu-root .app-check{ flex: none; width: 15px; height: 15px; }
+.jharu-root .app-status{ flex: none; color: var(--accent); }
+.jharu-root .app-status.error{ color: var(--danger); background: var(--danger-bg); }
 .jharu-root .app-size{
   margin-left: auto;
+  flex: none;
   font-weight: 600;
   font-size: 13px;
   font-variant-numeric: tabular-nums;
@@ -906,6 +877,13 @@
   gap: 8px;
   margin-top: 18px;
 }
+.jharu-root .modal-actions > button{
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 36px;
+  line-height: 1.35;
+}
 .jharu-root .confirm-clean-actions > button {
   display: inline-flex;
   align-items: center;
@@ -1111,25 +1089,75 @@
   font-weight: 500;
   color: var(--text-2);
 }
-.jharu-root .junk-item{
-  display: grid;
-
-  grid-template-columns: minmax(160px, 1fr) auto 84px auto auto;
-  align-items: center;
-  gap: 10px;
-  font-size: 12.5px;
+.jharu-root .confirm-clean { max-height: 100%; overflow-y: auto; }
+.jharu-root .confirm-clean .modal-item {
+  flex: none; white-space: normal; overflow-wrap: anywhere; color: var(--text-2); user-select: text;
 }
-.jharu-root .junk-badges{
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 6px;
+.jharu-root .junk-view { container-type: inline-size; }
+.jharu-root .junk-view .view-head { margin-bottom: 8px; }
+.jharu-root .junk-tools {
+  position: sticky; top: 0; z-index: 3; padding: 10px 0;
+  background: var(--bg); display: grid; grid-template-columns: minmax(0, 1fr) auto;
+  gap: 10px 16px; align-items: center; margin-bottom: 6px;
 }
-.jharu-root .junk-status{
-  padding: 0 16px;
+.jharu-root .junk-controls, .jharu-root .junk-tabs, .jharu-root .junk-selection,
+.jharu-root .junk-file, .jharu-root .junk-actions, .jharu-root .junk-badges {
+  display: flex; align-items: center; gap: 8px; min-width: 0;
 }
-.jharu-root .junk-status .banner-info{
-  margin: 4px 0 10px;
+.jharu-root .junk-tabs { gap: 3px; flex-wrap: wrap; }
+.jharu-root .junk-tabs button {
+  padding: 5px 8px; font-size: 12px; background: transparent; border: 1px solid transparent; color: var(--text-2);
+}
+.jharu-root .junk-tabs button span { opacity: .8; font-variant-numeric: tabular-nums; }
+.jharu-root .junk-tabs button[aria-pressed=true] { color: var(--accent); background: var(--accent-bg); font-weight: 600; }
+.jharu-root .junk-controls input, .jharu-root .junk-controls .kselect-trigger {
+  color: var(--text); background-color: var(--surface); font: inherit; font-size: 12.5px;
+  padding: 0 9px; height: 32px; border: 1px solid var(--border); border-radius: 8px;
+}
+.jharu-root .junk-controls input { flex: 1; min-width: 0; }
+.jharu-root .junk-selection {
+  grid-column: 1 / -1; min-height: 32px; flex-wrap: wrap; font-size: 13px; color: var(--text-2);
+}
+.jharu-root .junk-selection > span { margin-right: auto; font-weight: 500; font-variant-numeric: tabular-nums; }
+.jharu-root .junk-selection .btn-clean { padding: 6px 12px; font-weight: 600; background: var(--accent); color: var(--surface); border-color: transparent; }
+.jharu-root .junk-selection .btn-clean:hover:not(:disabled) { background: var(--accent); filter: brightness(.92); }
+.jharu-root .junk-group .browser-head { margin-bottom: 8px; flex-wrap: nowrap; }
+.jharu-root .junk-group .browser-head button { flex: none; }
+.jharu-root .junk-group .view-sub { margin-top: 3px; font-size: 12px; }
+.jharu-root .junk-count { margin-left: 10px; font-size: 12px; color: var(--text-2); white-space: nowrap; }
+.jharu-root .junk-item {
+  display: grid; grid-template-columns: minmax(0,1fr) auto 74px auto;
+  padding: 9px 6px; border-top: 1px solid var(--border); align-items: center; gap: 10px; font-size: 12.5px;
+}
+.jharu-root .junk-item[data-selected=true] { background: var(--accent-bg); }
+.jharu-root .junk-name { min-width: 0; display: grid; gap: 1px; }
+.jharu-root .junk-name > * { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.jharu-root .junk-name strong { font-size: 13px; font-weight: 550; }
+.jharu-root .junk-name > span { font-size: 11.5px; color: var(--text-2); direction: rtl; text-align: left; unicode-bidi: plaintext; }
+.jharu-root .junk-file:has(input) { cursor: pointer; }
+.jharu-root .junk-file input { flex: none; accent-color: var(--accent); width: 15px; height: 15px; }
+.jharu-root .junk-badges { gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+.jharu-root .junk-age { font-size: 11.5px; color: var(--text-2); }
+.jharu-root .junk-actions { justify-content: flex-end; gap: 3px; }
+.jharu-root .junk-item .child-size, .jharu-root .junk-actions button { white-space: nowrap; }
+.jharu-root .junk-more { margin-top: 8px; }
+.jharu-root .junk-status { overflow-wrap: anywhere; }
+.jharu-root .junk-status [role=status] { max-height: 100px; overflow-y: auto; user-select: text; }
+.jharu-root .junk-status .banner-error > div { min-width: 0; max-height: 100px; overflow-y: auto; user-select: text; }
+.jharu-root .junk-status .banner-error > button { flex: none; white-space: nowrap; }
+.jharu-root .junk-status progress { height: 8px; margin-left: 12px; accent-color: var(--accent); }
+@container (max-width: 825px) {
+  .jharu-root .junk-tools { grid-template-columns: minmax(0,1fr); gap: 6px; }
+  .jharu-root .junk-item { grid-template-columns: minmax(0, 1fr) auto auto; gap: 5px 10px; }
+  .jharu-root .junk-badges { grid-row: 2; grid-column: 1 / -1; justify-content: flex-start; }
+}
+@container (max-width: 540px) {
+  .jharu-root .junk-item { grid-template-columns: minmax(0, 1fr) auto; }
+  .jharu-root .junk-actions { grid-column: 2; grid-row: 2; }
+  .jharu-root .junk-badges { grid-column: 1; }
+}
+@media (max-height: 480px) {
+  .jharu-root .junk-tools { position: static; }
 }
 .jharu-root .safety-reasons{
   list-style: none;
@@ -1185,10 +1213,10 @@
   background: #faeeda;
   color: #633806;
 }
-@media (prefers-color-scheme: dark){.jharu-root .ai-running{
+html[data-theme="dark"] .jharu-root .ai-running{
     background: #412402;
     color: #fac775;
-  }}
+  }
 .jharu-root .ai-tool-note{
   display: flex;
   align-items: center;
@@ -1219,7 +1247,8 @@
   width: 168px;
   flex: none;
 }
-.jharu-root .ai-pick select{
+.jharu-root .ai-pick .kselect-trigger{
+  width: 100%;
   font: inherit;
   font-size: 12.5px;
   padding: 4px 6px;
@@ -1422,7 +1451,7 @@
   align-items: center;
   gap: 6px;
 }
-.jharu-root .dupes-options select{
+.jharu-root .dupes-options .kselect-trigger{
   padding: 4px 8px;
   border: 1px solid var(--border);
   border-radius: 8px;
@@ -1481,9 +1510,9 @@
 .jharu-root .dupes-copy.is-kept{
   background: var(--accent-bg);
 }
-@media (prefers-color-scheme: dark){.jharu-root .dupes-copy.is-kept{
+html[data-theme="dark"] .jharu-root .dupes-copy.is-kept{
     background: rgba(133, 183, 235, 0.1);
-  }}
+  }
 .jharu-root .dupes-pick{
   flex: none;
   width: 74px;
@@ -1653,7 +1682,7 @@
   font-size: 13px;
   color: var(--text-2);
 }
-.jharu-root .hs-controls select, .jharu-root .hs-fields select, .jharu-root .hs-fields input[type="number"]{
+.jharu-root .hs-controls .kselect-trigger, .jharu-root .hs-fields .kselect-trigger, .jharu-root .hs-fields input[type="number"]{
   font: inherit;
   font-size: 13px;
   padding: 3px 6px;
@@ -1819,7 +1848,7 @@
   --ov-star-text: #633806;
   --ov-star-sub: #854f0b;
 }
-@media (prefers-color-scheme: dark){.jharu-root{
+html[data-theme="dark"] .jharu-root{
     --ov-safe: #5dcaa5;
     --ov-caution: #ef9f27;
     --ov-risky: #f09595;
@@ -1829,7 +1858,7 @@
     --ov-star-edge: #854f0b;
     --ov-star-text: #fac775;
     --ov-star-sub: #ef9f27;
-  }}
+  }
 .jharu-root .ov-mono{
   font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
   font-variant-numeric: tabular-nums;
@@ -2217,7 +2246,7 @@
   gap: 10px;
   margin-bottom: 12px;
 }
-.jharu-root .bf-toolbar select{
+.jharu-root .bf-toolbar .kselect-trigger{
   padding: 5px 8px;
   border: 1px solid var(--border);
   border-radius: 6px;
@@ -2345,7 +2374,7 @@
   color: var(--text-2);
   cursor: pointer;
 }
-@media (prefers-color-scheme: dark){.jharu-root .sb-seg-caution{ background: #fac775; }}
+html[data-theme="dark"] .jharu-root .sb-seg-caution{ background: #fac775; }
 .jharu-root .sp-summary{
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
@@ -2701,9 +2730,6 @@
   user-select: none;
   -webkit-user-select: none;
 }
-.jharu-root html.platform-mac .sidebar{
-  padding-top: 56px;
-}
 .jharu-root .mac-lights{
   position: absolute;
   top: 0;
@@ -2771,23 +2797,6 @@
   background: #c42b1c !important;
   color: #fff;
 }
-.jharu-root .shell{
-  height: 100vh;
-  min-height: 0;
-  overflow: hidden;
-}
-.jharu-root .main-col{
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-  min-height: 0;
-  height: 100vh;
-}
-.jharu-root .content-scroll{
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-}
 .jharu-root .tm-scope{
 
   --tm-safe: #2e7d32;
@@ -2808,7 +2817,7 @@
   border: 1px solid var(--border);
   overflow: hidden;
 }
-@media (prefers-color-scheme: dark){.jharu-root .tm-scope{
+html[data-theme="dark"] .jharu-root .tm-scope{
 
     --tm-safe: #6fbf73;
     --tm-caution: #e0a23a;
@@ -2820,7 +2829,7 @@
     --tm-hatch-a: #3a3a37;
     --tm-hatch-b: #2c2c2a;
     --tm-hatch-ink: #ececea;
-  }}
+  }
 .jharu-root .tm-box{
   position: absolute;
   display: flex;
@@ -3211,15 +3220,43 @@
 }
 body.disk-gadget-window { background: transparent !important; }
 .disk-page-scroll { overflow: hidden !important; }
-.jharu-root.shell { display: grid; grid-template-columns: 232px minmax(0, 1fr); height: 100%; min-height: 0; background: var(--bg); color: var(--text); overflow: hidden; }
-.jharu-root .sidebar { position: relative; height: 100%; min-height: 0; }
-.jharu-root .main-col { min-width: 0; min-height: 0; height: 100%; }
+.disk-shell { display: flex; height: 100%; min-height: 0; overflow: hidden; }
+.jharu-root.disk-content { flex: 1; min-width: 0; min-height: 0; }
 .jharu-root .content-scroll { height: 100%; min-height: 0; overflow-y: auto; }
+.jharu-root .disk-tool-back {
+  display: inline-flex; align-items: center; gap: 6px; margin-bottom: 12px;
+  padding: 4px 8px; margin-left: -8px; color: var(--accent);
+  background: transparent; border-color: transparent; font-size: 13px;
+}
+.jharu-root .disk-toolbox { container-type: inline-size; }
+.jharu-root .disk-toolbox .view-head { align-items: center; flex-wrap: wrap; }
+.jharu-root .disk-toolbox input {
+  width: min(100%, 260px); padding: 8px 12px; border: 1px solid var(--border);
+  border-radius: 8px; color: var(--text); background: var(--surface); font-size: 13px;
+}
+.jharu-root .disk-toolbox section + section { margin-top: 20px; }
+.jharu-root .disk-toolbox h3 { font-size: 13px; font-weight: 600; color: var(--text-2); margin-bottom: 7px; }
+.jharu-root .disk-tool-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+.jharu-root .disk-tool {
+  display: flex; align-items: center; gap: 12px; text-align: left;
+  padding: 13px 14px; border-radius: 11px; overflow-wrap: anywhere;
+}
+.jharu-root .disk-tool:hover:not(:disabled) { border-color: var(--accent); background: var(--surface); }
+.jharu-root .disk-tool-icon {
+  display: grid; place-items: center; flex: none; width: 32px; height: 32px;
+  background: var(--accent-bg); color: var(--accent); border-radius: 9px; font-size: 16px;
+}
+.jharu-root .disk-tool strong { display: block; font-size: 14px; font-weight: 600; }
+.jharu-root .disk-tool small { display: block; font-size: 12px; color: var(--text-2); margin-top: 2px; }
+@container (max-width: 710px) {
+  .jharu-root .disk-tool { gap: 9px; padding: 10px; }
+}
+@container (490px < width <= 710px) {
+  .jharu-root .disk-tool-icon { display: none; }
+}
+@container (max-width: 490px) {
+  .jharu-root .disk-tool-grid { grid-template-columns: minmax(0, 1fr); }
+}
 .jharu-root.gadget-root { min-height: 0; height: 100vh; background: transparent; overflow: visible; }
 .jharu-root.gadget-root .g-shell { -webkit-app-region: drag; }
 .jharu-root.gadget-root button { -webkit-app-region: no-drag; }
-html[data-theme="dark"] .jharu-root, html.dark .jharu-root, body.dark .jharu-root {
-  --bg: #1b1b19; --surface: #262624; --surface-2: #30302d; --text: #ececea;
-  --text-2: #a5a49e; --text-3: #75746f; --border: rgba(255,255,255,.12);
-  --accent: #85b7eb; --accent-bg: #0c447c; --danger: #f09595; --danger-bg: #501313; --c-free: #3a3a37;
-}

@@ -859,12 +859,18 @@ pub async fn bin_purge(
     days: Option<u32>,
     token: String,
 ) -> Result<PurgeOutcome, String> {
+    // An omitted age must never turn a filtered request into an all-ages purge.
+    let days = match (scope, days) {
+        (Scope::All, _) => 0,
+        (_, Some(n @ 0..=3650)) => n,
+        _ => return Err("Choose an age between 0 and 3650 days.".into()),
+    };
     tokio::task::spawn_blocking(move || {
         let t = token.clone();
         let result = purge_impl(
             &items,
             scope,
-            days.unwrap_or(0),
+            days,
             &|| is_cancelled(&t),
             &mut |done, total, current| {
                 let _ = app.emit(
@@ -902,6 +908,16 @@ pub fn bin_cancel(token: String) {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn age_filters_cannot_silently_default_to_all_items() {
+        for scope in [super::Scope::Older, super::Scope::JharuOlder] {
+            for days in [None, Some(3651)] {
+                let result = super::bin_purge(crate::jharu_host::AppHandle, vec![], scope, days, String::new()).await;
+                assert!(result.is_err());
+            }
+        }
+    }
+
     use super::*;
 
     fn raw(name: &str, parent: Option<&str>, deleted: i64) -> Raw {

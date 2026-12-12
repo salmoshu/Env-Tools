@@ -4,6 +4,7 @@ import { formatBytes } from "../format";
 import ConfirmClean from "../components/ConfirmClean";
 import type { CleanOutcome, DesktopReport, MoveOutcome } from "../types";
 import { dt, useLang } from "../i18n";
+import { useDiskScan } from "./useDiskScan";
 
 type AgeFilter = "all" | "30" | "90";
 type TypeFilter = "all" | "screenshots" | "other";
@@ -11,8 +12,6 @@ type TypeFilter = "all" | "screenshots" | "other";
 export default function Desktop({ onRecovered }: { onRecovered: (bytes: number) => void }) {
   useLang();
   const [report, setReport] = useState<DesktopReport | null>(null);
-  const [scanning, setScanning] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [age, setAge] = useState<AgeFilter>("all");
   const [type, setType] = useState<TypeFilter>("screenshots");
@@ -20,18 +19,11 @@ export default function Desktop({ onRecovered }: { onRecovered: (bytes: number) 
   const [confirmTrash, setConfirmTrash] = useState(false);
   const [working, setWorking] = useState(false);
 
-  const scan = async () => {
-    setScanning(true);
-    setError(null);
+  const { scanning, error, setError, scan, refreshAfter } = useDiskScan(async () => {
     setSelected(new Set());
-    try {
-      setReport(await invoke<DesktopReport>("desktop_scan"));
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setScanning(false);
-    }
-  };
+    setReport(await invoke<DesktopReport>("desktop_scan"));
+  });
+  const busy = scanning || working;
 
   useEffect(() => {
     scan();
@@ -55,22 +47,24 @@ export default function Desktop({ onRecovered }: { onRecovered: (bytes: number) 
     });
   };
 
-  const selectedItems = (report?.items ?? []).filter((i) => selected.has(i.path));
+  const selectedItems = shots.filter((i) => selected.has(i.path));
+  const paths = selectedItems.map((i) => i.path);
   const selectedBytes = selectedItems.reduce((a, i) => a + i.size_bytes, 0);
 
   const archive = async () => {
-    if (!report) return;
+    if (!report || busy || !paths.length) return;
     setWorking(true);
+    setNotice(null);
+    setError(null);
     try {
       const outcome = await invoke<MoveOutcome>("move_to_folder", {
-        paths: [...selected],
+        paths,
         destination: report.suggested_archive,
       });
-      if (outcome.errors.length) setError(outcome.errors.join("; "));
-      setNotice(dt("Moved {n} file(s) — {size} — to {path}", {
+      if (outcome.moved > 0) setNotice(dt("Moved {n} file(s) — {size} — to {path}", {
         n: outcome.moved, size: formatBytes(outcome.moved_bytes), path: report.suggested_archive,
       }));
-      await scan();
+      await refreshAfter(outcome.errors);
     } catch (e) {
       setError(String(e));
     } finally {
@@ -79,13 +73,15 @@ export default function Desktop({ onRecovered }: { onRecovered: (bytes: number) 
   };
 
   const trash = async () => {
+    if (busy || !paths.length) return;
     setWorking(true);
+    setNotice(null);
+    setError(null);
     setConfirmTrash(false);
     try {
-      const outcome = await invoke<CleanOutcome>("clean_paths", { paths: [...selected], source: "Desktop" });
-      if (outcome.errors.length) setError(outcome.errors.join("; "));
+      const outcome = await invoke<CleanOutcome>("clean_paths", { paths, source: "Desktop" });
       onRecovered(outcome.freed_bytes);
-      await scan();
+      await refreshAfter(outcome.errors);
     } catch (e) {
       setError(String(e));
     } finally {
@@ -100,11 +96,11 @@ export default function Desktop({ onRecovered }: { onRecovered: (bytes: number) 
           request={{
             kind: "userfile",
             title: dt(selectedItems.length === 1 ? "Move {n} file to the Trash?" : "Move {n} files to the Trash?", { n: selectedItems.length }),
-            items: selectedItems.map((i) => i.name),
+            items: paths,
             bytes: selectedBytes,
             risky: selectedItems.some((i) => !i.is_screenshot),
           }}
-          busy={working}
+          busy={busy}
           onConfirm={trash}
           onCancel={() => setConfirmTrash(false)}
         />
@@ -115,7 +111,7 @@ export default function Desktop({ onRecovered }: { onRecovered: (bytes: number) 
           <h2 className="view-title">{dt("Desktop")}</h2>
           <p className="view-sub">{dt("Screenshots and clutter piling up on your desktop")}</p>
         </div>
-        <button className="btn" onClick={scan} disabled={scanning}>
+        <button className="btn" onClick={scan} disabled={busy || confirmTrash}>
           {dt(scanning ? "Scanning…" : "Rescan")}
         </button>
       </div>
@@ -197,16 +193,17 @@ export default function Desktop({ onRecovered }: { onRecovered: (bytes: number) 
             <div className="confirm">
               <button
                 className="btn-ghost"
+                disabled={busy}
                 onClick={() => setSelected(new Set(shots.map((i) => i.path)))}
               >
                 {dt("Select all shown")}
               </button>
-              {selected.size > 0 && (
+              {selectedItems.length > 0 && (
                 <>
-                  <button className="btn" onClick={archive} disabled={working}>
-                    {dt(working ? "Working…" : "Archive {n} ({size})", { n: selected.size, size: formatBytes(selectedBytes) })}
+                  <button className="btn" onClick={archive} disabled={busy}>
+                    {dt(working ? "Working…" : "Archive {n} ({size})", { n: selectedItems.length, size: formatBytes(selectedBytes) })}
                   </button>
-                  <button className="btn-clean" onClick={() => setConfirmTrash(true)}>
+                  <button className="btn-clean" disabled={busy} onClick={() => setConfirmTrash(true)}>
                     {dt("Trash")}
                   </button>
                 </>
@@ -222,6 +219,7 @@ export default function Desktop({ onRecovered }: { onRecovered: (bytes: number) 
               <label key={i.path} className="model-row">
                 <input
                   type="checkbox"
+                  disabled={busy}
                   checked={selected.has(i.path)}
                   onChange={() => toggle(i.path)}
                 />

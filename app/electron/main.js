@@ -15,6 +15,7 @@ const path = require("path");
 const fs = require("fs");
 const { createHash } = require("node:crypto");
 const { installTarget, installScope, installConflict } = require("./installTarget.js");
+const { openInstalledApps } = require("./installedApps.js");
 
 const REPO_ROOT = path.join(__dirname, "..", "..");
 // v0.7.0 起数据引擎全部原生（env-tools-api），python 引擎不再是依赖；
@@ -35,7 +36,7 @@ const WINDOW_TITLE = "AI Usage Monitor";
 // 全量窗口标题必须与用量看板不同：WSLg 置顶通过 powershell 按标题匹配窗口，
 // 标题相同会把另一个窗口也一起置顶
 const DASHBOARD_TITLE = "Env-Tools";
-const BOARD_MIN_WIDTH = 320;
+const BOARD_WIDTH = 320;
 const BOARD_MIN_HEIGHT = 78; // 38px 标题栏和一行额度
 // WSLg 下 Electron 的 alwaysOnTop 不会穿透到 Windows 窗口管理器,
 // 需要通过 powershell.exe 调 SetWindowPos 在 Windows 侧置顶
@@ -69,8 +70,6 @@ let backendRestartTimer = null;
 // 导致之前用 SetWindowPos 设置的置顶样式丢失（表现：切应用后看板被盖住，
 // 拖动一下窗口又恢复）。
 let pinWatchdog = null;
-// 用上次的内容高度区分手动调高和自动贴合，横向缩放不影响自动贴合。
-let boardFitHeight = null;
 
 // --- Rust 后端（env-tools-api） ---------------------------------------------
 
@@ -449,18 +448,20 @@ function createDashboardWindow() {
   });
 }
 
-// 用量看板按当前可见的额度行数贴合，每次打开独立计算高度。
+// 用量看板固定宽度，只按当前可见额度行数和展开菜单自动调整高度。
 function createBoardWindow() {
-  boardFitHeight = null;
   boardWin = new BrowserWindow({
-    width: 368,
+    width: BOARD_WIDTH,
     height: 160,
-    minWidth: BOARD_MIN_WIDTH,
+    minWidth: BOARD_WIDTH,
+    maxWidth: BOARD_WIDTH,
     minHeight: BOARD_MIN_HEIGHT,
     useContentSize: true,
     frame: false,
     alwaysOnTop: false,
-    resizable: true,
+    resizable: false,
+    maximizable: false,
+    fullscreenable: false,
     skipTaskbar: false,
     backgroundColor: "#16181d",
     icon: path.join(__dirname, "assets", process.platform === "win32" ? "logo.ico" : "logo.png"),
@@ -476,6 +477,15 @@ function createBoardWindow() {
     boardWin.loadFile(path.join(__dirname, "..", "dist", "index.html"), { hash: "board" });
   }
   boardWin.setTitle(WINDOW_TITLE);
+  // 标题栏拖动区由 Windows 接管，渲染层收不到 pointerdown。只通知看板清除焦点，保留原生拖动。
+  if (process.platform === "win32") {
+    const win = boardWin;
+    const WM_NCLBUTTONDOWN = 0x00a1;
+    const HTCAPTION = 2;
+    win.hookWindowMessage(WM_NCLBUTTONDOWN, (hitTest) => {
+      if (hitTest.readUInt32LE(0) === HTCAPTION) win.webContents.send("board-caption-press");
+    });
+  }
   boardWin.on("closed", () => (boardWin = null));
   // 窗口失焦(用户切到其它应用)时立即补挂一次置顶;
   // 已置顶时脚本侧直接跳过,不会把窗口抢回前台
@@ -622,7 +632,7 @@ ipcMain.on("window-minimize", (event) => {
 });
 ipcMain.handle("window-maximize-toggle", (event) => {
   const window = senderWindow(event);
-  if (!window) return false;
+  if (!window || window === boardWin) return false;
   if (window.isMaximized()) {
     window.unmaximize();
     return false;
@@ -1011,6 +1021,10 @@ ipcMain.handle("disk-open-access-settings", async () => {
     await shell.openExternal("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles");
   }
 });
+ipcMain.handle("disk-open-installed-apps", async (_event, name) => {
+  if (process.platform === "win32") return openInstalledApps(name, shell);
+  return false;
+});
 ipcMain.handle("disk-gadget-set", async (_event, enabled, mode) => setDiskGadget(Boolean(enabled), mode === "card" ? "card" : "bar"));
 ipcMain.handle("disk-gadget-fit", async (event, width, height) => {
   if (senderWindow(event) !== gadgetWin) return;
@@ -1139,9 +1153,17 @@ ipcMain.handle("get-analytics-rolling", async (_event, agent, seconds, targetId,
   }
 });
 
-ipcMain.handle("get-quota-weekly", async (_event, targetId, provider, accountId, weekStart) => {
+function analyticsParams(options, keys = ["range", "from", "to"]) {
+  const params = new URLSearchParams();
+  for (const key of keys) {
+    if (options?.[key] != null) params.set(key, options[key]);
+  }
+  return params;
+}
+
+ipcMain.handle("get-quota-weekly", async (_event, targetId, provider, accountId, weekStart, period) => {
   const target = targetId || "local";
-  const query = new URLSearchParams({ agent: provider, account_id: accountId, scope: target, week_start: weekStart });
+  const query = new URLSearchParams({ agent: provider, account_id: accountId, scope: target, week_start: weekStart, ...Object.fromEntries(analyticsParams(period)) });
   const endpoint = `/api/quota/history/weekly?${query}`;
   try {
     if (target.startsWith("ssh:")) {
@@ -1180,10 +1202,13 @@ ipcMain.handle("get-live-rate", async (_event, agent, targetId, expanded) => {
   }
 });
 
-ipcMain.handle("get-analytics", async (_event, days, agent, targetId) => {
+ipcMain.handle("get-analytics", async (_event, days, agent, targetId, options) => {
   const aggregate = targetId === "aggregate";
-  const query = `?days=${encodeURIComponent(days || 30)}&agent=${encodeURIComponent(agent || "all")}` +
-    `${aggregate ? "&aggregate=1" : ""}`;
+  const params = analyticsParams(options, ["range", "from", "to", "page", "sort", "order", "group", "speed"]);
+  params.set("days", days || 30);
+  params.set("agent", agent || "all");
+  if (aggregate) params.set("aggregate", "1");
+  const query = `?${params}`;
   if (aggregate) {
     // 汇总目标：本机后端一次扫描本机 + WSL 家目录（会话跨源合并）
     try {
@@ -1503,10 +1528,6 @@ ipcMain.handle("login-agent", async (_event, agent, environment, accountId) => {
     }
   });
 });
-// 切换 Agent 后重新贴合所选额度行。
-ipcMain.on("reset-fit", (event) => {
-  if (senderWindow(event) === boardWin) boardFitHeight = null;
-});
 // 悬浮(置顶)开关：标题栏 pin 按钮切换，作用于发起调用的窗口
 ipcMain.handle("toggle-pin", (event) => {
   const window = senderWindow(event);
@@ -1521,24 +1542,17 @@ ipcMain.handle("get-pin-state", (event) => {
   const window = senderWindow(event);
   return window ? window.isAlwaysOnTop() : false;
 });
-// 渲染层报告 CSS 像素，窗口使用 DIP。放大时至少留出下拉框、窗口按钮和一行额度。
+// 渲染层报告 CSS 像素，窗口使用 DIP。宽度固定，高度始终跟随内容和展开菜单。
 ipcMain.on("fit-height", (event, height) => {
   if (!boardWin || boardWin.isDestroyed() || event.sender !== boardWin.webContents || !Number.isFinite(height)) return;
   const zoom = event.sender.getZoomFactor();
-  const minWidth = Math.max(BOARD_MIN_WIDTH, Math.ceil(180 * zoom));
   const minHeight = Math.max(BOARD_MIN_HEIGHT, Math.ceil(BOARD_MIN_HEIGHT * zoom));
-  const [width, current] = boardWin.getContentSize();
-  const [oldMinWidth, oldMinHeight] = boardWin.getMinimumSize();
-  if (oldMinWidth !== minWidth || oldMinHeight !== minHeight) {
-    boardWin.setMinimumSize(minWidth, minHeight);
-  }
+  const [, oldMinHeight] = boardWin.getMinimumSize();
+  if (oldMinHeight !== minHeight) boardWin.setMinimumSize(BOARD_WIDTH, minHeight);
   // 分数缩放时原生尺寸可能有一两个像素的取整误差。
-  const manual = boardFitHeight !== null && Math.abs(current - boardFitHeight) > 2;
-  boardFitHeight = Math.max(minHeight, Math.min(800, Math.ceil(height * zoom)));
-  const next = manual ? Math.max(current, minHeight) : boardFitHeight;
-  if (width < minWidth || current < minHeight || Math.abs(current - next) > 2) {
-    boardWin.setContentSize(Math.max(width, minWidth), next);
-  }
+  const next = Math.max(minHeight, Math.min(800, Math.ceil(height * zoom)));
+  const [width, current] = boardWin.getContentSize();
+  if (width !== BOARD_WIDTH || Math.abs(current - next) > 2) boardWin.setContentSize(BOARD_WIDTH, next);
 });
 
 // --- 安装/升级脚本运行器（看板版本徽章升级 + Tools 组件安装共用） ---------------

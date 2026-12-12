@@ -1,16 +1,136 @@
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value;
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
 use crate::jharu_host::AppHandle;
 
-#[derive(Serialize)]
+/// WSL 2 的虚拟机进程：所有发行版共用一台，各发行版的虚拟磁盘挂在它上面。
+const WSL_VM_PROCESSES: &[&str] = &["vmmemwsl", "vmmem"];
+
+/// Docker 的虚拟磁盘此刻为何不能动。Docker Desktop 退出后它的 WSL 发行版
+/// 会停下，但磁盘文件可以仍被 WSL 2 虚拟机占着（持有者是 System 进程）：
+/// 只要还有别的发行版在跑，虚拟机就不退出。这时再提示"退出 Docker"是
+/// 答非所问，所以要分清是哪一种。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum DockerBlock {
+    /// Docker Desktop 或 dockerd 在运行。
+    DockerRunning,
+    /// Docker 自己的 WSL 发行版（docker-desktop / docker-desktop-data）在运行。
+    DistroRunning,
+    /// Docker 没在运行，磁盘文件却被占用，而 WSL 2 虚拟机还在：多半是它
+    /// 还挂着这块盘。
+    FileLockedWslVm,
+    /// Docker 和 WSL 虚拟机都没在运行，文件却被别的程序占用。
+    FileLocked,
+}
+
+/// 一次清理里 Docker 的现场，只采集一次：进程表和 wsl.exe 都不便宜。
+struct DockerUse {
+    /// 规则声明的 Docker 进程里正在运行的那几个。
+    running_tools: Vec<&'static str>,
+    /// 正在运行的 Docker 内部发行版。
+    docker_distros: Vec<String>,
+    /// 其它正在运行的 WSL 发行版：它们让虚拟机保持运行。
+    other_distros: Vec<String>,
+    /// WSL 2 虚拟机进程在运行。
+    wsl_vm: bool,
+}
+
+impl DockerUse {
+    fn gather(rule: Option<&crate::rules::Rule>) -> DockerUse {
+        let facts = crate::safety::Facts::gather();
+        DockerUse::from_parts(rule, &facts.running, crate::settings::running_wsl_distros())
+    }
+
+    fn from_parts(
+        rule: Option<&crate::rules::Rule>,
+        running: &HashSet<String>,
+        distros: Vec<String>,
+    ) -> DockerUse {
+        let running_tools = rule
+            .map(|rule| rule.tools.iter().copied().filter(|tool| running.contains(*tool)).collect())
+            .unwrap_or_default();
+        let mut docker_distros = vec![];
+        let mut other_distros = vec![];
+        for name in distros {
+            if crate::settings::is_docker_wsl_distro(&name) {
+                docker_distros.push(name);
+            } else {
+                other_distros.push(name);
+            }
+        }
+        DockerUse {
+            running_tools,
+            docker_distros,
+            other_distros,
+            wsl_vm: WSL_VM_PROCESSES.iter().any(|name| running.contains(*name)),
+        }
+    }
+
+    /// Docker 的进程或发行版在运行：磁盘可能正在被写，不去动它。
+    fn running_block(&self) -> Option<DockerBlock> {
+        if !self.running_tools.is_empty() {
+            Some(DockerBlock::DockerRunning)
+        } else if !self.docker_distros.is_empty() {
+            Some(DockerBlock::DistroRunning)
+        } else {
+            None
+        }
+    }
+
+    /// 移动因文件被占用而失败时的原因；调用前已确认 Docker 并没有在运行。
+    fn locked_block(&self) -> DockerBlock {
+        if self.wsl_vm || !self.other_distros.is_empty() {
+            DockerBlock::FileLockedWslVm
+        } else {
+            DockerBlock::FileLocked
+        }
+    }
+
+    /// 给日志和直接调用 API 的一句话；界面按 `DockerBlock` 另行本地化。
+    fn note(&self, raw: &str, block: DockerBlock) -> String {
+        match block {
+            DockerBlock::DockerRunning => format!(
+                "{raw}: Docker is running right now ({}), so its disk may be in use. Quit Docker Desktop (or stop the Docker service) and try again.",
+                self.running_tools.join(", ")
+            ),
+            DockerBlock::DistroRunning => format!(
+                "{raw}: Docker's WSL distro is still running ({}). Quit Docker Desktop, or stop the distro with wsl --terminate <name>, and try again.",
+                self.docker_distros.join(", ")
+            ),
+            DockerBlock::FileLockedWslVm => format!(
+                "{raw}: a file inside is still open in another program, so nothing was moved. Docker Desktop is not running and its WSL distro is stopped. The file is usually held by the WSL 2 virtual machine, which keeps running while another distro does ({}). Run wsl --shutdown, then try again before anything restarts WSL.",
+                self.other_distros.join(", ")
+            ),
+            DockerBlock::FileLocked => format!(
+                "{raw}: a file inside is still open in another program, so nothing was moved. Docker Desktop is not running, so another program has the file open. Close it and try again."
+            ),
+        }
+    }
+}
+
+#[derive(Default, Serialize)]
 struct CleanOutcome {
     freed_bytes: u64,
+    moved: u64,
     errors: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     docker_in_use: Vec<String>,
+    /// `docker_in_use` 非空时的原因，界面据此说明该做什么。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    docker_reason: Option<DockerBlock>,
+    /// 此刻在运行、不属于 Docker 的 WSL 发行版（提示里要点名）。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    wsl_running: Vec<String>,
+}
+
+/// 这次清理里的一个路径：是不是 Docker 的虚拟磁盘。
+enum Target<'a> {
+    Other,
+    Docker(&'a DockerUse),
 }
 
 async fn scan_system() -> Result<crate::scanner::ScanResult, String> {
@@ -22,50 +142,97 @@ async fn scan_system() -> Result<crate::scanner::ScanResult, String> {
     .map_err(|e| e.to_string())
 }
 
-async fn clean_paths(paths: Vec<String>, source: Option<String>) -> Result<CleanOutcome, String> {
+async fn clean_paths(
+    paths: Vec<String>,
+    source: Option<String>,
+    stamps: Option<std::collections::HashMap<String, String>>,
+) -> Result<CleanOutcome, String> {
     tokio::task::spawn_blocking(move || {
         let _busy = crate::autocare::activity();
-        let mut freed = 0u64;
-        let mut errors = vec![];
-        let mut docker_in_use = vec![];
+        let mut out = CleanOutcome::default();
         let docker_rule = crate::rules::all_rules().into_iter().find(|rule| rule.id == "docker");
         let docker_roots = docker_rule.as_ref().map(|rule| rule.paths()).unwrap_or_default();
-        let mut docker_running = None;
+        let mut docker_use: Option<DockerUse> = None;
+        let mut seen = HashSet::new();
         for raw in paths {
             let path = PathBuf::from(&raw);
-            if !path.exists() {
+            if !seen.insert(path.clone()) { continue; }
+            if crate::deep::protected_target(&path) {
+                out.errors.push(format!("{raw}: protected folder"));
+                continue;
+            }
+            if let Err(e) = crate::walk::ensure_no_links(&path) {
+                out.errors.push(format!("{raw}: {e}"));
+                continue;
+            }
+            let stamp = stamps.as_ref().and_then(|s| s.get(&raw)).map(String::as_str);
+            if source.as_deref() == Some("Junk files") && !stamp.is_some_and(|s| crate::junk::matches_scan(&path, s)) {
+                out.errors.push(format!("{raw}: changed since the scan, skipped"));
                 continue;
             }
             let is_docker = docker_roots.iter().any(|root| crate::safety::is_under(&path, root));
-            let mut skip_docker = || {
-                errors.push(format!("{raw}: Docker is using this disk. Quit Docker Desktop or stop the Docker service and try again."));
-                docker_in_use.push(raw.clone());
+            // 进程表和 wsl.exe 都不便宜：碰到第一项 Docker 路径时才看一次现场。
+            let target = if is_docker {
+                let docker = docker_use.get_or_insert_with(|| DockerUse::gather(docker_rule.as_ref()));
+                out.wsl_running = docker.other_distros.clone();
+                Target::Docker(docker)
+            } else {
+                Target::Other
             };
-            if is_docker && *docker_running.get_or_insert_with(|| {
-                let facts = crate::safety::Facts::gather();
-                docker_rule.as_ref().is_some_and(|rule| rule.tools.iter().any(|tool| facts.running.contains(*tool)))
-                    || crate::settings::running_wsl_distros().iter().any(|name| crate::settings::is_docker_wsl_distro(name))
-            }) {
-                skip_docker();
-                continue;
-            }
-            let size = crate::usage::reclaimable(&path);
-            match crate::trashlog::to_bin_detailed(std::slice::from_ref(&path)) {
-                Ok(()) => {
-                    freed += size;
-                    crate::trashlog::record(&path, size, source.as_deref().unwrap_or("Env-Tools"));
-                }
-                Err(e) if is_docker && recycle_bin_sharing_error(&e) => skip_docker(),
-                Err(e) if path.exists() && (recycle_bin_sharing_error(&e) || e.to_string().contains("aborted")) => errors.push(format!(
-                    "{raw}: something inside is open in another program, so nothing was moved. Close programs that may be using it and try again."
-                )),
-                Err(e) => errors.push(format!("{raw}: {e}")),
-            }
+            clean_one(&mut out, &raw, &path, target, source.as_deref(), stamp);
         }
-        CleanOutcome { freed_bytes: freed, errors, docker_in_use }
+        out
     })
     .await
     .map_err(|e| e.to_string())
+}
+
+/// 清理一项：先看 Docker 是否在运行，再移动；移动被拒时说清原因。
+fn clean_one(out: &mut CleanOutcome, raw: &str, path: &Path, target: Target<'_>, source: Option<&str>, stamp: Option<&str>) {
+    // 1. Docker 的进程或发行版在运行：磁盘可能正在被写，不去动它。
+    if let Target::Docker(docker) = target {
+        if let Some(block) = docker.running_block() {
+            leave_docker(out, raw, block, docker);
+            return;
+        }
+    }
+
+    let size = crate::usage::reclaimable(path);
+    // Measuring a large folder can take long enough for its path to change.
+    if let Err(e) = crate::walk::ensure_no_links(path) {
+        out.errors.push(format!("{raw}: {e}"));
+        return;
+    }
+    if stamp.is_some_and(|s| !crate::junk::matches_scan(path, s)) {
+        out.errors.push(format!("{raw}: changed since the scan, skipped"));
+        return;
+    }
+    let moved = crate::trashlog::to_bin_detailed(std::slice::from_ref(&path));
+    let sharing_violation = moved.as_ref().err().is_some_and(|e| recycle_bin_sharing_error(e));
+    match (target, moved) {
+        (_, Ok(())) if path.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) => {
+            out.moved += 1;
+            out.freed_bytes += size;
+            crate::trashlog::record(path, size, source.unwrap_or("Env-Tools"));
+        }
+        (_, Ok(())) => out.errors.push(format!("{raw}: could not verify the move to the recycle bin")),
+        // 2. Docker 没在运行，Windows 却因文件被占用拒绝移动：说清最可能是谁占着。
+        (Target::Docker(docker), Err(_)) if sharing_violation => {
+            leave_docker(out, raw, docker.locked_block(), docker);
+        }
+        (_, Err(e)) if path.exists() && (sharing_violation || e.to_string().contains("aborted")) => out.errors.push(format!(
+            "{raw}: something inside is open in another program, so nothing was moved. Close programs that may be using it and try again."
+        )),
+        (_, Err(e)) => out.errors.push(format!("{raw}: {e}")),
+    }
+}
+
+/// 把一项 Docker 数据留在原地，并记下为什么。
+fn leave_docker(out: &mut CleanOutcome, raw: &str, block: DockerBlock, docker: &DockerUse) {
+    out.errors.push(docker.note(raw, block));
+    out.docker_in_use.push(raw.to_string());
+    // 多项时保留第一个原因：它们都在同一个现场里。
+    out.docker_reason.get_or_insert(block);
 }
 
 fn recycle_bin_sharing_error(error: &trash::Error) -> bool {
@@ -92,6 +259,148 @@ mod tests {
         assert!(crate::settings::is_docker_wsl_distro("Docker-Desktop-Data"));
         assert!(!crate::settings::is_docker_wsl_distro("Ubuntu-22.04"));
         assert!(!crate::settings::is_docker_wsl_distro("docker-desktop-backup"));
+    }
+
+    fn names(list: &[&str]) -> HashSet<String> {
+        list.iter().map(|name| name.to_string()).collect()
+    }
+
+    fn docker_rule() -> Option<crate::rules::Rule> {
+        crate::rules::all_rules().into_iter().find(|rule| rule.id == "docker")
+    }
+
+    /// The report from a Windows machine: Docker Desktop had quit and
+    /// `docker-desktop` showed as stopped, yet `main\ext4.vhdx` was still held
+    /// (by the System process) because `vmmemWSL` was up for another distro.
+    #[test]
+    fn docker_that_quit_while_the_wsl_vm_stays_up_is_not_reported_as_running() {
+        let quit = DockerUse::from_parts(
+            docker_rule().as_ref(),
+            &names(&["vmmemwsl", "explorer"]),
+            vec!["Ubuntu-20.04".into()],
+        );
+        assert_eq!(quit.running_block(), None, "nothing of Docker is running");
+        assert_eq!(quit.locked_block(), DockerBlock::FileLockedWslVm);
+        let note = quit.note("C:/Docker/wsl", DockerBlock::FileLockedWslVm);
+        assert!(note.contains("Docker Desktop is not running"), "{note}");
+        assert!(note.contains("wsl --shutdown") && note.contains("Ubuntu-20.04"), "{note}");
+    }
+
+    #[test]
+    fn a_running_docker_app_is_told_apart_from_a_running_distro() {
+        let app = DockerUse::from_parts(
+            docker_rule().as_ref(),
+            &names(&["docker desktop", "vmmemwsl"]),
+            vec!["Ubuntu-20.04".into()],
+        );
+        assert_eq!(app.running_tools, vec!["docker desktop"]);
+        assert_eq!(app.running_block(), Some(DockerBlock::DockerRunning));
+
+        let distro = DockerUse::from_parts(
+            docker_rule().as_ref(),
+            &names(&["explorer"]),
+            vec!["Ubuntu-22.04".into(), "docker-desktop".into()],
+        );
+        assert_eq!(distro.running_block(), Some(DockerBlock::DistroRunning));
+        assert_eq!(distro.docker_distros, vec!["docker-desktop".to_string()]);
+        assert_eq!(distro.other_distros, vec!["Ubuntu-22.04".to_string()]);
+        assert!(distro.note("C:/Docker/wsl", DockerBlock::DistroRunning).contains("wsl --terminate"));
+    }
+
+    #[test]
+    fn a_locked_disk_with_no_wsl_at_all_blames_no_virtual_machine() {
+        let none = DockerUse::from_parts(docker_rule().as_ref(), &names(&["explorer"]), vec![]);
+        assert_eq!(none.running_block(), None);
+        assert_eq!(none.locked_block(), DockerBlock::FileLocked);
+        // The path is chosen not to contain the word, so only the wording is checked.
+        let note = none.note("/home/me/.local/share/docker", DockerBlock::FileLocked);
+        assert!(!note.to_lowercase().contains("wsl"), "{note}");
+        assert!(note.contains("Docker Desktop is not running"), "{note}");
+    }
+
+    /// The interface picks its wording from these names.
+    #[test]
+    fn the_reason_reaches_the_interface_as_a_stable_name() {
+        assert_eq!(serde_json::to_string(&DockerBlock::FileLockedWslVm).unwrap(), "\"file_locked_wsl_vm\"");
+        assert_eq!(serde_json::to_string(&DockerBlock::DockerRunning).unwrap(), "\"docker_running\"");
+
+        let quit = DockerUse::from_parts(docker_rule().as_ref(), &names(&["vmmemwsl"]), vec!["Ubuntu-20.04".into()]);
+        let mut out = CleanOutcome::default();
+        leave_docker(&mut out, "C:/Docker/wsl", quit.locked_block(), &quit);
+        out.wsl_running = quit.other_distros.clone();
+        let json = serde_json::to_value(&out).unwrap();
+        assert_eq!(json["docker_reason"], "file_locked_wsl_vm");
+        assert_eq!(json["docker_in_use"], serde_json::json!(["C:/Docker/wsl"]));
+        assert_eq!(json["wsl_running"], serde_json::json!(["Ubuntu-20.04"]));
+        assert_eq!(json["freed_bytes"], 0);
+
+        // A clean that never met Docker sends the same payload as before.
+        let plain = serde_json::to_value(CleanOutcome::default()).unwrap();
+        assert!(plain.get("docker_reason").is_none());
+        assert!(plain.get("docker_in_use").is_none());
+        assert!(plain.get("wsl_running").is_none());
+    }
+
+    /// A small temp file held open without any sharing, so the Recycle Bin
+    /// cannot move it. The holder stays open for as long as the caller keeps it.
+    #[cfg(windows)]
+    fn held_file(tag: &str) -> (PathBuf, std::fs::File) {
+        use std::os::windows::fs::OpenOptionsExt;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("envtools {tag} {} {nanos}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("ext4.vhdx");
+        std::fs::write(&file, "not a real disk").unwrap();
+        let holder = std::fs::OpenOptions::new().read(true).share_mode(0).open(&file).unwrap();
+        (file, holder)
+    }
+
+    /// The whole path, on a real file: Windows refuses to move it, and Docker's
+    /// disk is left in place with the reason, not with "quit Docker Desktop".
+    #[cfg(windows)]
+    #[test]
+    fn a_docker_disk_still_held_open_is_left_in_place_with_the_reason() {
+        let (file, holder) = held_file("docker disk");
+        let quit = DockerUse::from_parts(
+            docker_rule().as_ref(),
+            &names(&["vmmemwsl", "explorer"]),
+            vec!["Ubuntu-20.04".into()],
+        );
+        let raw = file.to_string_lossy().into_owned();
+        let mut out = CleanOutcome::default();
+        clean_one(&mut out, &raw, &file, Target::Docker(&quit), Some("test"), None);
+        let exists_after = file.exists();
+        drop(holder);
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
+
+        assert!(exists_after, "a disk that is in use stays where it is");
+        assert_eq!(out.docker_in_use, vec![raw.clone()]);
+        assert_eq!(out.docker_reason, Some(DockerBlock::FileLockedWslVm));
+        assert_eq!(out.freed_bytes, 0);
+        assert_eq!(out.errors.len(), 1, "{:?}", out.errors);
+        assert!(out.errors[0].contains("Docker Desktop is not running"), "{}", out.errors[0]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn any_other_file_in_use_gets_the_plain_message() {
+        let (file, holder) = held_file("plain file");
+        let raw = file.to_string_lossy().into_owned();
+        let mut out = CleanOutcome::default();
+        clean_one(&mut out, &raw, &file, Target::Other, Some("test"), None);
+        let exists_after = file.exists();
+        drop(holder);
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
+
+        assert!(exists_after);
+        assert!(out.docker_in_use.is_empty());
+        assert_eq!(out.docker_reason, None);
+        assert_eq!(out.errors.len(), 1, "{:?}", out.errors);
+        assert!(out.errors[0].contains("something inside is open in another program"), "{}", out.errors[0]);
     }
 }
 
@@ -121,7 +430,9 @@ pub async fn execute(command: &str, args: Value) -> Result<Value, String> {
     let app = AppHandle;
     match command {
         "scan_system" => response(scan_system().await),
-        "clean_paths" => response(clean_paths(arg(&args, "paths")?, optional(&args, "source")?).await),
+        "clean_paths" => response(clean_paths(
+            arg(&args, "paths")?, optional(&args, "source")?, optional(&args, "stamps")?,
+        ).await),
         "reclaimable_size" => {
             let path: String = arg(&args, "path")?;
             response(
@@ -136,7 +447,9 @@ pub async fn execute(command: &str, args: Value) -> Result<Value, String> {
         "app_leftovers" => response(
             crate::apps::app_leftovers(optional(&args, "bundle_id")?, arg(&args, "name")?).await,
         ),
-        "run_uninstaller" => response(crate::apps::run_uninstaller(arg(&args, "command")?).await),
+        "run_uninstaller" => response(crate::apps::run_uninstaller(
+            app, arg(&args, "name")?, arg(&args, "command")?,
+        ).await),
         "drive_health" => response(crate::health::drive_health(app).await),
         "junk_scan" => response(crate::junk::junk_scan().await),
         "model_scan" => response(crate::models::model_scan().await),

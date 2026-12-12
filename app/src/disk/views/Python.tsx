@@ -4,40 +4,33 @@ import { formatBytes } from "../format";
 import ConfirmClean from "../components/ConfirmClean";
 import type { CleanOutcome, PyEnv, PyReport } from "../types";
 import { dt, useLang } from "../i18n";
+import { useDiskScan } from "./useDiskScan";
 
 export default function Python({ onRecovered }: { onRecovered: (bytes: number) => void }) {
   useLang();
   const [report, setReport] = useState<PyReport | null>(null);
-  const [scanning, setScanning] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<string | null>(null);
   const [confirming, setConfirming] = useState<PyEnv | null>(null);
   const [working, setWorking] = useState(false);
 
-  const scan = async () => {
-    setScanning(true);
-    setError(null);
-    try {
-      setReport(await invoke<PyReport>("python_scan"));
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setScanning(false);
-    }
-  };
+  const { scanning, error, setError, scan, refreshAfter } = useDiskScan(async () => {
+    setReport(await invoke<PyReport>("python_scan"));
+  });
+  const busy = scanning || working;
 
   useEffect(() => {
     scan();
   }, []);
 
   const removeEnv = async (path: string) => {
+    if (busy) return;
     setWorking(true);
+    setError(null);
     setConfirming(null);
     try {
       const outcome = await invoke<CleanOutcome>("clean_paths", { paths: [path], source: "Python" });
-      if (outcome.errors.length) setError(outcome.errors.join("; "));
       onRecovered(outcome.freed_bytes);
-      await scan();
+      await refreshAfter(outcome.errors);
     } catch (e) {
       setError(String(e));
     } finally {
@@ -56,7 +49,7 @@ export default function Python({ onRecovered }: { onRecovered: (bytes: number) =
             bytes: confirming.size_bytes,
             risky: confirming.stale_days == null || confirming.stale_days < 90,
           }}
-          busy={working}
+          busy={busy}
           onConfirm={() => removeEnv(confirming.path)}
           onCancel={() => setConfirming(null)}
         />
@@ -67,7 +60,7 @@ export default function Python({ onRecovered }: { onRecovered: (bytes: number) =
           <h2 className="view-title">{dt("Python environments")}</h2>
           <p className="view-sub">{dt("Where your virtualenvs and conda environments go, and what they duplicate")}</p>
         </div>
-        <button className="btn" onClick={scan} disabled={scanning}>
+        <button className="btn" onClick={scan} disabled={busy || confirming != null}>
           {dt(scanning ? "Scanning…" : "Rescan")}
         </button>
       </div>
@@ -170,7 +163,7 @@ export default function Python({ onRecovered }: { onRecovered: (bytes: number) =
                       >
                         {dt("Explore")}
                       </button>
-                      <button className="btn-clean" onClick={() => setConfirming(env)}>
+                      <button className="btn-clean" disabled={busy} onClick={() => setConfirming(env)}>
                         {dt("Remove")}
                       </button>
                     </div>

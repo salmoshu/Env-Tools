@@ -3,6 +3,7 @@ import { invoke } from "../adapter";
 import { listen, type UnlistenFn } from "../adapter";
 import { formatBytes, isWindows } from "../format";
 import ConfirmClean from "../components/ConfirmClean";
+import Select from "../../components/Select.jsx";
 import type { Safety } from "../types";
 import type {
   BuildFolder,
@@ -392,10 +393,8 @@ export default function Projects({ onRecovered }: { onRecovered: (bytes: number)
             </div>
             <div className="bf-toolbar">
               <label className="model-meta">{dt("Sort by")}{dt(" ")}
-                <select value={sort} onChange={(e) => setSort(e.target.value as Sort)}>
-                  <option value="size">{dt("Size")}</option>
-                  <option value="age">{dt("Longest untouched")}</option>
-                </select>
+                <Select value={sort} ariaLabel={dt("Sort by")} onChange={value => setSort(value as Sort)}
+                  options={[["size", dt("Size")], ["age", dt("Longest untouched")]]} />
               </label>
               <button
                 className="btn-ghost sm"

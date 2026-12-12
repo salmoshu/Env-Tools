@@ -1,62 +1,72 @@
-import { useEffect, useRef, useState } from "react";
-import { invoke } from "../adapter";
-import { listen, type UnlistenFn } from "../adapter";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { invoke, listen, type UnlistenFn } from "../adapter";
 import { formatBytes, isWindows } from "../format";
 import ConfirmClean from "../components/ConfirmClean";
-import type { CleanOutcome, JunkGroup, JunkItem, LocationOutcome } from "../types";
+import Select from "../../components/Select.jsx";
+import { cleanJunk, junkBytes, junkView } from "../junkModel";
+import type { JunkGroup, JunkItem } from "../types";
 import { dt, useLang } from "../i18n";
 
 const BIN = isWindows ? "Recycle Bin" : "Trash";
+const PAGE = 30;
+const LABELS = { all: "All", recommended: "Recommended", review: "Review", info: "View only" };
+type Tier = keyof typeof LABELS;
+type Row = JunkItem & { tier: Exclude<Tier, "all"> };
+type Progress = { label: string; done: number; total: number };
 
-/// Plain-language summary of a contents clean, or null when there is nothing
-/// worth saying beyond the error banner.
-function describe(o: LocationOutcome, adminLabels: string[]): string | null {
-  const parts: string[] = [];
-  if (o.moved > 0) {
-    parts.push(dt(o.moved === 1 ? "Moved {n} item ({size}) to the {bin}." : "Moved {n} items ({size}) to the {bin}.", {
-      n: o.moved.toLocaleString(), size: formatBytes(o.freed_bytes), bin: dt(BIN),
+function resultText(result: Awaited<ReturnType<typeof cleanJunk>>) {
+  const parts = [];
+  if (result.moved) {
+    parts.push(dt(result.moved === 1 ? "Moved {n} item ({size}) to the {bin}." : "Moved {n} items ({size}) to the {bin}.", {
+      n: result.moved.toLocaleString(), size: formatBytes(result.bytes), bin: dt(BIN),
     }));
   }
-  if (o.left > 0) {
-    const names = o.left_names.length ? ` (${o.left_names.join(", ")}${o.left > o.left_names.length ? ", …" : ""})` : "";
-    parts.push(dt(o.left === 1 ? "{n} item is open in a running program and stayed{names}. They usually clear after a restart." : "{n} items are open in a running program and stayed{names}. They usually clear after a restart.", {
-      n: o.left.toLocaleString(), names,
-    }));
+  const loc = result.locations;
+  if (loc?.recent) parts.push(dt(loc.recent === 1 ? "Kept 1 recently modified item." : "Kept {n} recently modified items.", { n: loc.recent }));
+  if (loc?.left) {
+    parts.push(dt(loc.left === 1 ? "Skipped 1 busy or unreadable item." : "Skipped {n} busy or unreadable items.", { n: loc.left }));
+    if (loc.left_names?.length) parts.push(loc.left_names.join(", ") + (loc.left > loc.left_names.length ? "…" : ""));
   }
-  if (o.recent > 0) {
-    parts.push(dt(o.recent === 1 ? "{n} item changed in the last day was left alone, in case a program still needs it." : "{n} items changed in the last day were left alone, in case a program still needs them.", {
-      n: o.recent.toLocaleString(),
-    }));
-  }
-  if (o.admin_declined) {
-    parts.push(dt(adminLabels.length === 1 ? "Administrator permission was declined, so {names} was left unchanged." : "Administrator permission was declined, so {names} were left unchanged.", {
-      names: adminLabels.join(", ") || dt("the system folders"),
-    }));
-  }
-  return parts.length ? parts.join(" ") : null;
+  if (loc?.admin_declined) parts.push(dt("Administrator access declined. System files were kept."));
+  if (!parts.length && !result.errors.length) parts.push(dt("Nothing was moved."));
+  return parts.join(" ");
+}
+
+function errorText(message: string) {
+  const separator = message.lastIndexOf(": ");
+  if (separator < 0) return message;
+  const reason = message.slice(separator + 2);
+  return message.slice(0, separator + 2) + dt(reason);
 }
 
 export default function Junk({ onRecovered }: { onRecovered: (bytes: number) => void }) {
-  useLang();
+  const [lang] = useLang();
+  const view = useRef<HTMLDivElement>(null);
   const [groups, setGroups] = useState<JunkGroup[] | null>(null);
-  const [scanning, setScanning] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [confirming, setConfirming] = useState<string | null>(null);
-  const [cleaning, setCleaning] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
-  // The card the last clean started from: progress and the summary show
-  // there, next to the button that was pressed, not at the top of the page.
-  const [activeGroup, setActiveGroup] = useState<string | null>(null);
-  const [progress, setProgress] = useState<{ label: string; done: number; total: number } | null>(null);
+  const [scanning, setScanning] = useState(true);
+  const [cleaning, setCleaning] = useState(false);
+  const [errors, setErrors] = useState<string[]>([]);
+  const [notice, setNotice] = useState("");
+  const [query, setQuery] = useState("");
+  const [filter, setFilter] = useState<Tier>("all");
+  const [order, setOrder] = useState("size");
+  const [limits, setLimits] = useState<Record<string, number>>({});
+  const [checked, setChecked] = useState<Set<string>>(new Set());
+  const [pending, setPending] = useState<Row[] | null>(null);
+  const [progress, setProgress] = useState<Progress | null>(null);
   const activeToken = useRef<string | null>(null);
+  const busy = scanning || cleaning;
 
-  const scan = async () => {
+  const scan = async (afterClean = false) => {
     setScanning(true);
-    setError(null);
+    if (!afterClean) { setNotice(""); setErrors([]); }
+    setChecked(new Set());
+    setLimits({});
     try {
       setGroups(await invoke<JunkGroup[]>("junk_scan"));
     } catch (e) {
-      setError(String(e));
+      setGroups(null);
+      setErrors(prev => [...prev, String(e)]);
     } finally {
       setScanning(false);
     }
@@ -64,242 +74,190 @@ export default function Junk({ onRecovered }: { onRecovered: (bytes: number) => 
 
   useEffect(() => {
     scan();
-    let unlisten: UnlistenFn | undefined;
-    listen<{ token: string; label: string; done: number; total: number }>("clean-progress", (event) => {
-      if (event.payload.token !== activeToken.current) return;
-      setProgress(event.payload);
-    }).then((u) => (unlisten = u));
-    return () => unlisten?.();
+    let disposed = false;
+    let off: UnlistenFn | undefined;
+    listen<Progress & { token: string }>("clean-progress", ({ payload }) => {
+      if (payload.token === activeToken.current) setProgress(payload);
+    }).then(stop => { if (disposed) stop(); else off = stop; });
+    return () => { disposed = true; off?.(); };
   }, []);
 
-  const clean = async (key: string, items: JunkItem[]) => {
-    setCleaning(key);
-    setActiveGroup(groups?.find((g) => g.id === key || g.items.some((i) => i.path === key))?.id ?? null);
-    setConfirming(null);
-    setNotice(null);
-    // Folders the system keeps using are emptied, never moved whole; plain
-    // files and folders move as one piece.
-    const locations = items.filter((i) => i.location);
-    const paths = items.filter((i) => !i.location).map((i) => i.path);
+  const { rows, counts, candidates, recommended } = useMemo(
+    () => junkView(groups || [], query, filter, order, dt), [groups, query, filter, order, lang],
+  );
+  const selected: Row[] = candidates.filter((item: Row) => checked.has(item.path));
+  const batch: Row[] = selected.length ? selected : recommended;
+  const changeView = () => {
+    setChecked(new Set());
+    setLimits({});
+  };
+  const toggle = (items: Row[]) => setChecked(prev => {
+    const next = new Set(prev);
+    const remove = items.every(i => prev.has(i.path));
+    for (const item of items) {
+      if (remove) next.delete(item.path);
+      else next.add(item.path);
+    }
+    return next;
+  });
+
+  const confirm = async () => {
+    if (!pending?.length || activeToken.current || busy) return;
+    const token = `clean:${Math.random()}`;
+    activeToken.current = token;
+    view.current?.closest(".content-scroll")?.scrollTo(0, 0);
+    setCleaning(true);
+    setPending(null);
+    setNotice("");
+    setErrors([]);
     try {
-      const errors: string[] = [];
-      let freed = 0;
-      if (paths.length) {
-        const outcome = await invoke<CleanOutcome>("clean_paths", { paths, source: "Junk files" });
-        errors.push(...outcome.errors);
-        freed += outcome.freed_bytes;
-      }
-      if (locations.length) {
-        const token = `clean:${Math.random()}`;
-        activeToken.current = token;
-        setProgress({ label: locations[0].location!, done: 0, total: 0 });
-        const outcome = await invoke<LocationOutcome>("clean_locations", {
-          ids: locations.map((i) => i.location),
-          token,
-        });
-        errors.push(...outcome.errors);
-        freed += outcome.freed_bytes;
-        setNotice(describe(outcome, locations.filter((i) => i.needs_admin).map((i) => i.label)));
-      }
-      if (errors.length) setError(errors.join("; "));
-      onRecovered(freed);
-      await scan();
-    } catch (e) {
-      setError(String(e));
+      const result = await cleanJunk(pending, invoke, token, (label: string) => setProgress({ label, done: 0, total: 0 }));
+      if (result.bytes) onRecovered(result.bytes);
+      setNotice(resultText(result));
+      setErrors(result.errors);
     } finally {
       activeToken.current = null;
       setProgress(null);
-      setCleaning(null);
+      await scan(true);
+      setCleaning(false);
     }
   };
-
-  const progressLabel = (label: string) =>
-    label === "admin"
-      ? dt("Waiting for the administrator helper — approve the Windows prompt if it is showing")
-      : dt(groups?.flatMap((g) => g.items).find((i) => i.location === label)?.label ?? label);
-
-  const total = groups?.filter((g) => g.cleanable).reduce((a, g) => a + g.total_bytes, 0) ?? 0;
-
-  // A pending confirm is either a whole group's safe items, or one item.
-  const pendingGroup = groups?.find((g) => g.id === confirming);
-  const pendingItem: JunkItem | undefined = groups
-    ?.flatMap((g) => g.items)
-    .find((i) => i.path === confirming);
-  const pendingSafe = pendingGroup?.items.filter((i) => i.safe) ?? [];
-  const pendingItems = pendingGroup ? pendingSafe : pendingItem ? [pendingItem] : [];
-  const pendingKind = pendingItems.length && pendingItems.every((i) => i.location) ? "system" : "userfile";
-  const pendingAdmin = pendingItems.filter((i) => i.needs_admin).map((i) => i.label);
-
-  const status = (
-    <>
-      {progress && (
-        <div className="banner-info wt-progress">
-          <div className="meter-head">
-            <span>{progressLabel(progress.label)}</span>
-            {progress.total > 0 && (
-              <span className="meter-value">
-                {dt("{done} of {total} items", { done: progress.done.toLocaleString(), total: progress.total.toLocaleString() })}
-              </span>
-            )}
-          </div>
-          {progress.total > 0 && (
-            <div className="meter-track">
-              <div
-                className="meter-fill"
-                style={{
-                  width: `${Math.max(3, (progress.done / progress.total) * 100)}%`,
-                  background: "var(--accent)",
-                }}
-              />
-            </div>
-          )}
-          <p className="model-meta">{dt("Folders with many small files take a while to move to the {bin}.", { bin: dt(BIN) })}</p>
-        </div>
-      )}
-
-      {notice && (
-        <div className="banner-info">
-          {notice}{dt(" ")}
-          <button className="btn-ghost sm" onClick={() => setNotice(null)}>{dt("Dismiss")}</button>
-        </div>
-      )}
-    </>
-  );
+  const admin = pending?.filter(i => i.needs_admin).map(i => dt(i.label));
+  const hasLocations = pending?.some(i => i.location);
+  const hasFiles = pending?.some(i => !i.location);
+  const progressLabel = progress?.label === "admin"
+    ? dt("Waiting for the administrator helper — approve the Windows prompt if it is showing")
+    : dt(groups?.flatMap(g => g.items).find(i => i.location === progress?.label)?.label || "");
 
   return (
-    <>
-      {(pendingGroup || pendingItem) && (
+    <div className="junk-view" ref={view}>
+      {pending && (
         <ConfirmClean
-          request={
-            pendingGroup
-              ? {
-                  kind: pendingKind,
-                  title: dt("Clean {name}?", { name: dt(pendingGroup.title) }),
-                  items: pendingSafe.map((i) => dt(i.label)),
-                  bytes: pendingSafe.reduce((a, i) => a + i.size_bytes, 0),
-                  risky: false,
-                  admin: pendingAdmin,
-                }
-              : {
-                  kind: pendingKind,
-                  title: pendingItem!.location
-                    ? dt("Clean out {name}?", { name: dt(pendingItem!.label) })
-                    : dt("Move {name} to the {bin}?", { name: dt(pendingItem!.label), bin: dt(BIN) }),
-                  items: [pendingItem!.path],
-                  bytes: pendingItem!.size_bytes,
-                  risky: !pendingItem!.safe,
-                  admin: pendingAdmin,
-                }
-          }
-          busy={cleaning === confirming}
-          onConfirm={() =>
-            pendingGroup
-              ? clean(pendingGroup.id, pendingSafe)
-              : clean(pendingItem!.path, [pendingItem!])
-          }
-          onCancel={() => setConfirming(null)}
+          request={{
+            kind: hasLocations ? hasFiles ? "mixed" : "system" : "userfile",
+            title: dt(pending.length === 1 ? "Move the selected item to the {bin}?" : "Move {n} selected items to the {bin}?", { n: pending.length, bin: dt(BIN) }),
+            items: pending.map(i => i.location ? dt("Eligible contents of {path}", { path: i.path }) : i.path),
+            bytes: junkBytes(pending), partial: pending.some(i => i.read_error),
+            risky: pending.some(i => i.tier === "review"), admin,
+          }}
+          busy={busy} onConfirm={confirm} onCancel={() => setPending(null)}
         />
       )}
-
       <div className="view-head">
         <div>
           <h2 className="view-title">{dt("Junk files")}</h2>
-          <p className="view-sub">{dt("Not caches — forgotten files that quietly take up space")}</p>
+          <p className="view-sub">{dt("Review personal files before moving them to the {bin}.", { bin: dt(BIN) })}</p>
         </div>
-        <button className="btn" onClick={scan} disabled={scanning}>
+        <button className="btn" onClick={() => scan()} disabled={busy || !!pending}>
           {dt(scanning ? "Scanning…" : "Rescan")}
         </button>
       </div>
 
-      {error && (
-        <div className="banner-error">
-          <span>{error}</span>
-          <button className="btn-ghost" onClick={() => setError(null)}>{dt("Dismiss")}</button>
-        </div>
-      )}
-
-      {scanning && !groups && (
-        <div className="empty-state">
-          <div className="spinner" />
-          <p>{dt("Looking for installers, backups, logs, and large unused files…")}</p>
-        </div>
-      )}
-
       {groups && (
-        <section className="metrics" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))" }}>
-          <div className="metric accent">
-            <span className="metric-label">{dt("Junk found")}</span>
-            <span className="metric-value">{formatBytes(total)}</span>
+        <div className="junk-tools">
+          <div className="junk-controls">
+            <input type="search" value={query} placeholder={dt("Search names, paths or categories")}
+              aria-label={dt("Search names, paths or categories")} disabled={busy}
+              onChange={e => { setQuery(e.target.value); changeView(); }} />
+            <Select ariaLabel={dt("Sort by")} value={order} disabled={busy}
+              onChange={value => { setOrder(value); changeView(); }}
+              options={[["size", dt("Largest first")], ["oldest", dt("Oldest first")]]} />
           </div>
-        </section>
+          <div className="junk-tabs">
+            {(Object.keys(LABELS) as Tier[]).map(key => (
+              <button key={key} aria-pressed={filter === key} disabled={busy}
+                onClick={() => { if (key !== filter) { setFilter(key); changeView(); } }}>
+                {dt(LABELS[key])} <span>{counts[key]}</span>
+              </button>
+            ))}
+          </div>
+          <div className="junk-selection">
+            <span aria-live="polite">{selected.length
+              ? dt("Selected {n} · {size}", { n: selected.length, size: formatBytes(junkBytes(selected)) })
+              : dt("Candidates {n} · {size}", { n: candidates.length, size: formatBytes(junkBytes(candidates)) })}</span>
+            {selected.length > 0 && <button className="btn-ghost sm" disabled={busy}
+              onClick={() => setChecked(new Set())}>{dt("Clear selection")}</button>}
+            {batch.length > 0 && <button className="btn-clean" disabled={busy} onClick={() => setPending(batch)}>
+              {cleaning ? dt("Cleaning…") : selected.length
+                ? dt("Clean selected ({n})", { n: batch.length })
+                : dt("Clean recommended ({size})", { size: formatBytes(junkBytes(batch)) })}
+            </button>}
+          </div>
+        </div>
       )}
 
-      {groups?.length === 0 && (
-        <div className="empty-state"><p>{dt("No junk found — nice and tidy.")}</p></div>
+      {(progress || notice || errors.length > 0) && (
+        <div className="junk-status" aria-live="polite">
+          {progress && <div className="banner-info">
+            {progressLabel}
+            {progress.total > 0 && <progress max={progress.total} value={progress.done} />}
+          </div>}
+          {notice && <div className="banner-info" role="status">{notice}</div>}
+          {errors.length > 0 && <div className="banner-error" role="alert">
+            <div>{errors.map((e, i) => <div key={i}>{errorText(e)}</div>)}</div>
+            <button className="btn-ghost" onClick={() => setErrors([])}>{dt("Dismiss")}</button>
+          </div>}
+        </div>
       )}
+      {scanning && !groups && <div className="empty-state"><div className="spinner" />{dt("Scanning…")}</div>}
+      {groups && !rows.length && <div className="empty-state">
+        {groups.length ? dt("No matching items") : dt("No junk found — nice and tidy.")}
+        {groups.length > 0 && <button className="btn-ghost" onClick={() => { setFilter("all"); setQuery(""); changeView(); }}>
+          {dt("Reset filters")}
+        </button>}
+      </div>}
 
-      {groups?.map((g) => {
-        const safeItems = g.items.filter((i) => i.safe);
-        const safeTotal = safeItems.reduce((a, i) => a + i.size_bytes, 0);
+      {rows.map(g => {
+        const shown: Row[] = g.items.slice(0, limits[g.id] || PAGE);
+        const selectable = shown.filter(i => i.tier !== "info");
+        const allChecked = selectable.every(i => checked.has(i.path));
         return (
-          <div key={g.id} className="browser-card">
+          <section key={g.id} className="browser-card junk-group">
             <div className="browser-head">
               <div>
                 <span className="finding-name">{dt(g.title)}</span>
-                <span className="view-sub" style={{ marginLeft: 10 }}>{formatBytes(g.total_bytes)}</span>
-                <p className="view-sub" style={{ marginTop: 2 }}>{dt(g.note)}</p>
+                <span className="junk-count">{g.items.length} · {formatBytes(g.total_bytes)}</span>
+                <p className="view-sub">{dt(g.note)}</p>
               </div>
-              {g.cleanable && safeItems.length > 0 && (
-                <button
-                  className="btn-clean"
-                  disabled={cleaning != null}
-                  onClick={() => setConfirming(g.id)}
-                >
-                  {dt(cleaning === g.id ? "Cleaning…" : "Clean safe items ({size})", { size: formatBytes(safeTotal) })}
-                </button>
-              )}
+              {selectable.length > 1 && <button className="btn-ghost sm" disabled={busy} onClick={() => toggle(selectable)}>
+                {dt(allChecked ? "Deselect shown" : "Select shown")}
+              </button>}
             </div>
-            {g.id === activeGroup && <div className="junk-status">{status}</div>}
-            <div className="browser-items">
-              {g.items.map((i) => (
-                <div key={i.path} className="junk-item">
-                  <span className="child-name" title={i.path}>{dt(i.label)}</span>
-                  <span className="junk-badges">
-                    <span className={`badge ${i.safe ? "safety-safe" : "safety-caution"}`}>
-                      {dt(i.safe ? "Safe" : "Review")}
-                    </span>
-                    {i.stale_days != null && i.stale_days > 30 && (
-                      <span className="badge stale">{dt("{n} mo old", { n: Math.round(i.stale_days / 30) })}</span>
-                    )}
-                    {i.needs_admin && (
-                      <span className="badge stale" title={dt("Windows asks for administrator permission when you clean this")}>{dt("Admin")}</span>
-                    )}
-                    {i.read_error && (
-                      <span className="badge safety-risky" title={i.read_error}>{dt("Partly unreadable")}</span>
-                    )}
+            {shown.map(i => (
+              <div className="junk-item" key={i.path} data-selected={checked.has(i.path)}>
+                <label className="junk-file">
+                  {i.tier !== "info" && <input type="checkbox" checked={checked.has(i.path)}
+                    aria-label={dt("Select {name}", { name: i.path })} disabled={busy} onChange={() => toggle([i])} />}
+                  <span className="junk-name">
+                    <strong title={i.path}>{i.location || i.tier === "info" ? dt(i.label) : i.label}</strong>
+                    <span title={i.path}>{i.path}</span>
                   </span>
-                  <span className="child-size">{formatBytes(i.size_bytes)}</span>
-                  <button
-                    className="btn-ghost sm"
-                    onClick={() => invoke("reveal_path", { path: i.path }).catch((e) => setError(String(e)))}
-                  >
+                </label>
+                <div className="junk-badges">
+                  {i.stale_days != null && <span className="junk-age">{i.stale_days === 0 ? dt("Today") :
+                    dt(i.stale_days === 1 ? "Modified 1 day ago" : "Modified {n} days ago", { n: i.stale_days })}</span>}
+                  {i.needs_admin && <span className="badge stale">{dt("Admin")}</span>}
+                  <span className={`badge ${i.read_error ? "safety-risky" : i.tier === "recommended" ? "safety-safe" : i.tier === "review" ? "safety-caution" : ""}`}
+                    title={i.read_error || undefined}>{dt(i.read_error ? "Partly unreadable" : LABELS[i.tier])}</span>
+                </div>
+                <span className="child-size">{!i.size_bytes && i.read_error ? "—" : formatBytes(i.size_bytes)}</span>
+                <div className="junk-actions">
+                  <button className="btn-ghost sm" onClick={() => invoke("reveal_path", { path: i.path }).catch(e => setErrors([String(e)]))}>
                     {dt("Show")}
                   </button>
-                  {g.cleanable && (
-                    <button
-                      className="btn-clean sm"
-                      disabled={cleaning != null}
-                      onClick={() => setConfirming(i.path)}
-                    >
-                      {dt(cleaning === i.path ? "Cleaning…" : "Clean")}
-                    </button>
-                  )}
+                  {i.tier !== "info" && <button className="btn-clean sm" disabled={busy} onClick={() => setPending([i])}>
+                    {dt("Clean")}
+                  </button>}
                 </div>
-              ))}
-            </div>
-          </div>
+              </div>
+            ))}
+            {shown.length < g.items.length && <button className="btn-ghost sm junk-more"
+              onClick={() => setLimits(prev => ({ ...prev, [g.id]: shown.length + PAGE }))}>
+              {dt("Show more ({n} left)", { n: g.items.length - shown.length })}
+            </button>}
+          </section>
         );
       })}
-    </>
+    </div>
   );
 }

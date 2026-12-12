@@ -24,9 +24,9 @@
 //! one big download does not swing it the way a least-squares line would.
 //! With too little data it says so instead of guessing.
 //!
-//! Records older than 90 days are dropped; those older than two days are
-//! thinned to one folder snapshot per root and day plus the day's last drive
-//! reading, so the file stays small however long Env-Tools runs.
+//! Keep daily drive totals indefinitely. After two days retain only the last
+//! reading per drive and folder snapshot per root per day. Folder details and
+//! clean records expire after 90 days.
 
 use crate::autocare::{self, Settings, State};
 use crate::usage::{Seen, Usage};
@@ -195,16 +195,26 @@ fn root_key(root: &Option<String>) -> String {
     root.as_deref().map(path_key).unwrap_or_default()
 }
 
-/// Drops what is past retention and thins the rest (see the module docs).
+/// Retain the daily drive trend without retaining old file and folder paths.
 pub fn thin(mut records: Vec<Record>, now: u64) -> Vec<Record> {
-    records.retain(|r| r.ts() + RETENTION_DAYS * DAY >= now);
+    let detail_from = now.saturating_sub(RETENTION_DAYS * DAY);
+    records.retain_mut(|r| {
+        if r.ts() >= detail_from {
+            return true;
+        }
+        let Record::Snapshot(s) = r else { return false };
+        s.root = None;
+        s.folders.clear();
+        s.detail.clear();
+        s.floor = 0;
+        !s.drives.is_empty()
+    });
     records.sort_by_key(Record::ts);
 
     let recent_from = now.saturating_sub(FULL_RESOLUTION);
-    // Per old day: the last snapshot of each root that has folders, and the
-    // last snapshot of any kind.
+    // Removable drives may disappear before the day's last snapshot.
     let mut keep: HashSet<usize> = HashSet::new();
-    let mut last_any: HashMap<u64, usize> = HashMap::new();
+    let mut last_drive: HashMap<(u64, String), usize> = HashMap::new();
     let mut last_folders: HashMap<(u64, String), usize> = HashMap::new();
     for (i, r) in records.iter().enumerate() {
         match r {
@@ -216,14 +226,16 @@ pub fn thin(mut records: Vec<Record>, now: u64) -> Vec<Record> {
             }
             Record::Snapshot(s) => {
                 let day = s.ts / DAY;
-                last_any.insert(day, i);
+                for drive in &s.drives {
+                    last_drive.insert((day, path_key(&drive.mount)), i);
+                }
                 if !s.folders.is_empty() {
                     last_folders.insert((day, root_key(&s.root)), i);
                 }
             }
         }
     }
-    keep.extend(last_any.values());
+    keep.extend(last_drive.values());
     keep.extend(last_folders.values());
     records.into_iter().enumerate().filter(|(i, _)| keep.contains(i)).map(|(_, r)| r).collect()
 }
@@ -1418,7 +1430,10 @@ mod tests {
         assert_eq!(c_snaps.len(), 1);
         assert_eq!(c_snaps[0].ts(), day(10) + 20_000, "the later of the two");
 
-        assert!(out.iter().all(|r| r.ts() + RETENTION_DAYS * DAY >= now), "retention");
+        let archive: Vec<_> = out.iter().filter(|r| r.ts() + RETENTION_DAYS * DAY < now).collect();
+        assert_eq!(archive.len(), 2);
+        assert!(archive.iter().all(|r| matches!(r, Record::Snapshot(s)
+            if !s.drives.is_empty() && s.root.is_none() && s.folders.is_empty() && s.detail.is_empty() && s.floor == 0)));
         assert!(out.iter().any(|r| matches!(r, Record::Clean(_))), "clean records survive");
         assert!(out.windows(2).all(|w| w[0].ts() <= w[1].ts()));
     }
@@ -1428,7 +1443,10 @@ mod tests {
         let now = T0 + 400 * DAY;
         let recs: Vec<Record> = (0..400 * 6).map(|i| dsnap(T0 + i * 4 * 3600)).collect();
         let out = thin(recs, now);
-        assert!(out.len() <= (RETENTION_DAYS as usize) + 16, "kept {}", out.len());
+        assert!((400..=416).contains(&out.len()), "kept {}", out.len());
+        let points = daily_points(&snapshots(&out), "C:\\");
+        assert!(points.len() >= 400);
+        assert!(points.windows(2).all(|w| w[1].day == w[0].day + 1));
     }
 
     // ------------------------------------------------------------ store

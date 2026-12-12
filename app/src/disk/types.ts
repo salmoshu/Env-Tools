@@ -39,9 +39,14 @@ export interface ScanResult {
 }
 
 export interface CleanOutcome {
+  moved: number;
   freed_bytes: number;
   errors: string[];
   docker_in_use?: string[];
+  /** Why Docker's disk was left in place, when `docker_in_use` lists it. */
+  docker_reason?: "docker_running" | "distro_running" | "file_locked_wsl_vm" | "file_locked";
+  /** WSL distros running right now, other than Docker's own. */
+  wsl_running?: string[];
 }
 
 export interface DeepEntry {
@@ -97,9 +102,11 @@ export interface AppInfo {
   version: string | null;
   last_used_days: number | null;
   uninstall_command: string | null;
+  uninstall_via_settings?: boolean;
 }
 
 export interface JunkItem {
+  stamp: string | null;
   label: string;
   path: string;
   size_bytes: number;

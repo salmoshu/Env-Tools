@@ -377,7 +377,11 @@ fn scan_scope(
         return None;
     }
     let cache_path = settings::scan_cache_path(scope);
-    engine.state.hydrate_once(&cache_path);
+    if scope.starts_with("rolling:") {
+        engine.state.hydrate_quota_once(&cache_path);
+    } else {
+        engine.state.hydrate_once(&cache_path);
+    }
     let (dirty, wsl_home_count, coverage_key) = scan_analytics(&mut engine.state, aggregate, wsl_distro, now);
     engine.wsl_home_count = wsl_home_count;
     engine.coverage_key = coverage_key;
@@ -393,6 +397,7 @@ fn scan_scope(
 fn analytics_worker(
     engine: &mut AnalyticsScope,
     days: u32,
+    history: Option<(analytics::Period, Option<analytics::Page>)>,
     agent: &str,
     aggregate: bool,
     wsl_distro: Option<&str>,
@@ -410,7 +415,10 @@ fn analytics_worker(
         .and_then(|v| v.as_str())
         .unwrap_or("monday")
         .to_string();
-    let payload = engine.state.aggregate_with_week_start(days, agent, now, &week_start);
+    let payload = match history {
+        Some((period, page)) => engine.state.history_report(period, page.as_ref(), agent, now, &week_start),
+        None => engine.state.aggregate_with_week_start(days, agent, now, &week_start),
+    };
     let engine_note = format!(
         "native-rust{}{} ({}, dirty={dirty})",
         if aggregate { "+wsl" } else { "" },
@@ -460,7 +468,23 @@ async fn analytics(
         None if aggregate => "aggregate".to_string(),
         None => "local".to_string(),
     };
-    let key = format!("analytics:{days}:{agent}:{scope}");
+    let history = if params.contains_key("range") {
+        let period = match analytics::Period::parse(&params, chrono::Local::now().date_naive()) {
+            Ok(period) => period,
+            Err(message) => return Json(error_payload(message.into())),
+        };
+        Some((period, analytics::Page::parse(&params)))
+    } else {
+        None
+    };
+    // Pages are cheap to build from the index and unbounded in number.
+    // Avoid keeping a cache entry for every page and sort order.
+    if matches!(&history, Some((_, Some(_)))) {
+        return Json(state.analytics.run(scope, move |engine, scope| {
+            analytics_worker(engine, days, history, &agent, aggregate, wsl_distro.as_deref(), scope)
+        }).await.unwrap_or_else(|err| error_payload(format!("session worker failed: {err}"))));
+    }
+    let key = format!("analytics:{days}:{history:?}:{agent}:{scope}");
     let ttl = if aggregate || wsl_distro.is_some() {
         ANALYTICS_WSL_TTL
     } else {
@@ -470,7 +494,7 @@ async fn analytics(
     let value = state.cache
         .get_or_fetch(key, ttl, move || async move {
             engines.run(scope, move |engine, scope| {
-                analytics_worker(engine, days, &agent, aggregate, wsl_distro.as_deref(), scope)
+                analytics_worker(engine, days, history, &agent, aggregate, wsl_distro.as_deref(), scope)
             })
                 .await
                 .unwrap_or_else(|err| error_payload(format!("analytics worker failed: {err}")))
@@ -725,7 +749,7 @@ fn record_quota_snapshots(accounts: &[Value]) {
                 .or_default()
                 .clone();
             let mut engine = engine_arc.lock().unwrap();
-            engine.hydrate_once(&settings::scan_cache_path(&scope));
+            engine.hydrate_quota_once(&settings::scan_cache_path(&scope));
             if engine.last_scan_secs < at || now_sec - engine.last_scan_secs >= SCAN_GAP_LOCAL {
                 scan_analytics(&mut engine, false, None, now_sec);
                 engine.last_scan_secs = now_sec;
@@ -760,7 +784,12 @@ async fn quota_history_weekly(Query(params): Query<HashMap<String, String>>) -> 
             .filter(|value| ["monday", "sunday"].contains(value))
             .or_else(|| saved.get("week_start").and_then(Value::as_str))
             .unwrap_or("monday");
-        quota_history::weekly(&settings::quota_history_path(), provider, account, scope, week_start, chrono::Local::now())
+        let now = chrono::Local::now();
+        let period = match analytics::Period::parse(&params, now.date_naive()) {
+            Ok(period) => period,
+            Err(err) => return error_payload(err.into()),
+        };
+        quota_history::weekly(&settings::quota_history_path(), provider, account, scope, week_start, now, period)
     }).await.unwrap_or_else(|err| error_payload(format!("weekly quota history worker failed: {err}")));
     Json(result)
 }
@@ -1145,7 +1174,7 @@ async fn main() {
             for (aggregate, distro, scope) in jobs {
                 let _ = warm_state.analytics.run(scope, move |engine, scope| {
                     let started = std::time::Instant::now();
-                    analytics_worker(engine, 30, "all", aggregate, distro.as_deref(), scope);
+                    analytics_worker(engine, 30, None, "all", aggregate, distro.as_deref(), scope);
                     eprintln!(
                         "warmup {scope} done in {:.1}s",
                         started.elapsed().as_secs_f64()

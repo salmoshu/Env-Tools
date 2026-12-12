@@ -91,6 +91,19 @@ fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+/// After a move, count and journal an entry only when the original path is
+/// verifiably gone. A permissions failure is not evidence of a successful move.
+pub(crate) fn confirm_move(path: &Path, size: u64, source: &str) -> Result<(), String> {
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            record(path, size, source);
+            Ok(())
+        }
+        Err(e) => Err(format!("could not verify the move: {e}")),
+        Ok(_) => Err("the original is still there after moving it".into()),
+    }
+}
+
 /// Notes that `path` was just moved to the bin. Never fails the caller: the
 /// item is already in the bin, and cleaning must not break over a log.
 pub fn record(path: &Path, size: u64, source: &str) {
@@ -166,6 +179,23 @@ pub mod testing {
 mod tests {
     use super::testing::TempJournal;
     use super::*;
+
+    #[test]
+    fn only_a_verified_move_is_recorded() {
+        let j = TempJournal::new("confirmed");
+        let path = j.0.join("cache");
+        std::fs::write(&path, b"data").unwrap();
+        assert!(confirm_move(&path, 4, "Test").is_err());
+        // InvalidInput is a stat failure, not the NotFound needed for success.
+        assert!(confirm_move(&j.0.join("invalid\0name"), 4, "Test").is_err());
+        assert!(read_all().is_empty());
+        std::fs::rename(&path, j.0.join("moved")).unwrap();
+        confirm_move(&path, 4, "Test").unwrap();
+        let rows = read_all();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].path, path.to_string_lossy());
+        assert_eq!(rows[0].size, 4);
+    }
 
     #[test]
     fn records_lines_and_skips_damaged_ones() {

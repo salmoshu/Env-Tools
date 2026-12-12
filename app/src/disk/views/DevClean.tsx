@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "../adapter";
 import { formatBytes, isWindows } from "../format";
 import ConfirmClean from "../components/ConfirmClean";
@@ -17,6 +17,30 @@ const SAFETY_LABEL: Record<Safety, string> = {
   risky: "Review first",
 };
 
+/**
+ * What to do next when Docker's disk was left in place. Says what is actually
+ * true: after Docker Desktop quits, its disk can stay attached to the WSL 2
+ * virtual machine for as long as another distro keeps that machine running.
+ */
+function dockerInUseText(outcome: CleanOutcome, isWindows: boolean) {
+  const distros = (outcome.wsl_running ?? []).join(", ");
+  switch (outcome.docker_reason) {
+    case "docker_running":
+      return dt("Docker is running right now, so its disk may be in use. Quit Docker Desktop (or stop the Docker service), then try again.");
+    case "distro_running":
+      return dt("Docker's WSL distro is still running. Quit Docker Desktop, or stop the distro with `wsl --terminate docker-desktop`, then try again.");
+    case "file_locked_wsl_vm":
+      return dt("Docker Desktop is not running and its WSL distro is stopped, but a file inside is still open in another program, so nothing was moved. The usual holder is the WSL 2 virtual machine: it stays up, with Docker's disk still attached, while another distro is running (now: {distros}). Run `wsl --shutdown` in a terminal (it stops those distros too) and try again right away, before anything restarts WSL.", { distros });
+    case "file_locked":
+      return dt("Docker Desktop is not running, but a file inside is still open in another program, so nothing was moved. Close programs that may be using it (an antivirus scan, a backup tool) and try again.");
+    default:
+      // A backend that predates the reason field.
+      return isWindows
+        ? dt("Docker is using this disk. Quit Docker Desktop and, if its WSL distro is still running, stop that distro before retrying.")
+        : dt("Docker is using this disk. Quit Docker Desktop (or stop the Docker service) and try again.");
+  }
+}
+
 export default function DevClean({ onRecovered }: { onRecovered: (bytes: number) => void }) {
   useLang();
   const [result, setResult] = useState<ScanResult | null>(null);
@@ -25,12 +49,15 @@ export default function DevClean({ onRecovered }: { onRecovered: (bytes: number)
   const [expanded, setExpanded] = useState<string | null>(null);
   const [confirming, setConfirming] = useState<Finding | null>(null);
   const [cleaning, setCleaning] = useState<string | null>(null);
+  const scanId = useRef(0);
 
   const runScan = async () => {
+    const id = ++scanId.current;
     setScanning(true);
     setError(null);
     try {
       const scanned = await invoke<ScanResult>("scan_system");
+      if (scanId.current !== id) return;
       setResult(scanned);
       // Where the scan could only estimate what clearing frees (hard links
       // to elsewhere, as in uv's cache), fetch the exact figure afterwards.
@@ -38,7 +65,7 @@ export default function DevClean({ onRecovered }: { onRecovered: (bytes: number)
         invoke<number>("reclaimable_size", { path: f.path })
           .then((exact) =>
             setResult((r) =>
-              r && {
+              !r || scanId.current !== id ? r : {
                 ...r,
                 findings: r.findings.map((x) =>
                   x.path === f.path
@@ -51,9 +78,9 @@ export default function DevClean({ onRecovered }: { onRecovered: (bytes: number)
           .catch(() => {});
       }
     } catch (e) {
-      setError(String(e));
+      if (scanId.current === id) setError(String(e));
     } finally {
-      setScanning(false);
+      if (scanId.current === id) setScanning(false);
     }
   };
 
@@ -92,9 +119,7 @@ export default function DevClean({ onRecovered }: { onRecovered: (bytes: number)
       });
       if (outcome.errors.length) {
         setError(outcome.docker_in_use?.includes(finding.path)
-          ? isWindows
-            ? dt("Docker is using this disk. Quit Docker Desktop and, if its WSL distro is still running, stop that distro before retrying.")
-            : dt("Docker is using this disk. Quit Docker Desktop (or stop the Docker service) and try again.")
+          ? dockerInUseText(outcome, isWindows)
           : outcome.errors.join("; "));
         return;
       }
@@ -145,7 +170,7 @@ export default function DevClean({ onRecovered }: { onRecovered: (bytes: number)
           <h2 className="view-title">{dt("Dev clean")}</h2>
           <p className="view-sub">{dt("Known developer and ML cache locations")}</p>
         </div>
-        <button className="btn" onClick={runScan} disabled={scanning}>
+        <button className="btn" onClick={runScan} disabled={scanning || !!cleaning || !!confirming}>
           {dt(scanning ? "Scanning…" : "Rescan")}
         </button>
       </div>
@@ -266,7 +291,7 @@ export default function DevClean({ onRecovered }: { onRecovered: (bytes: number)
                       <button className="btn-ghost" onClick={() => reveal(f.path)}>{dt("Explore")}</button>
                       <button
                         className="btn-clean"
-                        disabled={cleaning === f.path}
+                        disabled={scanning || !!cleaning}
                         onClick={() => setConfirming(f)}
                       >
                         {dt(cleaning === f.path ? "Cleaning…" : "Clean")}

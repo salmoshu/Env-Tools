@@ -1024,9 +1024,7 @@ mod tests {
         std::fs::write(&default_src, r#"{"account":"default"}"#).unwrap();
         std::fs::write(&named_src, r#"{"account":"work"}"#).unwrap();
         let saved_home = std::env::var_os("HOME");
-        let saved_profile = std::env::var_os("USERPROFILE");
         std::env::set_var("HOME", &local);
-        std::env::set_var("USERPROFILE", &local);
 
         sync_codex_credentials_to_wsl(&wsl, "default").unwrap();
         let wsl_default = wsl.join(".codex").join("auth.json");
@@ -1047,10 +1045,6 @@ mod tests {
         match saved_home {
             Some(value) => std::env::set_var("HOME", value),
             None => std::env::remove_var("HOME"),
-        }
-        match saved_profile {
-            Some(value) => std::env::set_var("USERPROFILE", value),
-            None => std::env::remove_var("USERPROFILE"),
         }
         let _ = std::fs::remove_dir_all(&root);
     }

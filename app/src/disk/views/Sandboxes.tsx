@@ -183,13 +183,29 @@ export default function Sandboxes({ onRecovered }: { onRecovered: (bytes: number
       return next;
     });
 
-  const chosen = [...selected].map((p) => index.get(p)).filter((x): x is { pkg: SbPackage; entry: SbEntry } => !!x && x.entry.removable);
+  const busy = progress != null || scanning;
+  const cleanable = (p: SbPackage) => flatten(p.entries).some((e) => e.removable && e.reclaimable_bytes > 0);
+  const leftCount = packages.filter((p) => p.state === "orphaned").length;
+  const cleanCount = packages.filter(cleanable).length;
+  const tinyCount = packages.filter((p) => p.size_bytes < TINY).length;
+  const visible = packages.filter((p) => {
+    if (!showTiny && p.size_bytes < TINY) return false;
+    if (filter === "left") return p.state === "orphaned";
+    if (filter === "clean") return cleanable(p);
+    return true;
+  });
+  const visiblePackages = new Set(visible);
+  const chosen = [...selected].map((p) => index.get(p)).filter((x): x is { pkg: SbPackage; entry: SbEntry } =>
+    !!x && visiblePackages.has(x.pkg) && x.entry.removable
+  );
   const chosenBytes = chosen.reduce((a, c) => a + c.entry.reclaimable_bytes, 0);
   const chosenCareful = chosen.some((c) => c.entry.safety !== "safe");
 
   const removeSelected = async () => {
+    if (busy || !chosen.length) return;
     setConfirming(false);
     setOutcome(null);
+    setError(null);
     setStopping(false);
     const token = `sb-rm:${Math.random()}`;
     removeToken.current = token;
@@ -202,8 +218,7 @@ export default function Sandboxes({ onRecovered }: { onRecovered: (bytes: number
       setOutcome(result);
       onRecovered(result.freed_bytes);
       await scan();
-      // After the rescan, which clears the error line.
-      if (result.errors.length) setError(result.errors.join("; "));
+      if (result.errors.length) setError((e) => [...result.errors, e].filter(Boolean).join("; "));
     } catch (e) {
       setError(String(e));
     } finally {
@@ -212,18 +227,6 @@ export default function Sandboxes({ onRecovered }: { onRecovered: (bytes: number
       setStopping(false);
     }
   };
-
-  const busy = progress != null || scanning;
-  const cleanable = (p: SbPackage) => flatten(p.entries).some((e) => e.removable && e.reclaimable_bytes > 0);
-  const leftCount = packages.filter((p) => p.state === "orphaned").length;
-  const cleanCount = packages.filter(cleanable).length;
-  const tinyCount = packages.filter((p) => p.size_bytes < TINY).length;
-  const visible = packages.filter((p) => {
-    if (!showTiny && p.size_bytes < TINY) return false;
-    if (filter === "left") return p.state === "orphaned";
-    if (filter === "clean") return cleanable(p);
-    return true;
-  });
 
   const label = (entry: SbEntry, pkg: SbPackage) =>
     `${pkg.name} · ${entry.rel}${entry.mode === "contents" ? " (what is inside)" : ""}`;
@@ -342,7 +345,7 @@ export default function Sandboxes({ onRecovered }: { onRecovered: (bytes: number
               : dt("The private containers that sandboxed Mac apps keep in ~/Library/Containers and Group Containers.")}
           </p>
         </div>
-        <button className="btn" onClick={scan} disabled={busy}>
+        <button className="btn" onClick={scan} disabled={busy || confirming}>
           {scanning ? dt("Scanning…") : dt("Rescan")}
         </button>
       </div>

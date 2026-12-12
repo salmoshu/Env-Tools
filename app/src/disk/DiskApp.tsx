@@ -1,4 +1,6 @@
-import { type ReactNode, useEffect, useState } from "react";
+import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
+import SectionSidebar from "../components/SectionSidebar";
+import { diskNavigation, filterTools } from "./navigation";
 import Overview from "./views/Overview";
 import DevClean from "./views/DevClean";
 import DeepClean from "./views/DeepClean";
@@ -23,46 +25,9 @@ import GadgetSettings from "./components/GadgetSettings";
 import { formatBytes, isWindows } from "./format";
 import { dt, useLang } from "./i18n";
 
-type View =
-  | "overview" | "dev" | "models" | "python" | "projects" | "worktrees" | "ai"
-  | "deep" | "dupes" | "sandboxes" | "system" | "junk" | "desktop" | "browsers"
-  | "bin" | "uninstall" | "speed" | "startup" | "health" | "history" | "about";
-
-type NavItem = { id: View; label: string; icon: string; sub: string };
-
-const NAV: { group: string; items: NavItem[] }[] = [
-  { group: "", items: [{ id: "overview", label: "Overview", icon: "◎", sub: "Drives, savings, forecast" }] },
-  { group: "Developer", items: [
-    { id: "dev", label: "Dev clean", icon: "⌘", sub: "ML and dev caches" },
-    { id: "models", label: "ML models", icon: "◈", sub: "Per-model, used or not" },
-    { id: "python", label: "Python", icon: "◐", sub: "Envs and duplicates" },
-    { id: "projects", label: "Build folders", icon: "▥", sub: "node_modules, target, venvs" },
-    { id: "worktrees", label: "Git worktrees", icon: "⑂", sub: "Merged spare checkouts" },
-    { id: "ai", label: "AI tools", icon: "✦", sub: "Agent caches and history" },
-  ] },
-  { group: "Disk", items: [
-    { id: "deep", label: "Deep clean", icon: "◉", sub: "Full-disk analysis" },
-    { id: "dupes", label: "Duplicates", icon: "⧉", sub: "Same file or model twice" },
-    { id: "sandboxes", label: "App sandboxes", icon: "▣", sub: isWindows ? "Hidden Store-app data" : "Containers of removed apps" },
-    { id: "system", label: "System space", icon: "▦", sub: isWindows ? "Hibernation, restore points, Docker" : "Snapshots, sleep image, Docker" },
-    { id: "junk", label: "Junk files", icon: "▤", sub: "Installers, backups, logs" },
-    { id: "desktop", label: "Desktop", icon: "▢", sub: "Screenshots and clutter" },
-    { id: "browsers", label: "Browsers", icon: "◍", sub: "Web caches" },
-  ] },
-  { group: "Manage", items: [
-    { id: "bin", label: isWindows ? "Recycle Bin" : "Trash", icon: "♻", sub: "Restore or empty" },
-    { id: "uninstall", label: "Uninstaller", icon: "✕", sub: "Apps and leftovers" },
-    { id: "speed", label: "Speed", icon: "↯", sub: "Live load, task killer" },
-    { id: "startup", label: "Startup apps", icon: "⏻", sub: "What starts at sign-in" },
-  ] },
-  { group: "Insight", items: [
-    { id: "health", label: "Drive health", icon: "♥", sub: "Capacity and SMART" },
-    { id: "history", label: "Space history", icon: "◔", sub: "What grew, forecast, alerts" },
-    { id: "about", label: "Settings", icon: "◈", sub: "Floating gadget" },
-  ] },
-];
-
-const KEPT: View[] = ["worktrees", "projects", "system", "dupes", "sandboxes", "ai", "speed"];
+const { main, groups, tools } = diskNavigation(isWindows);
+const NAV = [{ group: "", items: main }];
+const KEPT = ["worktrees", "projects", "system", "dupes", "sandboxes", "ai", "speed", "junk"];
 
 function About() {
   useLang();
@@ -77,57 +42,105 @@ function About() {
 
 export default function DiskApp() {
   useLang();
-  const [view, setView] = useState<View>("overview");
-  const [recovered, setRecovered] = useState(0);
-  const [opened, setOpened] = useState<Set<View>>(() => new Set());
+  const [view, setView] = useState("overview");
+  const [query, setQuery] = useState("");
+  const scroll = useRef<HTMLDivElement>(null);
+  const returnTo = useRef<string | null>(null);
+  const inTool = tools.has(view);
+  const matches = view === "more" ? filterTools(groups, query, dt) : [];
+  const [moved, setMoved] = useState(0);
+  const [released, setReleased] = useState(0);
+  const [opened, setOpened] = useState<Set<string>>(() => new Set());
+
+  const navigate = (next: string) => {
+    if (!tools.has(next) && !main.some(item => item.id === next)) return;
+    if (view !== "more" || next === "more") setQuery("");
+    setView(next);
+  };
+
+  useLayoutEffect(() => {
+    const container = scroll.current;
+    if (!container) return;
+    container.scrollTop = 0;
+    if (view === "more" && returnTo.current) {
+      container.querySelector<HTMLButtonElement>(`[data-view="${returnTo.current}"]`)?.focus();
+      returnTo.current = null;
+    }
+  }, [view]);
 
   useEffect(() => {
     if (KEPT.includes(view)) setOpened(current => current.has(view) ? current : new Set(current).add(view));
   }, [view]);
 
-  const kept = (id: View, element: ReactNode) => (opened.has(id) || view === id) && (
+  const kept = (id: string, element: ReactNode) => (opened.has(id) || view === id) && (
     <div style={{ display: view === id ? undefined : "none" }}>{element}</div>
   );
-  const addRecovered = (bytes: number) => setRecovered(current => current + bytes);
+  const addMoved = (bytes: number) => setMoved(current => current + bytes);
+  const addReleased = (bytes: number) => setReleased(current => current + bytes);
 
-  return <div className="jharu-root shell">
-    <aside className="sidebar">
-      <nav className="nav">
-        {NAV.map(group => <div key={group.group} className="nav-group">
-          {group.group && <span className="nav-group-title">{dt(group.group)}</span>}
-          {group.items.map(item => <button key={item.id} className={`nav-item ${view === item.id ? "is-active" : ""}`} onClick={() => setView(item.id)}>
-            <span className="nav-icon">{item.icon}</span>
-            <span className="nav-text"><span className="nav-label">{dt(item.label)}</span><span className="nav-sub">{dt(item.sub)}</span></span>
-          </button>)}
-        </div>)}
-      </nav>
-      <div className="sidebar-foot">
-        {recovered > 0 && <div className="recovered-tile"><span className="metric-label">{dt("Recovered this session")}</span><span className="recovered-value">{formatBytes(recovered)}</span></div>}
-        <p className="footnote left">{dt("Everything goes to the Recycle Bin or Trash unless an action explicitly says otherwise.")}</p>
+  return <div className="disk-shell">
+    <SectionSidebar label={dt("Disk")} groups={NAV} view={inTool ? "more" : view} onSelect={navigate} translate={dt}>
+      <div className="disk-sidebar-foot">
+        {moved > 0 && <div className="disk-recovered">{dt("Moved to Trash this session")}<strong>{formatBytes(moved)}</strong></div>}
+        {released > 0 && <div className="disk-recovered">{dt("Recovered this session")}<strong>{formatBytes(released)}</strong></div>}
+        <p>{dt("Files go to the {bin} unless stated otherwise.", { bin: dt(isWindows ? "Recycle Bin" : "Trash") })}</p>
       </div>
-    </aside>
-    <div className="main-col">
-      <div className="content-scroll"><main className="content">
-        {view === "overview" && <Overview onNavigate={next => setView(next as View)} />}
-        {view === "dev" && <DevClean onRecovered={addRecovered} />}
-        {view === "models" && <Models onRecovered={addRecovered} />}
-        {view === "python" && <Python onRecovered={addRecovered} />}
-        {kept("projects", <Projects onRecovered={addRecovered} />)}
-        {kept("worktrees", <Worktrees onRecovered={addRecovered} />)}
-        {kept("ai", <AiTools onRecovered={addRecovered} onOpen={next => setView(next as View)} />)}
-        {view === "deep" && <DeepClean onRecovered={addRecovered} />}
-        {kept("dupes", <Duplicates onRecovered={addRecovered} />)}
-        {kept("sandboxes", <Sandboxes onRecovered={addRecovered} />)}
-        {kept("system", <SystemSpace onRecovered={addRecovered} />)}
-        {view === "junk" && <Junk onRecovered={addRecovered} />}
-        {view === "desktop" && <Desktop onRecovered={addRecovered} />}
-        {view === "browsers" && <Browsers onRecovered={addRecovered} />}
-        {view === "bin" && <RecycleBin onRecovered={addRecovered} />}
-        {view === "uninstall" && <Uninstaller onRecovered={addRecovered} />}
+    </SectionSidebar>
+    <div className="jharu-root disk-content">
+      <div className="content-scroll" ref={scroll}><main className="content">
+        {inTool && <button className="disk-tool-back" onClick={() => {
+          returnTo.current = view;
+          setView("more");
+        }}>
+          <span aria-hidden="true">←</span> {dt("More tools")}
+        </button>}
+        {view === "more" && <div className="disk-toolbox">
+          <div className="view-head">
+            <h2 className="view-title">{dt("More tools")}</h2>
+            <input type="search" aria-label={dt("Search tools")} placeholder={dt("Search tools")}
+              value={query} onChange={e => setQuery(e.target.value)} />
+          </div>
+          {matches.map(({ group, items }) => (
+            <section key={group}>
+              <h3>{dt(group)}</h3>
+              <div className="disk-tool-grid">
+                {items.map(item => (
+                  <button className="disk-tool" key={item.id} data-view={item.id} onClick={() => navigate(item.id)}>
+                    <span className="disk-tool-icon" aria-hidden="true">{item.icon}</span>
+                    <span>
+                      <strong>{dt(item.label)}</strong>
+                      <small>{dt(item.sub)}</small>
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </section>
+          ))}
+          {!matches.length && <div className="empty-state">
+            {dt("No matching tools")}
+            <button className="btn-ghost" onClick={() => setQuery("")}>{dt("Clear search")}</button>
+          </div>}
+        </div>}
+        {view === "overview" && <Overview onNavigate={navigate} />}
+        {view === "dev" && <DevClean onRecovered={addMoved} />}
+        {view === "models" && <Models onRecovered={addMoved} />}
+        {view === "python" && <Python onRecovered={addMoved} />}
+        {kept("projects", <Projects onRecovered={addMoved} />)}
+        {kept("worktrees", <Worktrees onRecovered={addMoved} />)}
+        {kept("ai", <AiTools onRecovered={addMoved} onOpen={navigate} />)}
+        {view === "deep" && <DeepClean onRecovered={addMoved} />}
+        {kept("dupes", <Duplicates onRecovered={addMoved} />)}
+        {kept("sandboxes", <Sandboxes onRecovered={addMoved} />)}
+        {kept("system", <SystemSpace onRecovered={addReleased} />)}
+        {kept("junk", <Junk onRecovered={addMoved} />)}
+        {view === "desktop" && <Desktop onRecovered={addMoved} />}
+        {view === "browsers" && <Browsers onRecovered={addMoved} />}
+        {view === "bin" && <RecycleBin onRecovered={addReleased} />}
+        {view === "uninstall" && <Uninstaller onRecovered={addMoved} />}
         {kept("speed", <Speed />)}
         {view === "startup" && <Startup />}
         {view === "health" && <DriveHealth />}
-        {view === "history" && <History onRecovered={addRecovered} />}
+        {view === "history" && <History onRecovered={addMoved} />}
         {view === "about" && <About />}
       </main></div>
     </div>

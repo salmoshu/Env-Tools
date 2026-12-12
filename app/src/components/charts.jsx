@@ -129,6 +129,12 @@ export const MODEL_PALETTE = [
   "var(--pie-5)", "var(--pie-6)", "var(--pie-7)", "var(--pie-8)",
 ];
 
+// Cross-year labels need enough room for the full date.
+function tickSpacing(labels, width) {
+  const min = labels.some((label) => label.length > 7) ? 78 : 54;
+  return Math.max(1, Math.ceil(labels.length / Math.max(1, Math.floor(width / min))));
+}
+
 function buildStackedBars(container, labels, series, columnTip) {
   container.textContent = "";
   const width = Math.max(container.clientWidth || 0, 240);
@@ -156,8 +162,8 @@ function buildStackedBars(container, labels, series, columnTip) {
   }
 
   const slot = innerW / labels.length;
-  const barWidth = Math.max(2, Math.min(30, slot * 0.62));
-  const labelStep = Math.max(1, Math.ceil(labels.length / Math.max(1, Math.floor(innerW / 54))));
+  const barWidth = Math.min(slot, Math.max(2, Math.min(30, slot * 0.62)));
+  const labelStep = tickSpacing(labels, innerW);
   labels.forEach((label, i) => {
     const x = margin.left + slot * i + (slot - barWidth) / 2;
     let acc = 0;
@@ -285,8 +291,8 @@ function buildGroupedBars(container, labels, series, columnTips, maxVal, refLine
   const slot = innerW / Math.max(1, labels.length);
   const groupWidth = Math.min(slot * 0.72, 48);
   const n = Math.max(1, series.length);
-  const barWidth = Math.max(2, groupWidth / n - 2);
-  const labelStep = Math.max(1, Math.ceil(labels.length / Math.max(1, Math.floor(innerW / 54))));
+  const barWidth = Math.min(groupWidth / n, Math.max(2, groupWidth / n - 2));
+  const labelStep = tickSpacing(labels, innerW);
   labels.forEach((label, i) => {
     const groupX = margin.left + slot * i + (slot - groupWidth) / 2;
     series.forEach((item, k) => {
@@ -452,7 +458,10 @@ function buildLineChart(container, labels, values) {
       "stroke-width": 2, "stroke-linejoin": "round",
     }, svg);
 
-    const labelStep = Math.max(1, Math.ceil(labels.length / Math.max(1, Math.floor(innerW / 54))));
+    if (points.length === 1) {
+      svgEl("circle", { cx: first[0], cy: first[1], r: 3.5, fill: "var(--accent)" }, svg);
+    }
+    const labelStep = tickSpacing(labels, innerW);
     labels.forEach((label, i) => {
       const hit = svgEl("rect", {
         x: margin.left + step * i, y: margin.top, width: step, height: innerH,
@@ -529,7 +538,7 @@ function buildValueLineChart(container, labels, values, valueLabel, toolTips) {
       svgEl("circle", { cx: x, cy: y, r: 2.2, fill: "var(--accent)" }, svg);
     }
 
-    const labelStep = Math.max(1, Math.ceil(labels.length / Math.max(1, Math.floor(innerW / 54))));
+    const labelStep = tickSpacing(labels, innerW);
     labels.forEach((label, i) => {
       const hit = svgEl("rect", {
         x: margin.left + step * i, y: margin.top, width: step, height: innerH,
@@ -589,8 +598,11 @@ export function CalendarHeatmap({ calendar }) {
     if (!container || !calendar) return;
     container.textContent = "";
     const byDate = new Map(calendar.days.map(([date, total, requests]) => [date, [total, requests]]));
-    const start = new Date(`${calendar.range[0]}T00:00:00`);
-    const end = new Date(`${calendar.range[1]}T00:00:00`);
+    // Always use a full calendar grid. A one-day selection should still be
+    // recognizable in the year, without stretching one cell across the card.
+    const [from, to] = calendar.range;
+    const start = new Date(from.slice(0, 4) + "-01-01T00:00:00");
+    const end = new Date(to.slice(0, 4) + "-12-31T00:00:00");
     if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) return;
     // 对齐到周日开头 / 周六结尾
     const first = new Date(start);
@@ -611,7 +623,8 @@ export function CalendarHeatmap({ calendar }) {
     const monthLabels = new Array(weeks).fill("");
     let lastLabeledMonth = -1;
     for (let week = 0; week < weeks; week++) {
-      const sunday = new Date(first.getTime() + week * 7 * 86400000);
+      const sunday = new Date(first);
+      sunday.setDate(first.getDate() + week * 7);
       // 该周周日进入新月份时标月份名（同月不重复标注）
       if (sunday.getDate() <= 7 && sunday.getMonth() !== lastLabeledMonth) {
         monthLabels[week] = monthNames[sunday.getMonth()];
@@ -645,11 +658,18 @@ export function CalendarHeatmap({ calendar }) {
     const now = new Date();
     const todayKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
     for (let index = 0; index < totalDays; index++) {
-      const day = new Date(first.getTime() + index * 86400000);
+      const day = new Date(first);
+      day.setDate(first.getDate() + index);
       const key = `${day.getFullYear()}-${String(day.getMonth() + 1).padStart(2, "0")}-${String(day.getDate()).padStart(2, "0")}`;
       const entry = byDate.get(key);
       const cell = document.createElement("div");
       cell.className = "cal-cell";
+      if (key < from || key > to) {
+        cell.classList.add("outside");
+        cells.appendChild(cell);
+        continue;
+      }
+      if (key === to) cell.classList.add("range-end");
       if (entry && entry[0] > 0) {
         const level = Math.min(4, Math.ceil((entry[0] / maxVal) * 4));
         cell.classList.add(`l${level}`);
@@ -689,7 +709,10 @@ export function CalendarHeatmap({ calendar }) {
     if (prevRangeKey.current !== rangeKey) {
       prevRangeKey.current = rangeKey;
       requestAnimationFrame(() => {
-        container.scrollLeft = container.scrollWidth;
+        const last = cells.querySelector(".range-end");
+        if (!last || !container.isConnected) return;
+        const delta = last.getBoundingClientRect().right - container.getBoundingClientRect().right;
+        container.scrollLeft += delta + 12;
       });
     }
     return () => {

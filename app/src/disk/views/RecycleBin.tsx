@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "../adapter";
 import { listen, type UnlistenFn } from "../adapter";
 import { formatBytes, isWindows } from "../format";
 import type { Reason, Safety } from "../types";
 import { dt } from "../i18n";
+import { useDiskScan } from "./useDiskScan";
 
 const BIN = isWindows ? "Recycle Bin" : "Trash";
 /// Rows drawn at once; a bin can hold tens of thousands of items.
@@ -121,8 +122,6 @@ export default function RecycleBin({ onRecovered }: { onRecovered: (bytes: numbe
   const [tab, setTab] = useState<Tab>("bin");
   const [report, setReport] = useState<BinReport | null>(null);
   const [log, setLog] = useState<LogReport | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState<Filter>("all");
   const [days, setDays] = useState(30);
   const [shown, setShown] = useState(PAGE);
@@ -132,24 +131,15 @@ export default function RecycleBin({ onRecovered }: { onRecovered: (bytes: numbe
   const [restored, setRestored] = useState<RestoreOutcome | null>(null);
   const activeToken = useRef<string | null>(null);
 
-  const busy = progress != null;
-
-  const refresh = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const [r, l] = await Promise.all([
-        invoke<BinReport>("bin_list"),
-        invoke<LogReport>("bin_log"),
-      ]);
-      setReport(r);
-      setLog(l);
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+  const { scanning: loading, error, setError, scan: refresh, refreshAfter } = useDiskScan(async () => {
+    const [r, l] = await Promise.all([
+      invoke<BinReport>("bin_list"),
+      invoke<LogReport>("bin_log"),
+    ]);
+    setReport(r);
+    setLog(l);
+  });
+  const busy = loading || progress != null;
 
   useEffect(() => {
     refresh();
@@ -159,9 +149,11 @@ export default function RecycleBin({ onRecovered }: { onRecovered: (bytes: numbe
       setProgress(event.payload);
     }).then((u) => (unlisten = u));
     return () => unlisten?.();
-  }, [refresh]);
+  }, []);
 
-  const days0 = Number.isFinite(days) && days >= 0 ? Math.floor(days) : 0;
+  // Never reinterpret a blank, negative or fractional input as "delete everything".
+  const validDays = Number.isInteger(days) && days >= 0 && days <= 3650;
+  const days0 = validDays ? days : Infinity;
 
   const counts = useMemo(() => {
     const items = report?.items ?? [];
@@ -180,12 +172,13 @@ export default function RecycleBin({ onRecovered }: { onRecovered: (bytes: numbe
   }, [report, filter]);
 
   const choose = (scope: Scope) => {
-    if (!report) return;
-    setPlan({ scope, days: days0, items: report.items.filter((i) => inScope(i, scope, days0)) });
+    if (busy || !report || (scope !== "all" && !validDays)) return;
+    setPlan({ scope, days: scope === "all" ? 0 : days, items: report.items.filter((i) => inScope(i, scope, days0)) });
   };
 
   const purge = async () => {
-    if (!plan) return;
+    if (busy || !plan?.items.length) return;
+    setError(null);
     const { scope, days: planDays, items } = plan;
     setPlan(null);
     setPurged(null);
@@ -201,9 +194,8 @@ export default function RecycleBin({ onRecovered }: { onRecovered: (bytes: numbe
         token,
       });
       setPurged(result);
-      if (result.errors.length) setError(result.errors.join("; "));
       onRecovered(result.freed_bytes);
-      await refresh();
+      await refreshAfter(result.errors);
     } catch (e) {
       setError(String(e));
     } finally {
@@ -217,7 +209,8 @@ export default function RecycleBin({ onRecovered }: { onRecovered: (bytes: numbe
   };
 
   const restore = async (ids: string[]) => {
-    if (ids.length === 0) return;
+    if (busy || ids.length === 0) return;
+    setError(null);
     setPurged(null);
     setRestored(null);
     const token = `bin:${Math.random()}`;
@@ -226,8 +219,7 @@ export default function RecycleBin({ onRecovered }: { onRecovered: (bytes: numbe
     try {
       const result = await invoke<RestoreOutcome>("bin_restore", { ids, token });
       setRestored(result);
-      if (result.errors.length) setError(result.errors.join("; "));
-      await refresh();
+      await refreshAfter(result.errors);
     } catch (e) {
       setError(String(e));
     } finally {
@@ -251,8 +243,9 @@ export default function RecycleBin({ onRecovered }: { onRecovered: (bytes: numbe
   return (
     <>
       {plan && (
-        <div className="modal-backdrop" role="dialog" aria-modal="true" onClick={() => setPlan(null)}>
-          <div className="modal" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label={planTitle(plan)}
+          onClick={() => setPlan(null)} onKeyDown={e => { if (e.key === "Escape") setPlan(null); }}>
+          <div className="modal confirm-clean" onClick={(e) => e.stopPropagation()}>
             <h3 className="modal-title">{planTitle(plan)}</h3>
             <p className="modal-warn">{dt("This deletes them permanently. It cannot be undone: once they leave the")}{dt(" ")}{dt(BIN)}{dt(" ")}{dt("they cannot be restored, by Env-Tools or by anything else.")}</p>
             <p className="modal-body">
@@ -262,12 +255,9 @@ export default function RecycleBin({ onRecovered }: { onRecovered: (bytes: numbe
                   ? dt("This includes files you deleted yourself, not only what Env-Tools moved here.")
                   : dt("Everything included was moved here by Env-Tools.")}{dt(" ")}{dt(" ")}{dt("Each item is checked again just before it goes; anything that changed is skipped.")}</p>
             <div className="modal-items">
-              {plan.items.slice(0, 4).map((i) => (
+              {plan.items.map((i) => (
                 <code key={i.id} className="modal-item">{i.original_path ?? i.name}</code>
               ))}
-              {plan.items.length > 4 && (
-                <span className="modal-more">{dt("and")}{dt(" ")}{(plan.items.length - 4).toLocaleString()}{dt(" ")}{dt("more")}</span>
-              )}
             </div>
             <div className="modal-total">
               <span>
@@ -275,8 +265,8 @@ export default function RecycleBin({ onRecovered }: { onRecovered: (bytes: numbe
               <strong>{formatBytes(plan.items.reduce((a, i) => a + i.size_bytes, 0))}</strong>
             </div>
             <div className="modal-actions">
-              <button className="btn" onClick={() => setPlan(null)}>{dt("No, keep them")}</button>
-              <button className="btn-danger" onClick={purge} disabled={plan.items.length === 0}>{dt("Delete permanently")}</button>
+              <button className="btn" autoFocus onClick={() => setPlan(null)}>{dt("No, keep them")}</button>
+              <button className="btn-danger" onClick={purge} disabled={busy || plan.items.length === 0}>{dt("Delete permanently")}</button>
             </div>
           </div>
         </div>
@@ -287,7 +277,7 @@ export default function RecycleBin({ onRecovered }: { onRecovered: (bytes: numbe
           <h2 className="view-title">{dt(BIN)}</h2>
           <p className="view-sub">{dt("What is waiting in the {bin}, and everything Env-Tools has moved there — put it back or empty it for real", { bin: dt(BIN) })}</p>
         </div>
-        <button className="btn" onClick={refresh} disabled={loading || busy}>
+        <button className="btn" onClick={refresh} disabled={busy || plan != null}>
           {loading ? dt("Reading…") : dt("Rescan")}
         </button>
       </div>
@@ -418,24 +408,25 @@ export default function RecycleBin({ onRecovered }: { onRecovered: (bytes: numbe
                       type="number"
                       min={0}
                       max={3650}
-                      value={Number.isFinite(days) ? days : 0}
-                      onChange={(e) => setDays(parseInt(e.target.value, 10))}
+                      value={Number.isFinite(days) ? days : ""}
+                      aria-invalid={!validDays}
+                      onChange={(e) => setDays(e.target.valueAsNumber)}
                       disabled={busy}
                     />{dt(" ")}{dt("days")}</label>
                 </div>
                 <div className="bin-empty-actions">
                   <button
                     className="btn-clean"
-                    disabled={busy || counts.jharuOlder.n === 0}
+                    disabled={busy || !validDays || counts.jharuOlder.n === 0}
                     onClick={() => choose("jharu_older")}
-                  >{dt("Env-Tools's items older than")}{dt(" ")}{days0}{dt(" ")}{dt("days ·")}{dt(" ")}{counts.jharuOlder.n.toLocaleString()} ·{dt(" ")}
+                  >{dt("Env-Tools's items older than")}{dt(" ")}{validDays ? days : "—"}{dt(" ")}{dt("days ·")}{dt(" ")}{counts.jharuOlder.n.toLocaleString()} ·{dt(" ")}
                     {formatBytes(counts.jharuOlder.bytes)}
                   </button>
                   <button
                     className="btn-clean"
-                    disabled={busy || counts.older.n === 0}
+                    disabled={busy || !validDays || counts.older.n === 0}
                     onClick={() => choose("older")}
-                  >{dt("Everything older than")}{dt(" ")}{days0}{dt(" ")}{dt("days ·")}{dt(" ")}{counts.older.n.toLocaleString()} ·{dt(" ")}
+                  >{dt("Everything older than")}{dt(" ")}{validDays ? days : "—"}{dt(" ")}{dt("days ·")}{dt(" ")}{counts.older.n.toLocaleString()} ·{dt(" ")}
                     {formatBytes(counts.older.bytes)}
                   </button>
                   <button

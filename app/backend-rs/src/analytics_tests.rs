@@ -562,6 +562,103 @@ fn scan_cache_roundtrip_survives_restart() {
 }
 
 #[test]
+fn quota_scans_do_not_index_twice_and_recent_cache_can_seed_history() {
+    use crate::analytics::Period;
+    let dir = tempfile_dir();
+    let home = dir.join(".kimi-code");
+    let wire = home.join("sessions/session_recent/wire.jsonl");
+    let cache = dir.join("scan-cache-local.json");
+    let homes = std::slice::from_ref(&home);
+    let now = chrono::Local.with_ymd_and_hms(2026, 12, 1, 12, 0, 0).unwrap();
+    let period = Period { start: None, end: now.date_naive() };
+    let row = kimi_line(now.timestamp(), "kimi", 10, 20, 30, 40);
+    write_file(&wire, std::slice::from_ref(&row));
+    let mut quota = AnalyticsState::default();
+    quota.hydrate_quota_once(&cache);
+    quota.scan(homes, &[], &[], now.timestamp());
+    quota.save_cache(&cache);
+    assert!(!cache.with_extension("daily.json").exists());
+
+    let mut state = AnalyticsState::default();
+    state.hydrate_once(&cache);
+    append_lines(&wire, &[row]);
+    state.scan(homes, &[], &[], now.timestamp());
+    let report = state.history_report(period, None, "all", now, "monday");
+    assert_eq!(report["daily"][0]["total"], 200);
+    assert_eq!(report["daily"][0]["requests"], 2);
+    // An unfinished rewrite cannot silently erase the old index.
+    std::fs::write(&wire, "{").unwrap();
+    state.scan(homes, &[], &[], now.timestamp());
+    assert_eq!(state.history_report(period, None, "all", now, "monday")["daily"][0]["total"], 200);
+    write_file(&wire, &[kimi_line(now.timestamp(), "kimi", 30, 0, 0, 0)]);
+    state.scan(homes, &[], &[], now.timestamp());
+    assert_eq!(state.history_report(period, None, "all", now, "monday")["daily"][0]["total"], 30);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn history_backfills_before_pruning_and_survives_restart_append_and_removed_logs() {
+    use crate::analytics::{Page, Period};
+    let dir = tempfile_dir();
+    let home = dir.join(".kimi-code");
+    let wire = home.join("sessions/session_a/wire.jsonl");
+    let cache = dir.join("scan-cache-aggregate.json");
+    let old = chrono::Local.with_ymd_and_hms(2024, 2, 29, 12, 0, 0).unwrap();
+    let now = chrono::Local.with_ymd_and_hms(2026, 3, 1, 15, 0, 0).unwrap();
+    let homes = std::slice::from_ref(&home);
+    let all = Period { start: None, end: now.date_naive() };
+    let leap = Period { start: Some(old.date_naive()), end: old.date_naive() };
+    let mut engine = AnalyticsState::default();
+    write_file(&wire, &[
+        kimi_line(old.timestamp(), "early", 40, 5, 0, 0),
+        kimi_line(now.timestamp(), "new", 50, 20, 50, 0),
+    ]);
+    engine.scan(homes, &[], &[], now.timestamp());
+    assert_eq!(engine.files.values().next().unwrap().records.len(), 1);
+    engine.save_cache(&cache);
+    // Simulate an older installation that has only the bounded v5 cache.
+    std::fs::remove_file(cache.with_extension("daily.json")).unwrap();
+    let mut migrated = AnalyticsState::default();
+    migrated.hydrate_once(&cache);
+    migrated.scan(homes, &[], &[], now.timestamp());
+    let report = migrated.history_report(all, None, "all", now, "monday");
+    assert_eq!(report["date_range"], serde_json::json!(["2024-02-29", "2026-03-01"]));
+    assert_eq!(report["days"], 732);
+    assert_eq!(report["daily"][0]["total"], 45);
+    assert_eq!(report["daily"][731]["total"], 120);
+    assert_eq!(report["project_rank"][0]["total"], 165);
+    let custom = migrated.history_report(leap, None, "kimi", now, "monday");
+    assert_eq!(custom["days"], 1);
+    assert_eq!(custom["models"], serde_json::json!(["early"]));
+    assert_eq!(custom["kpi"]["today_total"], 120);
+    assert_eq!(custom["today_cache_rate"], 0.5);
+    assert_eq!(custom["calendar"]["days"], serde_json::json!([["2024-02-29",45,1]]));
+    migrated.save_cache(&cache);
+    append_lines(&wire, &[kimi_line(now.timestamp(), "new", 3, 2, 0, 0)]);
+    let mut warm = AnalyticsState::default();
+    warm.hydrate_once(&cache);
+    warm.scan(homes, &[], &[], now.timestamp());
+    warm.save_cache(&cache);
+    std::fs::remove_file(&wire).unwrap();
+    let mut recovered = AnalyticsState::default();
+    recovered.hydrate_once(&cache);
+    recovered.scan(homes, &[], &[], now.timestamp());
+    let query = Page::parse(&[("page".into(), "1".into())].into()).unwrap();
+    let page = recovered.history_report(all, Some(&query), "all", now, "monday");
+    assert_eq!(page["session_count"], 1);
+    assert_eq!(page["session_total"], 170);
+    assert_eq!(page["sessions"][0]["requests"], 3);
+    assert_eq!(page["sessions"][0]["models"], serde_json::json!(["early","new"]));
+    let other = recovered.history_report(all, Some(&query), "codex", now, "monday");
+    assert_eq!(other["session_count"], 0);
+    // A replaced log supersedes its previous contents, it is not counted twice.
+    write_file(&wire, &[kimi_line(now.timestamp(), "new", 20, 10, 0, 0)]);
+    recovered.scan(homes, &[], &[], now.timestamp());
+    assert_eq!(recovered.history_report(all, Some(&query), "all", now, "monday")["session_total"], 30);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn rate_card_prefers_main_agent_over_subagent() {
     let dir = tempfile_dir();
     let home = dir.join("home");

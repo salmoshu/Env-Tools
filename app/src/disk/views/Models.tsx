@@ -4,6 +4,7 @@ import { formatBytes } from "../format";
 import ConfirmClean from "../components/ConfirmClean";
 import type { CleanOutcome, ModelEntry, ModelReport } from "../types";
 import { dt, useLang } from "../i18n";
+import { useDiskScan } from "./useDiskScan";
 
 type Filter = "all" | "unused";
 
@@ -18,25 +19,16 @@ function ageLabel(days: number | null): string {
 export default function Models({ onRecovered }: { onRecovered: (bytes: number) => void }) {
   useLang();
   const [report, setReport] = useState<ModelReport | null>(null);
-  const [scanning, setScanning] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState<Filter>("all");
-  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [selected, setSelected] = useState<Set<ModelEntry>>(new Set());
   const [confirming, setConfirming] = useState(false);
   const [working, setWorking] = useState(false);
 
-  const scan = async () => {
-    setScanning(true);
-    setError(null);
+  const { scanning, error, setError, scan, refreshAfter } = useDiskScan(async () => {
     setSelected(new Set());
-    try {
-      setReport(await invoke<ModelReport>("model_scan"));
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setScanning(false);
-    }
-  };
+    setReport(await invoke<ModelReport>("model_scan"));
+  });
+  const busy = scanning || working;
 
   useEffect(() => {
     scan();
@@ -44,38 +36,38 @@ export default function Models({ onRecovered }: { onRecovered: (bytes: number) =
 
   const visible = useMemo(() => {
     if (!report) return [];
-    return filter === "unused"
+    return filter === "unused" && report.usage_tracking_reliable
       ? report.models.filter((m) => !m.used_since_download)
       : report.models;
   }, [report, filter]);
 
-  const toggle = (name: string) => {
+  const toggle = (model: ModelEntry) => {
     setSelected((prev) => {
       const next = new Set(prev);
-      if (next.has(name)) next.delete(name);
-      else next.add(name);
+      if (next.has(model)) next.delete(model);
+      else next.add(model);
       return next;
     });
   };
 
   const selectAllUnused = () => {
-    if (!report) return;
-    setSelected(new Set(report.models.filter((m) => !m.used_since_download).map((m) => m.name)));
+    if (!report?.usage_tracking_reliable) return;
+    setSelected(new Set(visible.filter((m) => !m.used_since_download)));
   };
 
-  const selectedModels: ModelEntry[] =
-    report?.models.filter((m) => selected.has(m.name)) ?? [];
+  const selectedModels = visible.filter((m) => selected.has(m));
   const selectedBytes = selectedModels.reduce((a, m) => a + m.exclusive_bytes, 0);
 
   const removeSelected = async () => {
+    if (busy || !selectedModels.length) return;
     setWorking(true);
+    setError(null);
     setConfirming(false);
     try {
       const paths = selectedModels.flatMap((m) => m.paths);
       const outcome = await invoke<CleanOutcome>("clean_paths", { paths, source: "ML models" });
-      if (outcome.errors.length) setError(outcome.errors.join("; "));
       onRecovered(outcome.freed_bytes);
-      await scan();
+      await refreshAfter(outcome.errors);
     } catch (e) {
       setError(String(e));
     } finally {
@@ -90,11 +82,11 @@ export default function Models({ onRecovered }: { onRecovered: (bytes: number) =
           request={{
             kind: "model",
             title: dt(selectedModels.length === 1 ? "Remove {n} model?" : "Remove {n} models?", { n: selectedModels.length }),
-            items: selectedModels.map((m) => m.name),
+            items: selectedModels.map((m) => `${m.provider} · ${m.name}`),
             bytes: selectedBytes,
-            risky: selectedModels.some((m) => m.used_since_download),
+            risky: !report?.usage_tracking_reliable || selectedModels.some((m) => m.used_since_download),
           }}
-          busy={working}
+          busy={busy}
           onConfirm={removeSelected}
           onCancel={() => setConfirming(false)}
         />
@@ -105,7 +97,7 @@ export default function Models({ onRecovered }: { onRecovered: (bytes: number) =
           <h2 className="view-title">{dt("ML models")}</h2>
           <p className="view-sub">{dt("Every downloaded model, one by one — keep what you use, remove what you never loaded")}</p>
         </div>
-        <button className="btn" onClick={scan} disabled={scanning}>
+        <button className="btn" onClick={scan} disabled={busy || confirming}>
           {dt(scanning ? "Scanning…" : "Rescan")}
         </button>
       </div>
@@ -151,25 +143,25 @@ export default function Models({ onRecovered }: { onRecovered: (bytes: number) =
           <div className="filter-row">
             <div className="filter-tabs">
               <button
-                className={`filter-tab ${filter === "all" ? "is-active" : ""}`}
+                className={`filter-tab ${filter === "all" || !report.usage_tracking_reliable ? "is-active" : ""}`}
                 onClick={() => setFilter("all")}
               >
                 {dt("All ({n})", { n: report.models.length })}
               </button>
-              <button
+              {report.usage_tracking_reliable && <button
                 className={`filter-tab ${filter === "unused" ? "is-active" : ""}`}
                 onClick={() => setFilter("unused")}
               >
                 {dt("Never loaded ({n})", { n: report.models.filter((m) => !m.used_since_download).length })}
-              </button>
+              </button>}
             </div>
             <div className="confirm">
               {report.usage_tracking_reliable && (
-                <button className="btn-ghost" onClick={selectAllUnused}>{dt("Select all never-loaded")}</button>
+                <button className="btn-ghost" disabled={busy} onClick={selectAllUnused}>{dt("Select all never-loaded")}</button>
               )}
-              {selected.size > 0 && (
-                <button className="btn-clean" onClick={() => setConfirming(true)}>
-                  {dt("Remove {n} selected ({size})", { n: selected.size, size: formatBytes(selectedBytes) })}
+              {selectedModels.length > 0 && (
+                <button className="btn-clean" disabled={busy} onClick={() => setConfirming(true)}>
+                  {dt("Remove {n} selected ({size})", { n: selectedModels.length, size: formatBytes(selectedBytes) })}
                 </button>
               )}
             </div>
@@ -180,11 +172,12 @@ export default function Models({ onRecovered }: { onRecovered: (bytes: number) =
               <div className="empty-state"><p>{dt("No models in this view.")}</p></div>
             )}
             {visible.map((m) => (
-              <label key={m.name} className="model-row">
+              <label key={`${m.provider}:${m.paths[0]}:${m.name}`} className="model-row">
                 <input
                   type="checkbox"
-                  checked={selected.has(m.name)}
-                  onChange={() => toggle(m.name)}
+                  disabled={busy}
+                  checked={selected.has(m)}
+                  onChange={() => toggle(m)}
                 />
                 <div className="model-main">
                   <div className="finding-title">

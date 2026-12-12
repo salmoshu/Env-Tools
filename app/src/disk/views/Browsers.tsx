@@ -4,39 +4,32 @@ import { formatBytes } from "../format";
 import ConfirmClean from "../components/ConfirmClean";
 import type { BrowserReport, CleanOutcome } from "../types";
 import { dt, useLang } from "../i18n";
+import { useDiskScan } from "./useDiskScan";
 
 export default function Browsers({ onRecovered }: { onRecovered: (bytes: number) => void }) {
   useLang();
   const [reports, setReports] = useState<BrowserReport[] | null>(null);
-  const [scanning, setScanning] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const [confirming, setConfirming] = useState<string | null>(null);
   const [cleaning, setCleaning] = useState<string | null>(null);
 
-  const scan = async () => {
-    setScanning(true);
-    setError(null);
-    try {
-      setReports(await invoke<BrowserReport[]>("browser_scan"));
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setScanning(false);
-    }
-  };
+  const { scanning, error, setError, scan, refreshAfter } = useDiskScan(async () => {
+    setReports(await invoke<BrowserReport[]>("browser_scan"));
+  });
+  const busy = scanning || cleaning != null;
 
   useEffect(() => {
     scan();
   }, []);
 
   const cleanPaths = async (key: string, paths: string[]) => {
+    if (busy || !paths.length) return;
     setCleaning(key);
+    setError(null);
     setConfirming(null);
     try {
       const outcome = await invoke<CleanOutcome>("clean_paths", { paths, source: "Browsers" });
-      if (outcome.errors.length) setError(outcome.errors.join("; "));
       onRecovered(outcome.freed_bytes);
-      await scan();
+      await refreshAfter(outcome.errors);
     } catch (e) {
       setError(String(e));
     } finally {
@@ -54,10 +47,10 @@ export default function Browsers({ onRecovered }: { onRecovered: (bytes: number)
           request={{
             kind: "cache",
             title: dt("Clear {name} cache?", { name: pending.name }),
-            items: pendingSafe.map((i) => i.label),
+            items: pendingSafe.map((i) => i.path),
             bytes: pendingSafe.reduce((a, i) => a + i.size_bytes, 0),
           }}
-          busy={cleaning === pending.name}
+          busy={busy}
           onConfirm={() => cleanPaths(pending.name, pendingSafe.map((i) => i.path))}
           onCancel={() => setConfirming(null)}
         />
@@ -68,7 +61,7 @@ export default function Browsers({ onRecovered }: { onRecovered: (bytes: number)
           <h2 className="view-title">{dt("Browsers")}</h2>
           <p className="view-sub">{dt("Cache data per installed browser")}</p>
         </div>
-        <button className="btn" onClick={scan} disabled={scanning}>
+        <button className="btn" onClick={scan} disabled={busy || confirming != null}>
           {dt(scanning ? "Scanning…" : "Rescan")}
         </button>
       </div>
@@ -105,7 +98,7 @@ export default function Browsers({ onRecovered }: { onRecovered: (bytes: number)
               {safeItems.length > 0 && (
                 <button
                   className="btn-clean"
-                  disabled={cleaning === b.name}
+                  disabled={busy}
                   onClick={() => setConfirming(b.name)}
                 >
                   {dt(cleaning === b.name ? "Cleaning…" : "Clean all safe ({size})", { size: formatBytes(safeTotal) })}

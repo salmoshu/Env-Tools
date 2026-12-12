@@ -52,6 +52,8 @@ export async function invoke(command, args = {}) {
       return { needs_prompt: false };
     case "open_access_settings":
       return window.api.diskOpenAccessSettings();
+    case "open_installed_apps":
+      return window.api.diskOpenInstalledApps(args.name);
     case "open_url":
       return window.api.diskOpenUrl(args.url);
     case "reveal_path":

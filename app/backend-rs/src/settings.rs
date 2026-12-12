@@ -852,7 +852,6 @@ mod tests {
         fn new(label: &str) -> Self {
             const NAMES: &[&str] = &[
                 "HOME",
-                "USERPROFILE",
                 "PATH",
                 "AI_USAGE_CONFIG_PATH",
                 "AI_USAGE_SETTINGS_PATH",
@@ -895,8 +894,9 @@ mod tests {
             }
             let empty_path = dir.join("empty-path");
             std::fs::create_dir_all(&empty_path).unwrap();
+            // local_home() prefers HOME. Changing USERPROFILE as well can
+            // redirect Windows known folders for unrelated tests in this process.
             std::env::set_var("HOME", &dir);
-            std::env::set_var("USERPROFILE", &dir);
             std::env::set_var("PATH", &empty_path);
             std::env::set_var("KIMI_USE_PROXY", "0");
             std::env::set_var("GLM_RESET_CARDS", "1");

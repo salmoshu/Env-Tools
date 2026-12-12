@@ -3,6 +3,7 @@ import { invoke } from "../adapter";
 import { formatBytes, isWindows } from "../format";
 import type { Reason, Safety } from "../types";
 import { dt, useLang } from "../i18n";
+import { useDiskScan } from "./useDiskScan";
 
 type ImpactLevel = "none" | "low" | "medium" | "high" | "unknown";
 
@@ -72,34 +73,25 @@ function dateLabel(unixSeconds: number): string {
 export default function Startup() {
   useLang();
   const [report, setReport] = useState<StartupReport | null>(null);
-  const [scanning, setScanning] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState<Filter>("all");
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [outcome, setOutcome] = useState<{ enable: boolean; result: StartupOutcome } | null>(null);
 
-  const scan = async () => {
-    setScanning(true);
-    setError(null);
-    try {
-      const r = await invoke<StartupReport>("startup_scan");
-      setReport(r);
-      // Only entries whose program is gone are preselected.
-      setSelected(
-        new Set(
-          r.entries
-            .filter((e) => e.can_toggle && e.enabled !== false && e.safety === "safe")
-            .map((e) => e.id)
-        )
-      );
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setScanning(false);
-    }
-  };
+  const { scanning, error, setError, scan, refreshAfter } = useDiskScan(async () => {
+    const r = await invoke<StartupReport>("startup_scan");
+    setReport(r);
+    // Only entries whose program is gone are preselected.
+    setSelected(
+      new Set(
+        r.entries
+          .filter((e) => e.can_toggle && e.enabled !== false && e.safety === "safe")
+          .map((e) => e.id)
+      )
+    );
+  });
+  const working = scanning || busy != null;
 
   useEffect(() => {
     scan();
@@ -112,6 +104,7 @@ export default function Startup() {
     e.can_toggle && (enable ? e.enabled !== true : e.enabled !== false && e.safety !== "risky");
 
   const apply = async (ids: string[], enable: boolean) => {
+    if (working || !ids.length) return;
     setConfirming(false);
     setOutcome(null);
     setError(null);
@@ -126,8 +119,7 @@ export default function Startup() {
     try {
       const result = await invoke<StartupOutcome>("set_startup_enabled", { ids, enable });
       setOutcome({ enable, result });
-      if (result.errors.length) setError(result.errors.join("; "));
-      await scan();
+      await refreshAfter(result.errors);
     } catch (e) {
       setError(String(e));
     } finally {
@@ -142,9 +134,6 @@ export default function Startup() {
       else next.add(id);
       return next;
     });
-
-  const selectedEntries = entries.filter((e) => selected.has(e.id) && switchable(e, false));
-  const adminCount = selectedEntries.filter((e) => e.needs_admin).length;
 
   const shown = entries.filter((e) => {
     switch (filter) {
@@ -161,6 +150,8 @@ export default function Startup() {
     }
   });
 
+  const selectedEntries = shown.filter((e) => selected.has(e.id) && switchable(e, false));
+  const adminCount = selectedEntries.filter((e) => e.needs_admin).length;
   const onCount = entries.filter((e) => e.enabled !== false).length;
   const offCount = entries.filter((e) => e.enabled === false).length;
   const missingCount = entries.filter((e) => e.target_exists === false).length;
@@ -216,7 +207,7 @@ export default function Startup() {
             {dt("What starts by itself when you sign in — turn off what you do not need, and turn it back on whenever you like")}
           </p>
         </div>
-        <button className="btn" onClick={scan} disabled={scanning || busy != null}>
+        <button className="btn" onClick={scan} disabled={working || confirming}>
           {dt(scanning ? "Scanning…" : "Rescan")}
         </button>
       </div>
@@ -330,7 +321,7 @@ export default function Startup() {
             </div>
             <div className="confirm">
               {selectedEntries.length > 0 && (
-                <button className="btn-clean" disabled={busy != null} onClick={() => setConfirming(true)}>
+                <button className="btn-clean" disabled={working} onClick={() => setConfirming(true)}>
                   {dt("Turn off {n} selected", { n: selectedEntries.length })}
                 </button>
               )}
@@ -354,7 +345,7 @@ export default function Startup() {
                     <input
                       type="checkbox"
                       checked={selected.has(e.id) && canOff}
-                      disabled={!canOff || busy != null}
+                      disabled={!canOff || working}
                       onChange={() => toggle(e.id)}
                       title={
                         canOff
@@ -399,7 +390,7 @@ export default function Startup() {
                       {canOff && (
                         <button
                           className="btn sm"
-                          disabled={busy != null}
+                          disabled={working}
                           onClick={() => apply([e.id], false)}
                           title={e.needs_admin ? dt("Windows will ask for administrator permission") : undefined}
                         >
@@ -409,7 +400,7 @@ export default function Startup() {
                       {canOn && (
                         <button
                           className="btn sm"
-                          disabled={busy != null}
+                          disabled={working}
                           onClick={() => apply([e.id], true)}
                           title={e.needs_admin ? dt("Windows will ask for administrator permission") : undefined}
                         >

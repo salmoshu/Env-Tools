@@ -18,6 +18,35 @@ use jwalk::{Parallelism, WalkDir};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
+/// A junction can point outside the scanned directory even when Windows
+/// reports it as an ordinary directory. Inspect symlink_metadata, never metadata.
+pub(crate) fn is_link(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    meta.file_type().is_symlink()
+}
+
+/// Inspect each component before descending into it. Checking only the final
+/// file misses a parent replaced with a symlink or junction after a scan.
+pub(crate) fn ensure_no_links(path: &Path) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    use std::path::Component;
+    if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(Error::new(ErrorKind::InvalidInput, "Expected an absolute path without '..'"));
+    }
+    for part in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        if is_link(&part.symlink_metadata()?) {
+            return Err(Error::new(ErrorKind::InvalidInput, format!("Skipped linked path: {}", part.display())));
+        }
+    }
+    Ok(())
+}
+
 fn pool() -> Arc<ThreadPool> {
     static POOL: OnceLock<Arc<ThreadPool>> = OnceLock::new();
     POOL.get_or_init(|| {

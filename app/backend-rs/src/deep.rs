@@ -70,8 +70,59 @@ pub(crate) fn excluded(path: &Path) -> bool {
     }
 }
 
+/// Protect the folder itself and any parent whose removal would take it
+/// with it. Children of a personal folder are still reviewable individually.
+pub(crate) fn protected_target(path: &Path) -> bool {
+    use crate::safety::is_under;
+    if !path.is_absolute() || path.parent().is_none() || excluded(path) {
+        return true;
+    }
+    static ROOTS: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
+    let roots = ROOTS.get_or_init(|| {
+        [dirs::home_dir(), dirs::download_dir(), dirs::document_dir(), dirs::desktop_dir(),
+            dirs::picture_dir(), dirs::audio_dir(), dirs::video_dir(), dirs::data_dir(),
+            dirs::data_local_dir(), dirs::config_dir(), dirs::cache_dir(), Some(std::env::temp_dir())]
+            .into_iter().flatten().collect()
+    });
+    if roots.iter().any(|root| is_under(root, path)) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()));
+        if is_under(path, &system) || system.parent().is_some_and(|p| is_under(path, &p.join("Windows.old"))) {
+            return true;
+        }
+        if ["ProgramFiles", "ProgramFiles(x86)", "ProgramData", "PUBLIC"].iter()
+            .filter_map(std::env::var_os).any(|p| is_under(Path::new(&p), path)) {
+            return true;
+        }
+        if path.components().any(|c| ["$Recycle.Bin", "System Volume Information", "pagefile.sys", "hiberfil.sys", "swapfile.sys"]
+            .iter().any(|name| c.as_os_str().eq_ignore_ascii_case(name))) {
+            return true;
+        }
+    }
+    #[cfg(unix)]
+    if ["/bin", "/boot", "/dev", "/etc", "/proc", "/sbin", "/sys", "/usr", "/System", "/Library", "/private/etc"]
+        .iter().any(|root| path.starts_with(root))
+        || ["/home", "/Users", "/Applications", "/opt", "/var", "/private", "/private/var", "/tmp"]
+            .iter().any(|root| path == Path::new(root)) {
+        return true;
+    }
+    false
+}
+
 pub(crate) fn classify(path: &Path) -> (String, bool, String) {
+    let (kind, protected, hint) = classify_kind(path);
+    if !protected && protected_target(path) {
+        return (kind, true, "Protected folder. Review its contents individually.".into());
+    }
+    (kind, protected, hint)
+}
+
+fn classify_kind(path: &Path) -> (String, bool, String) {
     let home = dirs::home_dir().unwrap_or_default();
+    #[cfg(target_os = "macos")]
     let s = path.to_string_lossy().to_string();
     let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
 
@@ -94,14 +145,14 @@ pub(crate) fn classify(path: &Path) -> (String, bool, String) {
     }
     #[cfg(target_os = "windows")]
     {
-        let low = s.to_lowercase();
-        if low.starts_with("c:\\windows") || name.eq_ignore_ascii_case("pagefile.sys") || name.eq_ignore_ascii_case("hiberfil.sys") {
+        let under = |var: &str| std::env::var_os(var).is_some_and(|root| crate::safety::is_under(path, Path::new(&root)));
+        if under("SystemRoot") || name.eq_ignore_ascii_case("pagefile.sys") || name.eq_ignore_ascii_case("hiberfil.sys") {
             return ("system".into(), true, "Operating system files. Cannot be cleaned from here.".into());
         }
-        if low.starts_with("c:\\program files") {
+        if under("ProgramFiles") || under("ProgramFiles(x86)") {
             return ("applications".into(), false, "Installed programs — uninstall via the Uninstaller tab.".into());
         }
-        if low.starts_with("c:\\programdata") {
+        if under("ProgramData") {
             return ("app_data".into(), false, "Shared application data. Review before deleting.".into());
         }
     }
@@ -318,6 +369,25 @@ pub async fn deep_scan(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn protected_target_blocks_roots_without_blocking_personal_files() {
+        let _env = crate::settings::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = dirs::home_dir().unwrap();
+        assert!(super::protected_target(&home));
+        assert!(super::protected_target(home.ancestors().last().unwrap()));
+        assert!(super::protected_target(std::path::Path::new("downloads")));
+        if let Some(downloads) = dirs::download_dir() {
+            assert!(super::protected_target(&downloads));
+            assert!(!super::protected_target(&downloads.join("installer.exe")));
+        }
+        #[cfg(windows)]
+        {
+            assert!(super::protected_target(std::path::Path::new("C:/Windows/System32")));
+            assert!(super::protected_target(std::path::Path::new(r"\\?\C:\Windows\System32")));
+            assert!(super::protected_target(std::path::Path::new("D:/$Recycle.Bin/item")));
+        }
+    }
+
     /// Every folder in the home directory with its rating, as Deep clean
     /// shows them. Read-only:
     /// `cargo test --release --lib smoke_home_verdicts -- --ignored --nocapture`

@@ -31,7 +31,7 @@ pub struct DriveCard {
     pub days_until_full: Option<u64>,
     /// Space history's sentence, or why there is none yet.
     pub forecast: String,
-    /// Used bytes, one per day, oldest first (up to 30).
+    /// Used bytes, one per day, oldest first.
     pub trend: Vec<u64>,
 }
 
@@ -182,10 +182,7 @@ fn quick_impl(dir: Option<&Path>, now: u64) -> Quick {
         .map(|d| {
             let key = spacehistory::path_key(&d.mount);
             let f = forecasts.iter().find(|f| spacehistory::path_key(&f.mount) == key);
-            let mut trend: Vec<u64> = spacehistory::daily_points(&snaps, &d.mount).iter().map(|p| p.used).collect();
-            if trend.len() > 30 {
-                trend.drain(..trend.len() - 30);
-            }
+            let trend: Vec<u64> = spacehistory::daily_points(&snaps, &d.mount).iter().map(|p| p.used).collect();
             DriveCard {
                 mount: shown_mount(&d.mount),
                 total: d.total,

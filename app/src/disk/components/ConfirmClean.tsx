@@ -6,6 +6,7 @@ export type CleanKind =
   | "model"
   | "environment"
   | "userfile"
+  | "mixed"
   | "app"
   | "worktree"
   | "build"
@@ -19,6 +20,7 @@ export interface ConfirmRequest {
   /// What will actually be removed, shown as a list.
   items: string[];
   bytes: number;
+  partial?: boolean;
   /// Extra caution text for items Env-Tools rates as needing review.
   risky?: boolean;
   /// Locations that need administrator permission; Windows will ask for it.
@@ -26,6 +28,7 @@ export interface ConfirmRequest {
 }
 
 const CONSEQUENCE: Record<CleanKind, string> = {
+  mixed: "Selected personal files will be moved. Temporary folders stay in place and keep anything changed in the last 24 hours.",
   cache: "This is a cache. Your tools rebuild it automatically the next time they need it, so nothing breaks — the only cost is that the next build or install is slower once.",
   model: "These model files can be downloaded again at any time. If a project still refers to this model, it will simply be fetched again the next time your code runs. The only cost is the download.",
   environment:
@@ -56,12 +59,11 @@ export default function ConfirmClean({
   busy?: boolean;
 }) {
   useLang();
-  const many = request.items.length > 4;
-  const shown = many ? request.items.slice(0, 4) : request.items;
 
   return (
-    <div className="modal-backdrop" role="dialog" aria-modal="true" onClick={onCancel}>
-      <div className="modal" onClick={(e) => e.stopPropagation()}>
+    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label={request.title}
+      onClick={busy ? undefined : onCancel} onKeyDown={e => { if (!busy && e.key === "Escape") onCancel(); }}>
+      <div className="modal confirm-clean" onClick={(e) => e.stopPropagation()}>
         <h3 className="modal-title">{request.title}</h3>
 
         <p className="modal-body">{dt(CONSEQUENCE[request.kind])}</p>
@@ -75,23 +77,22 @@ export default function ConfirmClean({
         )}
 
         <div className="modal-items">
-          {shown.map((i) => (
-            <code key={i} className="modal-item">{i}</code>
+          {request.items.map((i, index) => (
+            <code key={index} className="modal-item" title={i}>{i}</code>
           ))}
-          {many && (
-            <span className="modal-more">{dt("and {n} more", { n: request.items.length - 4 })}</span>
-          )}
         </div>
 
         <div className="modal-total">
-          <span>{dt("Space reclaimed")}</span>
-          <strong>{formatBytes(request.bytes)}</strong>
+          <span>{dt("Estimated size")}</span>
+          <strong>{request.partial
+            ? request.bytes ? dt("At least {size}", { size: formatBytes(request.bytes) }) : dt("Size unknown")
+            : formatBytes(request.bytes)}</strong>
         </div>
 
-        <p className="modal-foot">{dt("Everything moves to the Trash, so you can put it back until you empty it.")}</p>
+        <p className="modal-foot">{dt("You can restore items from the Trash. Space is freed when you empty it.")}</p>
 
         <div className="modal-actions confirm-clean-actions">
-          <button type="button" onClick={onCancel} disabled={busy}>
+          <button type="button" autoFocus onClick={onCancel} disabled={busy}>
             {dt("No, keep it")}
           </button>
           <button type="button" className="btn-danger" onClick={onConfirm} disabled={busy}>

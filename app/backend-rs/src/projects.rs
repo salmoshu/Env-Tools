@@ -1164,7 +1164,7 @@ fn prepare(r: &RemoveRequest, facts: &ProjFacts) -> Result<Vec<PathBuf>, Skip> {
         match path.symlink_metadata() {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return why(format!("{p}: not removed because Env-Tools cannot look at it ({e})")),
-            Ok(m) if m.file_type().is_symlink() || !m.is_dir() => {
+            Ok(m) if crate::walk::is_link(&m) || !m.is_dir() => {
                 return why(format!("{p}: not removed because it is a link or not a folder"));
             }
             Ok(_) => {}
@@ -1243,12 +1243,11 @@ fn remove_impl(
         for path in live {
             // What deleting really releases, measured before it goes.
             let size = crate::usage::reclaimable(&path);
-            match dispose(&path) {
-                Ok(()) if !path.exists() => {
+            match dispose(&path).and_then(|_| crate::trashlog::confirm_move(&path, size, "Build folders")) {
+                Ok(()) => {
                     out.freed_bytes += size;
                     moved = true;
                 }
-                Ok(()) => out.errors.push(format!("{}: still there after moving it to the {BIN}", path.display())),
                 // Windows moves a folder whole or not at all; a file held open
                 // by a program shows up only as "aborted".
                 Err(e) if path.exists() && e.contains("aborted") => out.skipped.push(format!(
@@ -1278,7 +1277,7 @@ pub async fn remove_build_folders(app: crate::jharu_host::AppHandle, items: Vec<
                     Progress { token: token.clone(), phase: "remove".into(), done, total, current: current.into() },
                 );
             },
-            |path| trash::delete(path).map_err(|e| e.to_string()),
+            |path| crate::trashlog::to_bin(&[path]),
         );
         cancel_set().lock().unwrap().remove(&token);
         out
@@ -1683,6 +1682,7 @@ mod tests {
 
     #[test]
     fn removal_rechecks_and_moves_to_the_bin() {
+        let _journal = crate::trashlog::testing::TempJournal::new("build folders");
         let fx = Fixture::new("remove");
         fx.build();
         let p = fx.scan(&idle());
@@ -1708,6 +1708,9 @@ mod tests {
 
         let mut ticks = vec![];
         let out = remove_impl(&batch, || false, |d, t, c| ticks.push((d, t, c.to_string())), gone);
+        let rows = crate::trashlog::read_all();
+        assert!(!rows.is_empty() && rows.iter().all(|row| row.source == "Build folders"));
+        assert_eq!(rows.iter().map(|row| row.size).sum::<u64>(), out.freed_bytes);
         holder.unlock().unwrap();
         // An open handle inside would also stop Windows from moving the folder.
         drop(holder);
