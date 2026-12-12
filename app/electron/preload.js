@@ -62,7 +62,6 @@ contextBridge.exposeInMainWorld("api", {
   fitHeight: (height) => ipcRenderer.send("fit-height", height),
   resetFit: () => ipcRenderer.send("reset-fit"),
   openUsageBoard: () => ipcRenderer.invoke("open-usage-board"),
-  openFullDashboard: () => ipcRenderer.invoke("open-full-dashboard"),
   openTools: () => ipcRenderer.invoke("open-tools"),
   // 设置
   getSettings: () => ipcRenderer.invoke("get-settings"),

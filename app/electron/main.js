@@ -647,13 +647,9 @@ ipcMain.on("refresh", async (event) => {
   await pushUsage().catch(() => {});
   if (!event.sender.isDestroyed()) event.sender.send("refresh-complete");
 });
-// 全量窗口 ⇄ 用量看板：互相打开对方窗口；设置页自 v0.7.0 起住主窗口内
+// 从主窗口打开悬浮用量看板。
 ipcMain.handle("open-usage-board", async () => {
   await focusWindow(() => boardWin, createBoardWindow);
-});
-ipcMain.handle("open-full-dashboard", async () => {
-  const window = await focusWindow(() => mainWin, createDashboardWindow);
-  if (window) window.webContents.send("navigate", "dashboard");
 });
 ipcMain.handle("open-tools", async () => {
   const window = await focusWindow(() => mainWin, createDashboardWindow);

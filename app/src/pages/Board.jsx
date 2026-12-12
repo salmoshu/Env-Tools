@@ -1,6 +1,6 @@
 // 悬浮看板只展示额度窗口。账号管理、升级和重置留在主窗口。
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import Titlebar, { ExpandIcon, PinIcon } from "../components/Titlebar.jsx";
+import Titlebar, { PinIcon } from "../components/Titlebar.jsx";
 import BrandIcon from "../components/BrandIcon.jsx";
 import { agentProviderKey, matchesViewedAccount, useAgentAccountStates } from "../agentAccounts.js";
 import { boardPercent, boardQuotaView } from "../boardQuota.js";
@@ -89,9 +89,6 @@ export default function Board({ lastPayload }) {
           {providers.map((name) => <option value={name} key={name}>{SHORT_NAMES[name] || name}</option>)}
         </select>
         <span className="btn-spacer" />
-        <button type="button" className="btn" title={t("tip.expand")} onClick={() => window.api.openFullDashboard()}>
-          <ExpandIcon />
-        </button>
         <button type="button" className={`btn${pinned ? " active" : ""}`} aria-pressed={pinned}
           title={t("tip.pin")} onClick={async () => setPinned(await window.api.togglePin())}>
           <PinIcon />

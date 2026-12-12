@@ -107,7 +107,6 @@ const DICT = {
     "tip.maximize": "Maximize",
     "tip.restore": "Restore",
     "tip.minimize": "Minimize",
-    "tip.expand": "Open full dashboard",
     "tip.close": "Close",
     // 通用状态
     "state.loading": "Loading…",
@@ -528,7 +527,6 @@ const DICT = {
     "tip.maximize": "最大化",
     "tip.restore": "还原",
     "tip.minimize": "最小化",
-    "tip.expand": "打开全量窗口",
     "tip.close": "关闭",
     "state.loading": "加载中…",
     "state.noData": "暂无数据",
