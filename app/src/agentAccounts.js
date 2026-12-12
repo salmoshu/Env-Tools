@@ -9,6 +9,17 @@ export const AGENT_ACCOUNTS = {
   deepseek: { label: "DeepSeek", quotaProvider: "DeepSeek", membershipPrefix: "deepseek", credential: "apiKey" },
 };
 
+// 首次启动尚未收到配额数据时，也可以选择和配置已支持的账号。
+export function quotaProviderNames(data, selected) {
+  const names = new Set(Object.values(AGENT_ACCOUNTS).map((entry) => entry.quotaProvider));
+  for (const item of [...(data?.accounts || []), ...(data?.errors || [])]) {
+    if (item?.provider) names.add(item.provider);
+  }
+  for (const name of selected) names.add(name);
+  names.delete("Kimi Monthly Total");
+  return [...names];
+}
+
 export function agentProviderKey(quotaProvider) {
   if (quotaProvider === "Kimi Monthly Total") return "kimi";
   return Object.keys(AGENT_ACCOUNTS).find((provider) => AGENT_ACCOUNTS[provider].quotaProvider === quotaProvider) || "";

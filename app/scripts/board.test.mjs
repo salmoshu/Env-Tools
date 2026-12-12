@@ -9,7 +9,7 @@ const kimi = { provider: "Kimi Code", windows: [
 const codex = { provider: "OpenAI Codex", windows: [{ label: "7d Window", used_percent: 99.4 }] };
 const glm = { provider: "GLM", windows: [{ label: "Tools Quota", used_percent: 84 }] };
 const balance = { provider: "DeepSeek", windows: [], stats: [{ label: "Balance", value: 8 }] };
-const display = { enabled: null, order: [codex.provider, kimi.provider, glm.provider] };
+const display = { enabled: new Set([kimi.provider, codex.provider, glm.provider, balance.provider]), order: [codex.provider, kimi.provider, glm.provider] };
 
 test("看板只列出有额度窗口的 Agent，按设置排序并保留每个窗口", () => {
   const model = boardQuotaView([kimi, balance, glm, codex], "", display);
@@ -45,4 +45,12 @@ test("看板的缺失读数不冒充 0%，显示值与进度条宽度都限制�
   assert.equal(boardPercent("43.2"), 43.2);
   assert.equal(boardPercent(-1), 0);
   assert.equal(boardPercent(100.4), 100);
+});
+
+test("首次使用、清空或仅选择余额卡片时不会回退到全部账号", () => {
+  for (const enabled of [null, new Set(), new Set([balance.provider])]) {
+    const view = boardQuotaView([kimi, codex, balance], kimi.provider, { ...display, enabled });
+    assert.deepEqual(view.visible, []);
+    assert.deepEqual(view.providers, []);
+  }
 });

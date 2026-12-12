@@ -6,7 +6,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AGENT_COLORS, AGENT_LABELS, abbrev, abbrev2, esc, fmtTokens, activateOnKeys, fmt, fmtPct, fmtReset, fmtSpan, fmtTimestamp,
-  isNewerVersion, levelClass, readDisplaySelection, sortByDisplayOrder, timeFractionOf, tipRow, tipTitle,
+  isNewerVersion, levelClass, readDisplaySelection, writeDisplaySelection, sortByDisplayOrder, timeFractionOf, tipRow, tipTitle,
 } from "../utils.js";
 import {
   CalendarHeatmap, GroupedBars, DonutChart, LineChart, MODEL_PALETTE,
@@ -17,6 +17,7 @@ import Select from "../components/Select.jsx";
 import ResetChances from "../components/ResetChances.jsx";
 import BrandIcon from "../components/BrandIcon.jsx";
 import UpgradeOverlay from "../components/UpgradeOverlay.jsx";
+import QuotaPicker, { openQuotaSettings, QuotaStart } from "../components/QuotaPicker.jsx";
 import AgentAccountControl from "../components/AgentAccountControl.jsx";
 import KimiWebAuth from "../components/KimiWebAuth.jsx";
 import { agentAccountId } from "../components/AgentAccountPicker.jsx";
@@ -614,6 +615,10 @@ export default function Dashboard({ lastPayload, refreshing, onRefresh, visible 
       return AGENT_FILTER_VALUES.has(saved) ? saved : "all";
     } catch { return "all"; }
   });
+  const changeAgent = (value) => {
+    setAgent(value);
+    try { localStorage.setItem(AGENT_KEY, value); } catch {}
+  };
   const [targets, setTargets] = useState([
     { id: "aggregate", kind: "aggregate" },
     { id: "local", kind: "local", label: "local" },
@@ -913,23 +918,16 @@ export default function Dashboard({ lastPayload, refreshing, onRefresh, visible 
   // Kimi 网页会话问题已在卡片内联引导，不再重复生成错误卡（兼容旧后端载荷）
   const agentErrors = filterByAgent(errors, agent)
     .filter((err) => !String((err && err.error) || "").includes("kimi_web_"));
-  // 再叠加设置页"显示"勾选：未勾选的 provider（如 DeepSeek）配额区同样隐藏；
-  // 与看板一致的自愈：勾选把现有 provider 全部过滤掉时回退为显示全部
-  const displaySel = readDisplaySelection();
-  let accounts = agentAccounts;
-  let shownErrors = agentErrors;
-  if (displaySel) {
-    accounts = agentAccounts.filter((a) => displaySel.has(a.provider));
-    shownErrors = agentErrors.filter((e) => !e.provider || displaySel.has(e.provider));
-    if (accounts.length === 0 && shownErrors.length === 0
-        && (agentAccounts.length > 0 || agentErrors.length > 0)) {
-      accounts = agentAccounts;
-      shownErrors = agentErrors;
-    }
-  }
-  // 每家只显示当前账号；账号菜单仍合并完整注册表与 usage 选项。
-  accounts = sortByDisplayOrder(accounts.filter(isViewed), (a) => a.provider);
-  shownErrors = sortByDisplayOrder(shownErrors.filter(isViewed), (e) => e.provider || "");
+  const [displaySel, setDisplaySel] = useState(readDisplaySelection);
+  const [editingQuotas, setEditingQuotas] = useState(false);
+  const updateSelection = (next) => {
+    setDisplaySel(next);
+    writeDisplaySelection(next);
+  };
+  const selected = (item) => displaySel.has(item.provider) && isViewed(item);
+  const accounts = sortByDisplayOrder(agentAccounts.filter(selected), (item) => item.provider);
+  const shownErrors = sortByDisplayOrder(agentErrors.filter(selected), (item) => item.provider);
+  const filteredOut = AGENT_PROVIDERS[agent] && !AGENT_PROVIDERS[agent].some((name) => displaySel.has(name));
 
   // 套餐配额显示口径：百分比（原样）/ token 额度估算（已用/≈总，开关持久化）
   const [quotaTokenMode, setQuotaTokenMode] = useState(() => {
@@ -1514,10 +1512,7 @@ export default function Dashboard({ lastPayload, refreshing, onRefresh, visible 
             <Select
               value={agent}
               ariaLabel={t("dash.agent")}
-              onChange={(value) => {
-                setAgent(value);
-                try { localStorage.setItem(AGENT_KEY, value); } catch {}
-              }}
+              onChange={changeAgent}
               options={AGENT_FILTER_OPTIONS.map(([value, label]) =>
                 [value, value === "all" ? t("dash.agentAll") : label])}
             />
@@ -1566,77 +1561,96 @@ export default function Dashboard({ lastPayload, refreshing, onRefresh, visible 
       <section className="block">
         <div className="quotas-head">
           <h2>{t("dash.quotas")}{agent !== "all" ? ` · ${AGENT_LABELS[agent]}` : ""}</h2>
-          <button
-            type="button"
-            className={`qtoken-switch${quotaTokenMode === "tokens" ? " on" : ""}`}
-            role="switch"
-            aria-checked={quotaTokenMode === "tokens"}
-            title={t("dash.quotaTokenToggle")}
-            onClick={toggleQuotaTokenMode}
-          >
-            <span className="qtoken-track"><span className="qtoken-knob" /></span>
-            <span className="qtoken-label">{t("dash.quotaTokenLabel")}</span>
-          </button>
-        </div>
-        {usagePayload && usagePayload.error ? (
-          <div className="quota-unavailable">
-            {t("dash.quotaUnavailable")} — {usagePayload.error}
-            <span>{t("dash.quotaUnavailableHint")}</span>
+          <div className="quota-actions">
+            {displaySel.size > 0 && !editingQuotas && (
+              <button
+                type="button"
+                className={`qtoken-switch${quotaTokenMode === "tokens" ? " on" : ""}`}
+                role="switch"
+                aria-checked={quotaTokenMode === "tokens"}
+                title={t("dash.quotaTokenToggle")}
+                onClick={toggleQuotaTokenMode}
+              >
+                <span className="qtoken-track"><span className="qtoken-knob" /></span>
+                <span className="qtoken-label">{t("dash.quotaTokenLabel")}</span>
+              </button>
+            )}
+            {(displaySel.size > 0 || editingQuotas) && (
+              <button type="button" className="quota-link" aria-expanded={editingQuotas}
+                onClick={() => setEditingQuotas(!editingQuotas)}>
+                {t(editingQuotas ? "dash.quotaDone" : "dash.quotaManage")}
+              </button>
+            )}
           </div>
-        ) : null}
-        <div className="quota-grid" style={{ marginTop: (usagePayload && usagePayload.error) ? 10 : 0 }}>
-          {accounts.map((account) => (
-            <QuotaCard
-              key={`${account.provider}:${account.account_id || "default"}`}
-              account={account}
-              versions={versions}
-              onUpgrade={setUpgradeProvider}
-              upgrading={upgrading}
-              providerKey={agentProviderKey(account.provider)}
-              accountState={accountStates[agentProviderKey(account.provider)]}
-              tokenMode={quotaTokenMode}
-              estimates={quotaEstimates}
-              onRefresh={onRefresh}
-            />
-          ))}
-          {(usagePayload && !usagePayload.error ? shownErrors : []).map((err) => {
-            const errorKey = `${err.provider}:${err.account_id || "default"}`;
-            const providerKey = agentProviderKey(err.provider);
-            const displayError = loginFeedback[errorKey] ? { ...err, login_feedback: loginFeedback[errorKey] } : err;
-            return (<QuotaErrorCard
-              key={`${err.provider}:${err.account_id || "default"}:${err.error}`}
-              err={displayError}
-              providerKey={providerKey}
-              accountState={accountStates[providerKey]}
-              refreshing={refreshing}
-              onFix={async (action) => {
-                if (action === "refresh") {
-                  if (onRefresh) onRefresh();
-                } else if (action === "login" && providerKey) {
-                  setLoginFeedback((prev) => ({ ...prev, [errorKey]: { ok: true, text: t("err.loginStarting") } }));
-                  const result = await window.api.loginAgent(providerKey, data && data.environment, err.account_id || "default");
-                  if (!result || !result.ok) {
-                    try { localStorage.setItem("env-tools.settings-focus-agent", providerKey); } catch {}
-                    setLoginFeedback((prev) => ({ ...prev, [errorKey]: { ok: false, text: t("err.loginNeedsSettings") } }));
-                    window.location.hash = "#/settings";
-                  } else {
-                    setLoginFeedback((prev) => ({ ...prev, [errorKey]: { ok: true, text: t("err.loginStarted") } }));
-                    setTimeout(() => { if (onRefresh) onRefresh(); }, 1200);
-                  }
-                } else {
-                  try { if (providerKey) localStorage.setItem("env-tools.settings-focus-agent", providerKey); } catch {}
-                  window.location.hash = "#/settings";
-                }
-              }}
-            />
-            );
-          })}
-          {accounts.length === 0 && shownErrors.length === 0
-            ? (usagePayload && !usagePayload.error
-              ? <div className="status">{t("state.noData")}</div>
-              : <div className="status">{t("state.loading")}</div>)
-            : null}
         </div>
+        {editingQuotas ? (
+          <QuotaPicker data={data} selected={displaySel} onChange={updateSelection} />
+        ) : !displaySel.size ? (
+          <QuotaStart onAdd={() => setEditingQuotas(true)} />
+        ) : filteredOut ? (
+          <div className="quota-filter-empty">
+            {t("dash.quotaFiltered")}
+            <button type="button" className="quota-link" onClick={() => changeAgent("all")}>{t("dash.agentAll")}</button>
+          </div>
+        ) : (
+          <>
+            {usagePayload && usagePayload.error ? (
+              <div className="quota-unavailable">
+                {t("dash.quotaUnavailable")} — {usagePayload.error}
+                <span>{t("dash.quotaUnavailableHint")}</span>
+              </div>
+            ) : null}
+            <div className="quota-grid" style={{ marginTop: (usagePayload && usagePayload.error) ? 10 : 0 }}>
+              {accounts.map((account) => (
+                <QuotaCard
+                  key={`${account.provider}:${account.account_id || "default"}`}
+                  account={account}
+                  versions={versions}
+                  onUpgrade={setUpgradeProvider}
+                  upgrading={upgrading}
+                  providerKey={agentProviderKey(account.provider)}
+                  accountState={accountStates[agentProviderKey(account.provider)]}
+                  tokenMode={quotaTokenMode}
+                  estimates={quotaEstimates}
+                  onRefresh={onRefresh}
+                />
+              ))}
+              {(usagePayload && !usagePayload.error ? shownErrors : []).map((err) => {
+                const errorKey = `${err.provider}:${err.account_id || "default"}`;
+                const providerKey = agentProviderKey(err.provider);
+                const displayError = loginFeedback[errorKey] ? { ...err, login_feedback: loginFeedback[errorKey] } : err;
+                return (<QuotaErrorCard
+                  key={`${err.provider}:${err.account_id || "default"}:${err.error}`}
+                  err={displayError}
+                  providerKey={providerKey}
+                  accountState={accountStates[providerKey]}
+                  refreshing={refreshing}
+                  onFix={async (action) => {
+                    if (action === "refresh") {
+                      if (onRefresh) onRefresh();
+                    } else if (action === "login" && providerKey) {
+                      setLoginFeedback((prev) => ({ ...prev, [errorKey]: { ok: true, text: t("err.loginStarting") } }));
+                      const result = await window.api.loginAgent(providerKey, data && data.environment, err.account_id || "default");
+                      if (!result || !result.ok) {
+                        setLoginFeedback((prev) => ({ ...prev, [errorKey]: { ok: false, text: t("err.loginNeedsSettings") } }));
+                        openQuotaSettings(providerKey);
+                      } else {
+                        setLoginFeedback((prev) => ({ ...prev, [errorKey]: { ok: true, text: t("err.loginStarted") } }));
+                        setTimeout(() => { if (onRefresh) onRefresh(); }, 1200);
+                      }
+                    } else {
+                      openQuotaSettings(providerKey);
+                    }
+                  }}
+                />
+                );
+              })}
+              {!accounts.length && !shownErrors.length && !usagePayload?.error && (
+                <div className="status">{t(data ? "state.noData" : "state.loading")}</div>
+              )}
+            </div>
+          </>
+        )}
       </section>
 
       <QuotaWeeklyCard target={target} weekStart={weekStart} accounts={calibrationAccounts}

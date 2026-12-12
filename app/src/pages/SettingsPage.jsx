@@ -5,7 +5,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   activateOnKeys, fmtSpan,
-  DISPLAY_SELECTION_KEY, readDisplaySelection, mergeDisplayOrder, writeDisplayOrder,
+  readDisplaySelection, writeDisplaySelection, mergeDisplayOrder, writeDisplayOrder,
   readThemePreference, writeThemePreference, applyTheme,
 } from "../utils.js";
 import { t, useLang, setLang, getLang } from "../i18n.js";
@@ -14,7 +14,7 @@ import { useUpdateState, setUpdateBusy, setUpdateProgress, setUpdateStatus } fro
 import BrandIcon from "../components/BrandIcon.jsx";
 import Select from "../components/Select.jsx";
 import {
-  AGENT_ACCOUNTS, agentMembershipKey, useAgentAccounts,
+  AGENT_ACCOUNTS, quotaProviderNames, agentMembershipKey, useAgentAccounts,
 } from "../agentAccounts.js";
 
 const UPDATE_PHASE_KEYS = {
@@ -229,30 +229,12 @@ function GeneralCard({ settings }) {
 // --- 配额显示（勾选 + 拖拽排序） ----------------------------------------------------
 
 function DisplayPanel({ lastPayload }) {
-  const [knownProviders, setKnownProviders] = useState([]);
-  const [selectedProviders, setSelectedProviders] = useState(new Set());
+  const [selectedProviders, setSelectedProviders] = useState(readDisplaySelection);
+  const knownProviders = quotaProviderNames(lastPayload?.data, selectedProviders);
   // 展示顺序（v0.7.34）：拖拽手柄重排并持久化；用量分析配额区与看板同序
   const [order, setOrder] = useState([]);
   const [dragName, setDragName] = useState(null);
   const [dropName, setDropName] = useState(null);
-
-  useEffect(() => {
-    if (!lastPayload || !lastPayload.data) return;
-    const names = [...new Set((lastPayload.data.accounts || []).map((a) => a.provider))];
-    const seen = new Set(names);
-    for (const err of (lastPayload.data.errors || [])) {
-      const p = err && err.provider;
-      if (p && p !== "Kimi Monthly Total" && !seen.has(p)) {
-        seen.add(p);
-        names.push(p);
-      }
-    }
-    setKnownProviders((prev) => (prev.join("|") === names.join("|") ? prev : names));
-  }, [lastPayload]);
-
-  useEffect(() => {
-    setSelectedProviders(readDisplaySelection() ?? new Set(knownProviders));
-  }, [knownProviders.join("|")]);
 
   // 存储顺序过滤失效 provider、新 provider 附后；payload 刷新不打断未完成的拖拽
   useEffect(() => {
@@ -280,22 +262,17 @@ function DisplayPanel({ lastPayload }) {
     });
   };
 
-  const persist = (next) => {
-    try { localStorage.setItem(DISPLAY_SELECTION_KEY, JSON.stringify([...next])); } catch {}
-  };
-  const toggle = (name) => setSelectedProviders((prev) => {
-    const next = new Set(prev);
-    if (next.has(name)) next.delete(name); else next.add(name);
-    persist(next);
-    return next;
-  });
-  const allSelected = knownProviders.length > 0 && selectedProviders.size === knownProviders.length;
-
-  const toggleAll = () => {
-    const next = allSelected ? new Set() : new Set(knownProviders);
+  const select = (next) => {
     setSelectedProviders(next);
-    persist(next);
+    writeDisplaySelection(next);
   };
+  const toggle = (name) => {
+    const next = new Set(selectedProviders);
+    if (next.has(name)) next.delete(name); else next.add(name);
+    select(next);
+  };
+  const allSelected = knownProviders.every((name) => selectedProviders.has(name));
+  const toggleAll = () => select(allSelected ? new Set() : new Set(knownProviders));
 
   return (
     <div className="panel" id="panel-display">
@@ -312,6 +289,7 @@ function DisplayPanel({ lastPayload }) {
           <div
             className={`display-card${allSelected ? " on" : ""}`}
             role="button"
+            aria-pressed={allSelected}
             tabIndex={0}
             onClick={toggleAll}
             onKeyDown={activateOnKeys(toggleAll)}
@@ -327,6 +305,7 @@ function DisplayPanel({ lastPayload }) {
                 key={name}
                 className={`display-card${on ? " on" : ""}${dragName === name ? " dragging" : ""}${dropName === name && dragName && dragName !== name ? " drop-target" : ""}`}
                 role="button"
+                aria-pressed={on}
                 tabIndex={0}
                 draggable={dragName === name}
                 onDragStart={(event) => {

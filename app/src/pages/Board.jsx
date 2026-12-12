@@ -111,7 +111,11 @@ export default function Board({ lastPayload }) {
             </div>
           </section>
         ))}
-        {!visible.length ? (
+        {!display.enabled.size ? (
+          <div className="board-status">
+            {t("board.addQuotas")}
+          </div>
+        ) : !visible.length ? (
           <div className="board-status" role="status">
             {t(!lastPayload ? "state.loading" : lastPayload.error || errors.length ? "dash.quotaUnavailable" : "board.noWindows")}
           </div>

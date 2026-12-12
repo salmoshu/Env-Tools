@@ -3,9 +3,9 @@ import { sortByDisplayOrder } from "./utils.js";
 // The board filter is local to the floating window. Settings still determine
 // which providers are shown and their order. Balance-only accounts have no bars.
 export function boardQuotaView(accounts, preferred, { enabled, order }, errors = []) {
-  const configured = enabled ? accounts.filter((account) => enabled.has(account.provider)) : accounts;
+  const configured = accounts.filter((account) => enabled?.has(account.provider));
   // 只有配置中的 Agent 全都已移除时才回退。临时取数失败不能让已隐藏的 Agent 出现。
-  const fallback = !configured.length && !errors.some((error) => enabled?.has(error.provider));
+  const fallback = enabled?.size > 0 && !configured.length && !errors.some((error) => enabled?.has(error.provider));
   const available = sortByDisplayOrder(
     (fallback ? accounts : configured).filter((account) => account.windows?.length),
     (account) => account.provider, order,

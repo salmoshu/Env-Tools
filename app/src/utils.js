@@ -195,9 +195,13 @@ export const DISPLAY_ORDER_KEY = "ai-usage-monitor.display-provider-order";
 export function readDisplaySelection() {
   try {
     const stored = JSON.parse(localStorage.getItem(DISPLAY_SELECTION_KEY) || "null");
-    if (Array.isArray(stored)) return new Set(stored.filter((p) => typeof p === "string"));
+    if (Array.isArray(stored)) return new Set(stored.filter((p) => typeof p === "string" && p.trim()));
   } catch {}
-  return null;
+  return new Set();
+}
+
+export function writeDisplaySelection(selection) {
+  try { localStorage.setItem(DISPLAY_SELECTION_KEY, JSON.stringify([...selection])); } catch {}
 }
 
 export function readDisplayOrder() {
