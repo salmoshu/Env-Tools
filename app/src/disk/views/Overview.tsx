@@ -129,7 +129,17 @@ function driveTone(d: DriveCard): string {
   return "safe";
 }
 
-function SystemMapCard({ map, onNavigate }: { map: Quick["system_map"]; onNavigate: (v: string) => void }) {
+function SystemMapCard({
+  map,
+  root,
+  loading,
+  onNavigate,
+}: {
+  map: Quick["system_map"];
+  root: string;
+  loading: boolean;
+  onNavigate: (v: string, drive?: string) => void;
+}) {
   const [lang] = useLang();
   const boxes = useMemo(() => {
     if (!map) return [];
@@ -139,11 +149,11 @@ function SystemMapCard({ map, onNavigate }: { map: Quick["system_map"]; onNaviga
   return (
     <div className="ov-card">
       <div className="ov-card-head">
-        <span className="ov-k">{dt("Where {root} goes", { root: map?.root ?? dt("the system drive") })}</span>
+        <span className="ov-k">{dt("Where {root} goes", { root: map?.root ?? root })}</span>
         {map && <span className="ov-k">{dt("Deep clean, {time}", { time: ago(map.ts) })}</span>}
       </div>
       {map ? (
-        <div className="ov-map" onClick={() => onNavigate("deep")} role="button" tabIndex={0} title={dt("Open space analysis")}>
+        <div className="ov-map" onClick={() => onNavigate("deep", root)} role="button" tabIndex={0} title={dt("Open space analysis")}>
           {boxes.map((b, i) => (
             <div
               key={b.item.name}
@@ -161,27 +171,56 @@ function SystemMapCard({ map, onNavigate }: { map: Quick["system_map"]; onNaviga
             </div>
           ))}
         </div>
+      ) : loading ? (
+        <span className="ov-k">
+          <span className="spinner sm inline" /> {dt("Reading…")}
+        </span>
       ) : (
         <div className="ov-empty">
-          <span>{dt("Run Deep clean on {root} once and this map fills in.", { root: isWindows ? "C:" : "/" })}</span>
-          <button onClick={() => onNavigate("deep")}>{dt("Open space analysis")}</button>
+          <span>{dt("Run Deep clean on {root} once and this map fills in.", { root })}</span>
+          <button onClick={() => onNavigate("deep", root)}>{dt("Open space analysis")}</button>
         </div>
       )}
     </div>
   );
 }
 
-export default function Overview({ onNavigate }: { onNavigate: (view: string) => void }) {
+export default function Overview({ onNavigate }: { onNavigate: (view: string, drive?: string) => void }) {
   useLang();
   const [quick, setQuick] = useState<Quick | null>(null);
   const [sources, setSources] = useState<Source[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [live, setLive] = useState<Live[]>([]);
+  const [drive, setDrive] = useState("");
+  const [maps, setMaps] = useState<Record<string, Quick["system_map"] | undefined>>({});
 
   useEffect(() => {
     invoke<Quick>("overview_quick").then(setQuick).catch((e) => setError(String(e)));
     invoke<Source[]>("overview_cleanable").then(setSources).catch(() => setSources([]));
   }, []);
+
+  useEffect(() => {
+    if (!quick) return;
+    setDrive((current) => {
+      if (current && quick.drives.some((d) => d.mount === current)) return current;
+      return (quick.drives.find((d) => d.system) ?? quick.drives[0])?.mount ?? "";
+    });
+  }, [quick]);
+
+  useEffect(() => {
+    if (!drive) return;
+    let cancelled = false;
+    invoke<Quick["system_map"]>("overview_map", { root: drive })
+      .then((map) => {
+        if (!cancelled) setMaps((prev) => ({ ...prev, [drive]: map }));
+      })
+      .catch(() => {
+        if (!cancelled) setMaps((prev) => ({ ...prev, [drive]: null }));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [drive]);
 
   useEffect(() => {
     let alive = true;
@@ -201,6 +240,11 @@ export default function Overview({ onNavigate }: { onNavigate: (view: string) =>
 
   const sys = quick?.drives.find((d) => d.system) ?? quick?.drives[0] ?? null;
   const fixed = quick?.drives.filter((d) => !d.removable) ?? [];
+  const selectedDrive = quick?.drives.find((d) => d.mount === drive) ?? sys;
+  const mapLoaded = selectedDrive
+    ? Object.prototype.hasOwnProperty.call(maps, selectedDrive.mount)
+    : false;
+  const selectedMap = selectedDrive ? maps[selectedDrive.mount] : null;
   const firstFull = [...fixed].filter((d) => d.days_until_full !== null).sort((a, b) => a.days_until_full! - b.days_until_full!)[0];
   const fullest = firstFull ?? [...fixed].sort((a, b) => pct(b.used, b.total) - pct(a.used, a.total))[0];
   const safeNow = (sources ?? []).filter((s) => ["dev", "models", "appdata"].includes(s.id)).reduce((n, s) => n + s.safe, 0);
@@ -259,12 +303,19 @@ export default function Overview({ onNavigate }: { onNavigate: (view: string) =>
           </div>
           <div className="ov-drives">
             {fixed.map((d) => (
-              <div key={d.mount} className="ov-drive" title={dt(d.forecast)}>
+              <button
+                key={d.mount}
+                type="button"
+                className={`ov-drive${selectedDrive?.mount === d.mount ? " is-active" : ""}`}
+                title={dt(d.forecast)}
+                aria-pressed={selectedDrive?.mount === d.mount}
+                onClick={() => setDrive(d.mount)}
+              >
                 <Ring value={pct(d.used, d.total)} tone={driveTone(d)} label={`${pct(d.used, d.total)}%`} />
                 <strong>{d.mount}</strong>
                 <span className="ov-k">{dt("{size} free", { size: formatBytes(d.free) })}</span>
                 <span className="ov-k">{when(d.days_until_full)}</span>
-              </div>
+              </button>
             ))}
             {!quick && <span className="ov-k">{dt("Reading your drives…")}</span>}
           </div>
@@ -307,7 +358,12 @@ export default function Overview({ onNavigate }: { onNavigate: (view: string) =>
       </div>
 
       <div className="ov-row">
-        <SystemMapCard map={quick?.system_map ?? null} onNavigate={onNavigate} />
+        <SystemMapCard
+          map={selectedMap ?? null}
+          root={selectedDrive?.mount ?? dt("the system drive")}
+          loading={!mapLoaded && selectedDrive !== null}
+          onNavigate={onNavigate}
+        />
         <div className="ov-card">
           <div className="ov-card-head">
             <span className="ov-k">{dt("Recently cleaned")}</span>
@@ -336,7 +392,7 @@ export default function Overview({ onNavigate }: { onNavigate: (view: string) =>
         </button>
         <button onClick={() => onNavigate("history")}>{dt("See what grew")}</button>
         <button onClick={() => onNavigate("bin")}>{dt(BIN)}</button>
-        <button onClick={() => onNavigate("deep")}>{dt("Space analysis")}</button>
+        <button onClick={() => onNavigate("deep", selectedDrive?.mount)}>{dt("Space analysis")}</button>
       </div>
     </>
   );

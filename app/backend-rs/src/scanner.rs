@@ -1,10 +1,13 @@
 use crate::rules::{all_rules, Category, Safety};
 use crate::safety::{assess, Facts, Reason};
 use serde::Serialize;
+use std::collections::HashMap;
+use std::ffi::OsString;
 use std::path::Path;
-use std::time::SystemTime;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 pub struct Finding {
     pub rule_id: String,
     pub name: String,
@@ -35,14 +38,14 @@ pub struct Finding {
     pub read_error: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 pub struct ChildEntry {
     pub name: String,
     pub path: String,
     pub size_bytes: u64,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 pub struct ScanResult {
     pub disk_total: u64,
     pub disk_free: u64,
@@ -60,6 +63,8 @@ struct DirStats {
     /// an unreadable cache would silently vanish from the results instead of
     /// telling the user that data is there but out of reach.
     read_error: Option<String>,
+    /// Direct children measured during the same walk (largest first, 8 kept).
+    children: Vec<ChildEntry>,
 }
 
 fn measure_dir(path: &Path) -> DirStats {
@@ -69,6 +74,19 @@ fn measure_dir(path: &Path) -> DirStats {
     let mut seen = crate::usage::Seen::default();
     let mut newest: Option<SystemTime> = None;
     let mut read_error: Option<String> = None;
+    // Direct children were measured in a second walk before; every large cache
+    // paid for a full traversal twice. Accumulate the first path component's
+    // bytes during this walk instead. Direct entries are seeded first so an
+    // empty folder still appears, exactly like the old read_dir() list.
+    let mut child_sizes: HashMap<OsString, u64> = HashMap::new();
+    let mut child_paths: HashMap<OsString, std::path::PathBuf> = HashMap::new();
+    if let Ok(rd) = std::fs::read_dir(path) {
+        for entry in rd.flatten() {
+            let name = entry.file_name();
+            child_sizes.insert(name.clone(), 0);
+            child_paths.insert(name, entry.path());
+        }
+    }
 
     for result in crate::walk::walk(path).skip_hidden(false) {
         let entry = match result {
@@ -87,6 +105,15 @@ fn measure_dir(path: &Path) -> DirStats {
             match entry.metadata() {
                 Ok(meta) => {
                     usage.add_file(&entry.path(), &meta, &mut seen);
+                    if let Ok(relative) = entry.path().strip_prefix(path) {
+                        if let Some(first) = relative.components().next() {
+                            let name = first.as_os_str().to_os_string();
+                            *child_sizes.entry(name.clone()).or_insert(0) += meta.len();
+                            child_paths
+                                .entry(name)
+                                .or_insert_with(|| path.join(first.as_os_str()));
+                        }
+                    }
                     if let Ok(modified) = meta.modified() {
                         if newest.map_or(true, |n| modified > n) {
                             newest = Some(modified);
@@ -105,6 +132,16 @@ fn measure_dir(path: &Path) -> DirStats {
     // upper bound; the exact count opens every file and takes tens of
     // seconds, so the UI asks for it separately instead of holding the scan.
     let linked = seen.linked_outside();
+    let mut children: Vec<ChildEntry> = child_paths
+        .into_iter()
+        .map(|(name, child_path)| ChildEntry {
+            name: name.to_string_lossy().into_owned(),
+            path: child_path.to_string_lossy().into_owned(),
+            size_bytes: child_sizes.get(&name).copied().unwrap_or(0),
+        })
+        .collect();
+    children.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
+    children.truncate(8);
     DirStats {
         size: usage.bytes,
         reclaimable: usage.bytes.saturating_sub(linked),
@@ -112,41 +149,8 @@ fn measure_dir(path: &Path) -> DirStats {
         files: usage.files,
         newest_mtime: newest,
         read_error,
+        children,
     }
-}
-
-fn shallow_size(path: &Path) -> u64 {
-    if path.is_file() {
-        return path.metadata().map(|m| m.len()).unwrap_or(0);
-    }
-    crate::walk::walk(path)
-        .skip_hidden(false)
-        .into_iter()
-        .flatten()
-        .filter(|e| e.file_type().is_file())
-        .filter_map(|e| e.metadata().ok())
-        .map(|m| m.len())
-        .sum()
-}
-
-fn top_children(path: &Path, limit: usize) -> Vec<ChildEntry> {
-    let mut children: Vec<ChildEntry> = std::fs::read_dir(path)
-        .map(|rd| {
-            rd.flatten()
-                .map(|e| {
-                    let p = e.path();
-                    ChildEntry {
-                        name: e.file_name().to_string_lossy().into_owned(),
-                        path: p.to_string_lossy().into_owned(),
-                        size_bytes: shallow_size(&p),
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    children.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
-    children.truncate(limit);
-    children
 }
 
 pub fn scan() -> ScanResult {
@@ -186,7 +190,7 @@ pub fn scan() -> ScanResult {
                     reclaimable_exact: stats.reclaimable_exact,
                     file_count: stats.files,
                     stale_days,
-                    children: top_children(&path, 8),
+                    children: stats.children,
                     read_error: stats.read_error,
                 });
             }
@@ -202,8 +206,65 @@ pub fn scan() -> ScanResult {
     ScanResult { disk_total, disk_free, findings }
 }
 
+const SCAN_CACHE_TTL: Duration = Duration::from_secs(30);
+
+fn scan_cache() -> &'static Mutex<Option<(Instant, ScanResult)>> {
+    static CACHE: OnceLock<Mutex<Option<(Instant, ScanResult)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// Shared by the Overview's "cleanable" section and the Dev clean page, which
+/// both scan the same locations. A fresh result is reused briefly so opening
+/// either page right after the other does not walk every cache again. The
+/// page's Rescan button passes `force`, and every clean invalidates this.
+pub fn scan_cached(force: bool) -> ScanResult {
+    if !force {
+        if let Ok(cache) = scan_cache().lock() {
+            if let Some((at, result)) = cache.as_ref() {
+                if at.elapsed() < SCAN_CACHE_TTL {
+                    return result.clone();
+                }
+            }
+        }
+    }
+    let result = scan();
+    if let Ok(mut cache) = scan_cache().lock() {
+        *cache = Some((Instant::now(), result.clone()));
+    }
+    result
+}
+
+pub fn invalidate_cache() {
+    if let Ok(mut cache) = scan_cache().lock() {
+        *cache = None;
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn direct_children_are_measured_in_the_same_walk() {
+        let root = std::env::temp_dir().join(format!("jharu scanner children {}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("alpha")).unwrap();
+        std::fs::create_dir_all(root.join("beta")).unwrap();
+        std::fs::write(root.join("alpha").join("one.bin"), [0u8; 3]).unwrap();
+        std::fs::write(root.join("beta").join("two.bin"), [0u8; 5]).unwrap();
+        std::fs::write(root.join("top.bin"), [0u8; 2]).unwrap();
+        let stats = super::measure_dir(&root);
+        let size = |name: &str| {
+            stats
+                .children
+                .iter()
+                .find(|child| child.name == name)
+                .map(|child| child.size_bytes)
+        };
+        assert_eq!(size("alpha"), Some(3));
+        assert_eq!(size("beta"), Some(5));
+        assert_eq!(size("top.bin"), Some(2));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// Read-only scan of this machine: `cargo test --lib smoke_scan -- --ignored --nocapture`
     #[test]
     #[ignore]

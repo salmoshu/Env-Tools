@@ -65,6 +65,8 @@ fn agent_attribution_matches_python_rules() {
     assert_eq!(agent_of(Source::Omp, "glm-5.3"), "omp");
     assert_eq!(agent_of(Source::KimiWork, "k3-agent"), "kimi-work");
     assert_eq!(agent_of(Source::KimiWork, "glm-5.3"), "kimi-work");
+    assert_eq!(agent_of(Source::Dsh, "deepseek-flash"), "dsh");
+    assert_eq!(agent_of(Source::Dsh, "glm-5.3"), "dsh");
 }
 
 #[test]
@@ -230,18 +232,21 @@ fn live_codex_rate_uses_the_new_completed_request_before_token_count_arrives() {
     append(&cx_line(&iso(19), "response_item", r#"{"type":"message","role":"user"}"#));
     append(&cx_usage(&iso(14), 300));
     let after = scan(&mut state);
-    assert_eq!(after["latest_gen_rate"], 60.0);
+    // The new 5 s request runs at 60 tok/s, while the previous 10 s request
+    // runs at 30 tok/s. The 30 s sliding window reports their combined
+    // 600 tokens / 15 s = 40 tok/s instead of jumping on one request.
+    assert_eq!(after["latest_gen_rate"], 40.0);
     assert_eq!(after["sample_at"], now.timestamp() - 14);
     assert_eq!(after["output"], 600);
     append(&cx_token_count(&iso(10), 300));
     append(&cx_token_count(&iso(9), 300));
     let duplicate = scan(&mut state);
     assert_eq!(duplicate["output"], 600, "repeated token_count telemetry must not double count");
-    assert_eq!(duplicate["latest_gen_rate"], 60.0);
+    assert_eq!(duplicate["latest_gen_rate"], 40.0);
     append(&cx_token_count(&iso(8), 5));
     let untimed = scan(&mut state);
     assert_eq!(untimed["output"], 605);
-    assert_eq!(untimed["latest_gen_rate"], 60.0, "an untimed update must not hide the last measurement");
+    assert_eq!(untimed["latest_gen_rate"], 40.0, "an untimed update must not hide the last measurement");
     assert_eq!(untimed["sample_at"], now.timestamp() - 14);
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -1045,6 +1050,10 @@ fn rolling_quota_tokens_attributes_sources_and_omp_models() {
     assert_eq!(quota_provider_of(Source::Omp, "gpt-6.1-sol"), Some("codex"));
     assert_eq!(quota_provider_of(Source::Omp, "glm-4.7"), Some("glm"));
     assert_eq!(quota_provider_of(Source::Omp, "deepseek-v4-pro"), None);
+    assert_eq!(quota_provider_of(Source::Dsh, "kimi-code/k3"), Some("kimi"));
+    assert_eq!(quota_provider_of(Source::Dsh, "gpt-6.1-sol"), Some("codex"));
+    assert_eq!(quota_provider_of(Source::Dsh, "glm-4.7"), Some("glm"));
+    assert_eq!(quota_provider_of(Source::Dsh, "deepseek-v4-pro"), None);
 
     let dir = tempfile_dir();
     let kimi_home = dir.join("kimi");
@@ -1153,4 +1162,85 @@ fn daily_quota_buckets_survive_agent_filter_and_attribute_omp() {
     assert_eq!(day["kimi"].as_i64(), Some(1800), "kimi 桶 = kimi 会话 1500 + omp 的 kimi 模型 300");
     assert_eq!(day["codex"].as_i64(), Some(900), "agent 筛选为 kimi 时 codex 桶仍在");
     assert!(day.get("glm").is_none(), "无 glm 用量不出桶");
+}
+
+#[test]
+fn dsh_sessions_ingest_usage_cwd_model_and_smoothed_rate() {
+    let dir = tempfile_dir();
+    let dsh_home = dir.join("dsh-home");
+    let now = chrono::Local
+        .with_ymd_and_hms(2026, 12, 14, 12, 0, 0)
+        .unwrap();
+    let ts = now.timestamp() * 1000;
+    let sid = "dsh-session-1";
+    let lines = vec![
+        format!(
+            r#"{{"type":"session","version":4,"id":"{sid}","createdAt":{},"cwd":"E:/proj/demo"}}"#,
+            ts - 100_000
+        ),
+        format!(
+            r#"{{"type":"model/selection","seq":1,"time":{},"data":{{"provider":"deepseek-official","model":"deepseek-flash"}}}}"#,
+            ts - 99_000
+        ),
+        format!(
+            r#"{{"type":"request/header","seq":2,"time":{},"data":{{"header":{{"config":{{"provider":"deepseek-official","model":"deepseek-flash"}}}}}}}}"#,
+            ts - 10_000
+        ),
+        format!(
+            r#"{{"type":"assistant/message","seq":3,"time":{ts},"data":{{"message":{{"id":"m1","role":"assistant","source":{{"kind":"model","provider":"deepseek-official","model":"deepseek-flash"}}}},"usage":{{"inputTokens":100,"outputTokens":100,"cacheReadTokens":20,"cacheWriteTokens":3,"totalTokens":223}},"stream":[{{"type":"chunk","time":{}}}]}}}}"#,
+            ts - 2_000
+        ),
+        format!(
+            r#"{{"type":"assistant/message","seq":4,"time":{},"data":{{"message":{{"id":"m2","role":"assistant","source":{{"kind":"model","provider":"deepseek-official","model":"deepseek-flash"}}}},"usage":{{"inputTokens":50,"outputTokens":60,"cacheReadTokens":32000,"cacheWriteTokens":0,"totalTokens":32110}},"stream":[{{"type":"chunk","time":{}}}]}}}}"#,
+            ts + 5_000,
+            ts + 2_000
+        ),
+    ];
+    let session_file = dsh_home
+        .join("sessions")
+        .join("--E-proj-demo--")
+        .join(sid)
+        .join("session.v4.jsonl.zstd");
+    std::fs::create_dir_all(session_file.parent().unwrap()).unwrap();
+    let body = lines.join("\n") + "\n";
+    std::fs::write(
+        &session_file,
+        zstd::stream::encode_all(body.as_bytes(), 3).unwrap(),
+    )
+    .unwrap();
+
+    let now_ts = now.timestamp() + 10;
+    let mut state = AnalyticsState::default();
+    assert!(state.scan_all_full(&[], &[], &[], &[], &[], std::slice::from_ref(&dsh_home), now_ts));
+    let all = state.aggregate(7, "all", chrono::Local.timestamp_opt(now_ts, 0).unwrap());
+    let sessions = all["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 1, "one compressed DSH session produces one row");
+    let row = &sessions[0];
+    assert_eq!(row["session_id"], sid);
+    assert_eq!(row["agent"], "dsh");
+    assert_eq!(row["cli"], "dsh");
+    assert_eq!(row["project"], "demo");
+    assert_eq!(row["work_dir"], "E:/proj/demo");
+    assert_eq!(row["models"][0], "deepseek-official/deepseek-flash");
+    assert_eq!(row["input"], 150);
+    assert_eq!(row["output"], 160);
+    assert_eq!(row["cache_read"], 32020);
+    assert_eq!(row["cache_creation"], 3);
+    assert_eq!(row["total"], 32333);
+    // Two close requests: 160 output over 5 generated seconds, not just the
+    // latest request's 20 tok/s.
+    let gen_rate = row["gen_rate"].as_f64().expect("dsh requests have timings");
+    assert!((gen_rate - 32.0).abs() < 0.05, "gen_rate = {gen_rate}");
+    let latest = all["kpi"]["rate"]["latest_sessions"][0]["latest_gen_rate"]
+        .as_f64()
+        .expect("smoothed latest rate");
+    assert!((latest - 32.0).abs() < 0.05, "latest_gen_rate = {latest}");
+
+    let dsh_only = state.aggregate(7, "dsh", chrono::Local.timestamp_opt(now_ts, 0).unwrap());
+    assert_eq!(dsh_only["sessions"].as_array().unwrap().len(), 1);
+    let deepseek_only = state.aggregate(7, "deepseek", chrono::Local.timestamp_opt(now_ts, 0).unwrap());
+    assert_eq!(deepseek_only["sessions"].as_array().unwrap().len(), 0);
+
+    // Recompressed file is re-read, but an unchanged one is not counted twice.
+    assert!(!state.scan_all_full(&[], &[], &[], &[], &[], std::slice::from_ref(&dsh_home), now_ts));
 }

@@ -1,5 +1,6 @@
 use serde::Serialize;
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -49,29 +50,74 @@ fn skip_dir(name: &str) -> bool {
     )
 }
 
-fn dir_size(path: &Path) -> u64 {
-    crate::walk::walk(path)
-        .skip_hidden(false)
-        .into_iter()
-        .flatten()
-        .filter(|e| e.file_type().is_file())
-        .filter_map(|e| e.metadata().ok())
-        .map(|m| m.len())
-        .sum()
-}
+/// One walk per environment. Package sizes, the environment total and its
+/// newest write time used to be measured by separate walks (and one walk per
+/// package inside site-packages), so a Python page with three environments
+/// read every file several times. Attribute each file to its package, total
+/// and newest time in the same traversal.
+fn measure_env(env: &Path) -> (u64, Option<SystemTime>, Vec<PyPackage>) {
+    // site-packages -> (raw first path component -> package entry)
+    let mut maps: Vec<(PathBuf, HashMap<OsString, usize>)> = vec![];
+    let mut entries: Vec<(String, PathBuf, u64)> = vec![];
+    for sp in site_packages_dirs(env) {
+        let Ok(rd) = std::fs::read_dir(&sp) else { continue };
+        let mut map = HashMap::new();
+        for entry in rd.flatten() {
+            let raw = entry.file_name();
+            let raw_text = raw.to_string_lossy().into_owned();
+            let Some(name) = package_name(&raw_text) else { continue };
+            let index = entries.len();
+            entries.push((name, entry.path(), 0));
+            map.insert(raw, index);
+        }
+        if !map.is_empty() {
+            maps.push((sp, map));
+        }
+    }
 
-fn newest_mtime(path: &Path) -> Option<SystemTime> {
+    let mut total = 0u64;
     let mut newest: Option<SystemTime> = None;
-    for entry in crate::walk::walk(path).max_depth(3).skip_hidden(false).into_iter().flatten() {
-        if let Ok(meta) = entry.metadata() {
-            if let Ok(m) = meta.modified() {
-                if newest.map_or(true, |n| m > n) {
-                    newest = Some(m);
-                }
+    for entry in crate::walk::walk(env).skip_hidden(false).into_iter().flatten() {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        let len = meta.len();
+        total += len;
+        if let Ok(modified) = meta.modified() {
+            if newest.map_or(true, |n| modified > n) {
+                newest = Some(modified);
+            }
+        }
+        let path = entry.path();
+        for (sp, map) in &maps {
+            let Ok(relative) = path.strip_prefix(sp) else { continue };
+            let Some(first) = relative.components().next() else { continue };
+            if let Some(&index) = map.get(first.as_os_str()) {
+                entries[index].2 += len;
+                break;
             }
         }
     }
-    newest
+
+    let mut packages: HashMap<String, PyPackage> = HashMap::new();
+    for (name, path, size) in entries {
+        if size == 0 {
+            continue;
+        }
+        packages
+            .entry(name.clone())
+            .and_modify(|p| p.size_bytes += size)
+            .or_insert(PyPackage {
+                name,
+                path: path.to_string_lossy().into_owned(),
+                size_bytes: size,
+            });
+    }
+    let mut packages: Vec<PyPackage> = packages.into_values().collect();
+    packages.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
+    packages.truncate(30);
+    (total, newest, packages)
 }
 
 /// Locate every virtualenv (pyvenv.cfg) and conda env (conda-meta) under home.
@@ -153,6 +199,25 @@ fn package_name(entry_name: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn measure_env_counts_packages_and_total_in_one_walk() {
+        let root = std::env::temp_dir().join(format!("jharu python env {}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let site = root.join("Lib").join("site-packages");
+        std::fs::create_dir_all(site.join("foo")).unwrap();
+        std::fs::create_dir_all(site.join("foo-1.0.dist-info")).unwrap();
+        std::fs::write(site.join("foo").join("__init__.py"), [0u8; 4]).unwrap();
+        std::fs::write(site.join("foo-1.0.dist-info").join("METADATA"), [0u8; 2]).unwrap();
+        std::fs::write(site.join("bar.py"), [0u8; 3]).unwrap();
+        std::fs::write(root.join("data.bin"), [0u8; 7]).unwrap();
+        let (total, _, packages) = super::measure_env(&root);
+        assert_eq!(total, 16);
+        let size = |name: &str| packages.iter().find(|p| p.name == name).map(|p| p.size_bytes);
+        assert_eq!(size("foo"), Some(6));
+        assert_eq!(size("bar"), Some(3));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// Read-only scan of this machine: `cargo test --lib smoke_find_envs -- --ignored --nocapture`
     #[test]
     #[ignore]
@@ -179,32 +244,8 @@ pub async fn python_scan() -> Result<PyReport, String> {
             .map(|(path, kind)| {
                 {
                     {
-                        let mut packages: HashMap<String, PyPackage> = HashMap::new();
-                        for sp in site_packages_dirs(&path) {
-                            let Ok(rd) = std::fs::read_dir(&sp) else { continue };
-                            for entry in rd.flatten() {
-                                let raw = entry.file_name().to_string_lossy().into_owned();
-                                let Some(name) = package_name(&raw) else { continue };
-                                let size = dir_size(&entry.path());
-                                if size == 0 {
-                                    continue;
-                                }
-                                packages
-                                    .entry(name.clone())
-                                    .and_modify(|p| p.size_bytes += size)
-                                    .or_insert(PyPackage {
-                                        name,
-                                        path: entry.path().to_string_lossy().into_owned(),
-                                        size_bytes: size,
-                                    });
-                            }
-                        }
-                        let mut packages: Vec<PyPackage> = packages.into_values().collect();
-                        packages.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
-                        packages.truncate(30);
-
-                        let size_bytes = dir_size(&path);
-                        let stale_days = newest_mtime(&path).and_then(|m| {
+                        let (size_bytes, newest, packages) = measure_env(&path);
+                        let stale_days = newest.and_then(|m| {
                             SystemTime::now().duration_since(m).ok().map(|d| d.as_secs() / 86_400)
                         });
 

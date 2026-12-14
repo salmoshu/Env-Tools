@@ -3,6 +3,7 @@ import { getLang, useLang } from "../i18n.js";
 export const DISK_ZH = {
   "Overview": "概览",
   "Drives, savings, forecast": "驱动器、可释放空间与容量预测",
+  "Drives": "驱动器",
   "Developer": "开发工具",
   "Dev clean": "开发缓存清理",
   "ML and dev caches": "机器学习与开发缓存",

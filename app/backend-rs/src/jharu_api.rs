@@ -133,10 +133,10 @@ enum Target<'a> {
     Docker(&'a DockerUse),
 }
 
-async fn scan_system() -> Result<crate::scanner::ScanResult, String> {
-    tokio::task::spawn_blocking(|| {
+async fn scan_system(force: bool) -> Result<crate::scanner::ScanResult, String> {
+    tokio::task::spawn_blocking(move || {
         let _busy = crate::autocare::activity();
-        crate::scanner::scan()
+        crate::scanner::scan_cached(force)
     })
     .await
     .map_err(|e| e.to_string())
@@ -180,6 +180,10 @@ async fn clean_paths(
                 Target::Other
             };
             clean_one(&mut out, &raw, &path, target, source.as_deref(), stamp);
+        }
+        if out.moved > 0 {
+            crate::deep::invalidate_cache();
+            crate::scanner::invalidate_cache();
         }
         out
     })
@@ -429,7 +433,7 @@ fn value<T: Serialize>(value: T) -> Result<Value, String> {
 pub async fn execute(command: &str, args: Value) -> Result<Value, String> {
     let app = AppHandle;
     match command {
-        "scan_system" => response(scan_system().await),
+        "scan_system" => response(scan_system(optional(&args, "force")?.unwrap_or(false)).await),
         "clean_paths" => response(clean_paths(
             arg(&args, "paths")?, optional(&args, "source")?, optional(&args, "stamps")?,
         ).await),
@@ -441,7 +445,15 @@ pub async fn execute(command: &str, args: Value) -> Result<Value, String> {
                     .map_err(|e| e.to_string()),
             )
         }
-        "deep_scan" => response(crate::deep::deep_scan(app, optional(&args, "path")?, arg(&args, "token")?).await),
+        "deep_scan" => response(
+            crate::deep::deep_scan(
+                app,
+                optional(&args, "path")?,
+                arg(&args, "token")?,
+                optional(&args, "force")?.unwrap_or(false),
+            )
+            .await,
+        ),
         "browser_scan" => response(crate::browsers::browser_scan().await),
         "list_apps" => response(crate::apps::list_apps().await),
         "app_leftovers" => response(
@@ -559,6 +571,9 @@ pub async fn execute(command: &str, args: Value) -> Result<Value, String> {
             crate::startup::set_startup_enabled(arg(&args, "ids")?, arg(&args, "enable")?).await,
         ),
         "overview_quick" => response(crate::overview::overview_quick(app).await),
+        "overview_map" => response(
+            crate::overview::overview_map(app, arg(&args, "root")?).await,
+        ),
         "overview_cleanable" => response(crate::overview::overview_cleanable().await),
         "overview_star_done" => response(crate::overview::overview_star_done(app).await),
         "process_list" => response(crate::processes::process_list().await),

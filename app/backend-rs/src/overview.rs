@@ -246,7 +246,7 @@ fn cleanable_impl() -> Vec<Source> {
     let mut dev = source("dev", "Dev caches", "dev");
     let mut models = source("models", "ML models", "models");
     let mut app = source("appdata", "Tool data", "dev");
-    for f in crate::scanner::scan().findings {
+    for f in crate::scanner::scan_cached(false).findings {
         let target = match f.category {
             Category::DevCache => &mut dev,
             Category::MlModels => &mut models,
@@ -286,6 +286,20 @@ pub async fn overview_quick(app: crate::jharu_host::AppHandle) -> Result<Quick, 
     tokio::task::spawn_blocking(move || quick_impl(dir.as_deref(), spacehistory::now()))
         .await
         .map_err(|e| e.to_string())
+}
+
+/// The newest top-level map of any drive's root, from its last Deep clean.
+pub async fn overview_map(
+    app: crate::jharu_host::AppHandle,
+    root: String,
+) -> Result<Option<SystemMap>, String> {
+    let dir = spacehistory::data_dir(&app);
+    tokio::task::spawn_blocking(move || {
+        let records = dir.map(|dir| spacehistory::load(&dir)).unwrap_or_default();
+        system_map(&records, &root)
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 pub async fn overview_cleanable() -> Result<Vec<Source>, String> {
@@ -351,7 +365,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn system_map_takes_the_newest_root_scan_and_top_level_folders() {
-        let records = vec![
+        let mut records = vec![
             snap(1, Some("C:\\"), &[("C:\\Old", 900)], 900),
             snap(2, Some("C:\\"), &[("C:\\Users", 500), ("C:\\Users\\x", 400), ("C:\\Windows", 200), ("C:\\Program Files", 100)], 900),
             snap(3, Some("C:\\Users"), &[("C:\\Users\\x", 450)], 900),
@@ -362,6 +376,11 @@ mod tests {
         assert_eq!(m.root, "C:");
         assert_eq!(m.folders.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), vec!["Users", "Windows", "Program Files"]);
         assert_eq!(m.other, 100, "used at the time of that scan, minus what is listed");
+        records.push(snap(5, Some("D:\\"), &[("D:\\Games", 400), ("D:\\Work", 100)], 600));
+        let d = system_map(&records, "D:").unwrap();
+        assert_eq!(d.root, "D:");
+        assert_eq!(d.folders.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), vec!["Games", "Work"]);
+        assert_eq!(d.other, 100);
         assert!(system_map(&[snap(1, None, &[], 10)], "C:\\").is_none(), "no Deep clean of C: yet");
     }
 

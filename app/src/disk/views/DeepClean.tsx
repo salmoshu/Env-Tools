@@ -31,8 +31,36 @@ const BASIS_HINT: Record<Verdict["basis"], string> = {
   unknown: "Env-Tools does not recognise this folder.",
 };
 
-export default function DeepClean({ onRecovered }: { onRecovered: (bytes: number) => void }) {
+interface DriveChoice {
+  mount: string;
+  total: number;
+  used: number;
+  free: number;
+  removable: boolean;
+  system: boolean;
+}
+
+function mountKey(mount: string): string {
+  return mount.replace(/[\\/]+$/, "").toLowerCase();
+}
+
+function driveRoot(mount: string): string {
+  if (!isWindows) return mount;
+  const trimmed = mount.trim();
+  if (/^[A-Za-z]:$/.test(trimmed)) return `${trimmed}\\`;
+  return trimmed;
+}
+
+export default function DeepClean({
+  onRecovered,
+  initialDrive,
+}: {
+  onRecovered: (bytes: number) => void;
+  initialDrive?: string;
+}) {
   useLang();
+  const [drives, setDrives] = useState<DriveChoice[]>([]);
+  const [root, setRoot] = useState<string | null>(null);
   const [crumbs, setCrumbs] = useState<string[]>([]);
   const [entries, setEntries] = useState<DeepEntry[]>([]);
   const [scanning, setScanning] = useState(false);
@@ -46,7 +74,8 @@ export default function DeepClean({ onRecovered }: { onRecovered: (bytes: number
   const currentPath = crumbs.length ? crumbs[crumbs.length - 1] : null;
 
   const scan = async (path: string | null, force = false) => {
-    const key = path ?? ROOT;
+    const target = path ?? root;
+    const key = target ?? ROOT;
     setError(null);
     if (force) cache.current.clear();
     if (cache.current.has(key)) {
@@ -62,7 +91,7 @@ export default function DeepClean({ onRecovered }: { onRecovered: (bytes: number
     setEntries([]);
     setScanning(true);
     try {
-      const result = await invoke<DeepEntry[]>("deep_scan", { path, token });
+      const result = await invoke<DeepEntry[]>("deep_scan", { path: target, token, force });
       if (activeToken.current === token) {
         cache.current.set(key, result);
         setEntries(result);
@@ -88,9 +117,38 @@ export default function DeepClean({ onRecovered }: { onRecovered: (bytes: number
         )
       );
     }).then((u) => (unlisten = u));
-    scan(null);
     return () => unlisten?.();
   }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    invoke<{ drives: DriveChoice[] }>("overview_quick")
+      .then((quick) => {
+        if (cancelled) return;
+        setDrives(quick.drives);
+        const fallback = quick.drives.find((d) => d.system) ?? quick.drives[0];
+        const wanted = initialDrive
+          ? quick.drives.find((d) => mountKey(d.mount) === mountKey(initialDrive)) ?? fallback
+          : fallback;
+        setRoot(driveRoot(wanted?.mount ?? (isWindows ? "C:" : "/")));
+      })
+      .catch((e) => {
+        if (cancelled) return;
+        setError(String(e));
+        setRoot(isWindows ? "C:\\" : "/");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [initialDrive]);
+
+  useEffect(() => {
+    if (!root) return;
+    activeToken.current = "";
+    setCrumbs([]);
+    cache.current.clear();
+    scan(null);
+  }, [root]);
 
   const navigate = (entry: DeepEntry) => {
     if (!entry.is_dir || cleaning || confirming) return;
@@ -131,6 +189,11 @@ export default function DeepClean({ onRecovered }: { onRecovered: (bytes: number
   const reveal = (path: string) =>
     invoke("reveal_path", { path }).catch((e) => setError(String(e)));
 
+  const pickDrive = (mount: string) => {
+    if (cleaning || confirming) return;
+    if (mountKey(mount) !== mountKey(root ?? "")) setRoot(mount);
+  };
+
   // A folder Env-Tools could not read measures less than it holds, maybe 0 B, so
   // the map draws it small or not at all: name it rather than let it vanish.
   const unreadable = entries.filter((e) => e.unreadable > 0);
@@ -162,6 +225,23 @@ export default function DeepClean({ onRecovered }: { onRecovered: (bytes: number
           {dt(cleaning ? "Cleaning…" : scanning ? "Scanning…" : "Rescan")}
         </button>
       </div>
+
+      {drives.length > 0 && (
+        <div className="deep-drives" role="group" aria-label={dt("Drives")}>
+          {drives.map((drive) => (
+            <button
+              key={drive.mount}
+              type="button"
+              className={`deep-drive${mountKey(drive.mount) === mountKey(root ?? "") ? " is-active" : ""}`}
+              onClick={() => pickDrive(drive.mount)}
+              disabled={cleaning || confirming !== null}
+            >
+              <strong>{drive.mount}</strong>
+              <span>{dt("{size} free", { size: formatBytes(drive.free) })}</span>
+            </button>
+          ))}
+        </div>
+      )}
 
       {error && (
         <div className="banner-error">

@@ -87,6 +87,7 @@ const AGENT_PROVIDERS = {
   codex: ["OpenAI Codex"],
   glm: ["GLM"],
   deepseek: ["DeepSeek"],
+  dsh: ["DeepSeek"],
   // ZCode 走智谱 GLM Coding Plan，筛选 zcode 时配额区显示 GLM 卡
   zcode: ["GLM"],
 };

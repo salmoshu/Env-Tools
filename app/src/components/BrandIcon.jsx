@@ -13,6 +13,7 @@ const AGENT_ICONS = {
   deepseek: deepseekIcon,
   glm: zaiIcon,
   zcode: zaiIcon,
+  dsh: deepseekIcon,
 };
 
 // OpenAI 结扣为黑色线条，暗色主题下需反色（styles.css .brand-icon-inv）
@@ -25,6 +26,7 @@ const PROVIDER_PATTERNS = [
   [/^glm|bigmodel|智谱/i, "glm"],
   [/kimi|moonshot/i, "kimi"],
   [/^omp/i, "omp"],
+  [/^dsh\b|deepseek harness/i, "dsh"],
 ];
 
 /** agent 名 / provider 名 / "kimi/k3-256k" 形式的模型名 → 图标键 */

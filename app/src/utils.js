@@ -132,6 +132,7 @@ export const AGENT_LABELS = {
   deepseek: "DeepSeek",
   omp: "OMP",
   zcode: "ZCode",
+  dsh: "DSH",
 };
 
 export const AGENT_COLORS = {
@@ -142,6 +143,7 @@ export const AGENT_COLORS = {
   deepseek: "#9b7ede",
   omp: "#2dd4bf",
   zcode: "#2563eb",
+  dsh: "#4f46e5",
   other: "#94a3b8",
 };
 

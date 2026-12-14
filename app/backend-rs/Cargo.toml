@@ -1,6 +1,6 @@
 [package]
 name = "env-tools-api"
-version = "0.8.7"
+version = "0.8.8"
 edition = "2021"
 description = "Env-Tools desktop local API gateway (axum): analytics/usage relay with single-flight caching"
 
@@ -31,6 +31,8 @@ sysinfo = "0.33"
 dirs = "5"
 plist = "1"
 blake3 = "1"
+# DeepSeek Harness 会话日志为 zstd 压缩的 JSONL（session.v4.jsonl.zstd）。
+zstd = "0.13"
 
 [target.'cfg(windows)'.dependencies]
 # 启动项 Run 键 / StartupApproved 开关 / 卸载表读取（Jharu startup.rs、apps.rs 同源方案）

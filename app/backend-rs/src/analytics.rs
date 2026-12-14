@@ -8,6 +8,7 @@
 //! 位置（offset）保留在本进程内存中，作为常驻服务重复请求只读取新增字节。
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -18,8 +19,8 @@ pub use daily::{Page, Period};
 
 pub const RECORD_RETENTION_DAYS: i64 = 400;
 pub const SESSION_CAP: usize = 500;
-pub const AGENTS: [&str; 8] = [
-    "all", "kimi", "kimi-work", "codex", "glm", "deepseek", "omp", "zcode",
+pub const AGENTS: [&str; 9] = [
+    "all", "kimi", "kimi-work", "codex", "glm", "deepseek", "omp", "zcode", "dsh",
 ];
 /// 速率卡全屏"活跃明细"窗口：近 1 天（15m/60m 速率 KPI 仍按各自短窗计算）
 pub const ACTIVE_WINDOW_SECS: i64 = 86_400;
@@ -38,6 +39,9 @@ pub enum Source {
     /// OMP Coding Agent（~/.omp/agent/sessions/**.jsonl 的 assistant 消息
     /// usage 记录；底层模型任意，统一归 omp agent）
     Omp,
+    /// DeepSeek Harness（$DSH_HOME 或 ~/.dsh 下 sessions/**/session.v*.jsonl[.zstd]
+    /// 的 assistant/message usage 记录；底层模型任意，统一归 dsh agent）
+    Dsh,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -135,7 +139,8 @@ struct ScanCache {
 // step.begin 配对；旧缓存里新版会话 gen_seconds 恒为 0（gen_rate=null
 // 回退墙钟口径），触发一次冷扫重建
 // v5：请求级配额账号归因，旧文件级 default/OMP 数据需重扫。
-const SCAN_CACHE_VERSION: u32 = 5;
+// v6：新增 DeepSeek Harness（dsh）会话源，旧缓存缺该来源。
+const SCAN_CACHE_VERSION: u32 = 6;
 
 impl AnalyticsState {
     /// Quota engines use a separate scan cache for recent reset windows.
@@ -530,6 +535,175 @@ pub(crate) fn parse_omp_line(line: &str, sid: &str) -> Option<TurnRecord> {
     })
 }
 
+// --- DeepSeek Harness（$DSH_HOME 或 ~/.dsh）---------------------------------
+// 会话日志为 zstd 压缩的 JSONL（session.v4.jsonl.zstd，也可能是未压缩的
+// .jsonl）。每个 assistant/message 带完整 usage：inputTokens 是未缓存输入，
+// cacheReadTokens / cacheWriteTokens 单列，totalTokens 为四者之和。生成时长
+// 取 stream 首个事件时间到消息完成时间（含 TTFT），与 Kimi/Codex 的请求
+// 计时口径一致；没有 stream 时回退到 request/header 或 step/start。
+
+#[derive(Default)]
+struct DshFile {
+    id: Option<String>,
+    cwd: Option<String>,
+    records: Vec<TurnRecord>,
+}
+
+/// DeepSeek Harness 会话日志文件名：session.v<版本>.jsonl，可选 .zstd。
+fn dsh_log_name(name: &str) -> bool {
+    let base = name.strip_suffix(".zstd").unwrap_or(name);
+    base.starts_with("session.v") && base.ends_with(".jsonl")
+}
+
+fn dsh_session_id(path: &Path) -> String {
+    path.parent()
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
+}
+
+fn dsh_reader(path: &Path) -> Result<Box<dyn std::io::BufRead>, String> {
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("zstd")) {
+        let decoder = zstd::stream::read::Decoder::new(std::io::BufReader::new(file))
+            .map_err(|e| e.to_string())?;
+        Ok(Box::new(std::io::BufReader::new(decoder)))
+    } else {
+        Ok(Box::new(std::io::BufReader::new(file)))
+    }
+}
+
+fn json_ms(value: &serde_json::Value) -> Option<i64> {
+    value.as_i64().or_else(|| value.as_f64().map(|v| v as i64))
+}
+
+fn dsh_stream_start(data: &serde_json::Value) -> Option<i64> {
+    data.get("stream")?
+        .as_array()?
+        .iter()
+        .filter_map(|item| item.get("time").and_then(json_ms))
+        .filter(|time| *time > 0)
+        .min()
+}
+
+fn parse_dsh_file(path: &Path) -> Result<DshFile, String> {
+    let mut reader = dsh_reader(path)?;
+    let mut out = DshFile::default();
+    let mut fallback_sid = dsh_session_id(path);
+    let mut provider = String::new();
+    let mut current_model = String::new();
+    let mut pending_ms = 0i64;
+    let mut seen_ids = HashSet::new();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let read = reader.read_line(&mut line).map_err(|e| e.to_string())?;
+        if read == 0 {
+            break;
+        }
+        let line = line.trim_end_matches(['\n', '\r']);
+        if !line.contains("\"assistant/message\"")
+            && !line.contains("\"model/selection\"")
+            && !line.contains("\"request/header\"")
+            && !line.contains("\"step/start\"")
+            && !line.contains("\"type\":\"session\"")
+        {
+            continue;
+        }
+        let Ok(rec) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+        match rec.get("type").and_then(|v| v.as_str()).unwrap_or("") {
+            "session" => {
+                if let Some(id) = rec.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                    out.id = Some(id.to_string());
+                }
+                if let Some(cwd) = rec.get("cwd").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                    out.cwd = Some(cwd.to_string());
+                }
+            }
+            "model/selection" => {
+                let data = rec.get("data");
+                if let Some(p) = data.and_then(|d| d.get("provider")).and_then(|v| v.as_str()) {
+                    provider = p.to_string();
+                }
+                if let Some(m) = data.and_then(|d| d.get("model")).and_then(|v| v.as_str()) {
+                    current_model = m.to_string();
+                }
+            }
+            "request/header" => {
+                let config = rec.pointer("/data/header/config");
+                if let Some(p) = config.and_then(|c| c.get("provider")).and_then(|v| v.as_str()) {
+                    provider = p.to_string();
+                }
+                if let Some(m) = config.and_then(|c| c.get("model")).and_then(|v| v.as_str()) {
+                    current_model = m.to_string();
+                }
+                pending_ms = rec.get("time").and_then(json_ms).unwrap_or(pending_ms);
+            }
+            "step/start" => {
+                pending_ms = rec.get("time").and_then(json_ms).unwrap_or(pending_ms);
+            }
+            "assistant/message" => {
+                let Some(data) = rec.get("data") else { continue };
+                let Some(usage) = data.get("usage").filter(|u| u.is_object()) else { continue };
+                let Some(raw_ts) = rec.get("time").and_then(json_ms) else { continue };
+                let Some(ts) = normalize_ts(raw_ts) else { continue };
+                if let Some(id) = data.pointer("/message/id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                    if !seen_ids.insert(id.to_string()) {
+                        continue;
+                    }
+                }
+                let source = data.pointer("/message/source");
+                let source_model = source.and_then(|s| s.get("model")).and_then(|v| v.as_str()).unwrap_or("");
+                let source_provider = source.and_then(|s| s.get("provider")).and_then(|v| v.as_str()).unwrap_or("");
+                let model_name = if !source_model.is_empty() { source_model } else { &current_model };
+                let model_provider = if !source_provider.is_empty() { source_provider } else { &provider };
+                let model = if !model_name.is_empty() && !model_provider.is_empty() {
+                    format!("{model_provider}/{model_name}")
+                } else if !model_name.is_empty() {
+                    model_name.to_string()
+                } else {
+                    "(unknown)".to_string()
+                };
+                let start_ms = dsh_stream_start(data).or((pending_ms > 0).then_some(pending_ms));
+                let mut gen_seconds = start_ms
+                    .filter(|start| raw_ts > *start)
+                    .map(|start| (raw_ts - start) as f64 / 1000.0)
+                    .unwrap_or(0.0);
+                if !(0.0..=CODEX_SPAN_MAX_SECS).contains(&gen_seconds) {
+                    gen_seconds = 0.0;
+                }
+                out.records.push(TurnRecord {
+                    ts,
+                    model,
+                    input: count_field(usage, "inputTokens"),
+                    output: count_field(usage, "outputTokens"),
+                    cache_read: count_field(usage, "cacheReadTokens"),
+                    cache_creation: count_field(usage, "cacheWriteTokens"),
+                    sid: fallback_sid.clone(),
+                    quota_account: None,
+                    gen_seconds,
+                });
+                pending_ms = 0;
+            }
+            _ => {}
+        }
+    }
+    if let Some(id) = out.id.clone() {
+        if id != fallback_sid {
+            for record in &mut out.records {
+                record.sid = id.clone();
+            }
+            fallback_sid = id;
+        }
+    }
+    for record in &mut out.records {
+        if record.sid.is_empty() {
+            record.sid = fallback_sid.clone();
+        }
+    }
+    Ok(out)
+}
+
 /// omp 会话文件名形如 2026-10-11T12-52-59-489Z_<uuid>.jsonl，
 /// 取末段 uuid 作会话 ID（展示友好，同文件唯一）
 fn omp_session_id(path: &Path) -> String {
@@ -869,6 +1043,7 @@ pub fn cli_of(source: Source) -> &'static str {
         Source::Codex => "codex",
         Source::ZCode => "zcode",
         Source::Omp => "omp",
+        Source::Dsh => "dsh",
     }
 }
 
@@ -968,6 +1143,9 @@ pub fn agent_of(source: Source, model: &str) -> &'static str {
     if source == Source::KimiWork {
         return "kimi-work";
     }
+    if source == Source::Dsh {
+        return "dsh";
+    }
     let lowered = model.to_lowercase();
     if lowered.contains("glm") || lowered.contains("zhipu") || lowered.starts_with("zai/") {
         "glm"
@@ -989,7 +1167,7 @@ pub fn quota_provider_of(source: Source, model: &str) -> Option<&'static str> {
         Source::Kimi | Source::KimiWork => Some("kimi"),
         Source::Codex => Some("codex"),
         Source::ZCode => Some("glm"),
-        Source::Omp => {
+        Source::Omp | Source::Dsh => {
             let lowered = model.to_lowercase();
             if lowered.contains("kimi") {
                 Some("kimi")
@@ -1017,7 +1195,7 @@ fn quota_account_for_home(source: Source, home: &Path) -> String {
         Source::Kimi | Source::KimiWork => crate::accounts::Provider::Kimi,
         Source::Codex => crate::accounts::Provider::Codex,
         Source::ZCode => crate::accounts::Provider::Glm,
-        Source::Omp => return "unknown".to_string(),
+        Source::Omp | Source::Dsh => return "unknown".to_string(),
     };
     crate::accounts::profiles(provider)
         .into_iter()
@@ -1086,9 +1264,22 @@ struct ActiveModelRow {
     last: i64,
     gen_seconds: f64,
     timed_output: i64,
-    latest_gen_rate: Option<f64>,
+    /// 最近 30 秒内带计时的请求样本（output + 生成秒数），用于短窗平滑
+    rate_samples: Vec<RateSample>,
     sample_at: i64,
 }
+
+#[derive(Clone, Copy)]
+struct RateSample {
+    ts: i64,
+    output: i64,
+    seconds: f64,
+}
+
+/// 速率展示使用短时滑窗：最近 30 秒内已完成请求的输出 token ÷ 用时之和。
+/// 单次请求的波动（短回答、思考/工具暂停）会被相邻请求平均，窗口滑动
+/// 又能在模型/负载变化后很快跟上；窗口内没有计时样本时才回退到整段均值。
+const RATE_SMOOTH_WINDOW_SECS: i64 = 30;
 
 impl ActiveModelRow {
     fn add(&mut self, record: &TurnRecord, total: i64) {
@@ -1097,14 +1288,35 @@ impl ActiveModelRow {
         self.requests += 1;
         self.first = self.first.min(record.ts);
         self.last = self.last.max(record.ts);
-        if let Some(rate) = token_rate(record.output, record.gen_seconds).filter(|_| record.ts >= self.sample_at) {
-            self.latest_gen_rate = Some(rate);
-            self.sample_at = record.ts;
+        if record.gen_seconds > 0.0 && record.output > 0 {
+            let latest = self.sample_at.max(record.ts);
+            self.sample_at = latest;
+            self.rate_samples.push(RateSample {
+                ts: record.ts,
+                output: record.output,
+                seconds: record.gen_seconds,
+            });
+            self.rate_samples
+                .retain(|sample| sample.ts >= latest - RATE_SMOOTH_WINDOW_SECS);
         }
         if record.gen_seconds > 0.0 {
             self.gen_seconds += record.gen_seconds;
             self.timed_output += record.output;
         }
+    }
+
+    fn smoothed_gen_rate(&self) -> Option<f64> {
+        if self.sample_at <= 0 || self.rate_samples.is_empty() {
+            return None;
+        }
+        let (output, seconds) = self
+            .rate_samples
+            .iter()
+            .filter(|sample| sample.ts >= self.sample_at - RATE_SMOOTH_WINDOW_SECS)
+            .fold((0i64, 0.0), |(output, seconds), sample| {
+                (output + sample.output, seconds + sample.seconds)
+            });
+        token_rate(output, seconds)
     }
 }
 
@@ -1156,7 +1368,39 @@ impl AnalyticsState {
         kimi_work_homes: &[PathBuf],
         now: i64,
     ) -> bool {
-        self.scan_impl(kimi_homes, codex_homes, zcode_homes, omp_homes, kimi_work_homes, now, false)
+        self.scan_all_full(
+            kimi_homes,
+            codex_homes,
+            zcode_homes,
+            omp_homes,
+            kimi_work_homes,
+            &[],
+            now,
+        )
+    }
+
+    /// scan_all 的 DeepSeek Harness 扩展版：dsh_homes 为 $DSH_HOME / ~/.dsh 根。
+    #[allow(clippy::too_many_arguments)]
+    pub fn scan_all_full(
+        &mut self,
+        kimi_homes: &[PathBuf],
+        codex_homes: &[PathBuf],
+        zcode_homes: &[PathBuf],
+        omp_homes: &[PathBuf],
+        kimi_work_homes: &[PathBuf],
+        dsh_homes: &[PathBuf],
+        now: i64,
+    ) -> bool {
+        self.scan_impl(
+            kimi_homes,
+            codex_homes,
+            zcode_homes,
+            omp_homes,
+            kimi_work_homes,
+            dsh_homes,
+            now,
+            false,
+        )
     }
 
     /// 独立速率流仅跟踪最近活跃的日志。它不写历史缓存，也不重复扫整段旧会话。
@@ -1169,7 +1413,38 @@ impl AnalyticsState {
         kimi_work_homes: &[PathBuf],
         now: i64,
     ) {
-        self.scan_impl(kimi_homes, codex_homes, zcode_homes, omp_homes, kimi_work_homes, now, true);
+        self.scan_live_full(
+            kimi_homes,
+            codex_homes,
+            zcode_homes,
+            omp_homes,
+            kimi_work_homes,
+            &[],
+            now,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn scan_live_full(
+        &mut self,
+        kimi_homes: &[PathBuf],
+        codex_homes: &[PathBuf],
+        zcode_homes: &[PathBuf],
+        omp_homes: &[PathBuf],
+        kimi_work_homes: &[PathBuf],
+        dsh_homes: &[PathBuf],
+        now: i64,
+    ) {
+        self.scan_impl(
+            kimi_homes,
+            codex_homes,
+            zcode_homes,
+            omp_homes,
+            kimi_work_homes,
+            dsh_homes,
+            now,
+            true,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1180,6 +1455,7 @@ impl AnalyticsState {
         zcode_homes: &[PathBuf],
         omp_homes: &[PathBuf],
         kimi_work_homes: &[PathBuf],
+        dsh_homes: &[PathBuf],
         now: i64,
         live: bool,
     ) -> bool {
@@ -1428,6 +1704,99 @@ impl AnalyticsState {
                 }
             }
         }
+        // --- DeepSeek Harness（$DSH_HOME / ~/.dsh）---
+        // 会话文件写完后可能整体重压缩，压缩字节无法按偏移续读；按文件大小
+        // 判断是否变化，有变化就整份解压重放并替换该文件记录（与截断重写
+        // 的语义相同）。会话文件通常很小，重放比误读压缩流可靠。
+        for home in dsh_homes {
+            let root = home.join("sessions");
+            let quota_account = quota_account_for_home(Source::Dsh, home);
+            let files = if discover {
+                wire_files(&root, dsh_log_name)
+                    .into_iter()
+                    .filter(|p| !live || recent_modified(p, cutoff))
+                    .collect::<Vec<_>>()
+            } else {
+                self.files
+                    .iter()
+                    .filter(|(key, state)| {
+                        state.source == Source::Dsh && Path::new(key).starts_with(&root)
+                    })
+                    .map(|(key, _)| PathBuf::from(key))
+                    .collect()
+            };
+            for session_file in files {
+                let key = session_file.to_string_lossy().to_string();
+                if !seen.insert(key.clone()) {
+                    continue;
+                }
+                if !self.files.contains_key(&key) {
+                    self.files.insert(
+                        key.clone(),
+                        FileState {
+                            offset: 0,
+                            records: Vec::new(),
+                            source: Source::Dsh,
+                            quota_account: quota_account.clone(),
+                            cwds: HashMap::new(),
+                            pending_llm_ms: 0,
+                            codex_boundary_ms: 0,
+                            pending_span_secs: 0.0,
+                            live_usage: None,
+                            current_model: String::new(),
+                        },
+                    );
+                    dirty = true;
+                }
+                let size = std::fs::metadata(&session_file)
+                    .map(|m| m.len() as i64)
+                    .unwrap_or(-1);
+                if size < 0 {
+                    continue;
+                }
+                let state = self.files.get_mut(&key).unwrap();
+                if state.quota_account != quota_account {
+                    state.quota_account = quota_account.clone();
+                    dirty = true;
+                }
+                if state.offset == size && size > 0 {
+                    continue;
+                }
+                let parsed = match parse_dsh_file(&session_file) {
+                    Ok(parsed) => parsed,
+                    Err(err) => {
+                        eprintln!(
+                            "[analytics] dsh session scan failed ({}): {err}",
+                            session_file.display()
+                        );
+                        continue;
+                    }
+                };
+                state.records.clear();
+                state.cwds.clear();
+                state.current_model.clear();
+                state.pending_llm_ms = 0;
+                state.codex_boundary_ms = 0;
+                state.pending_span_secs = 0.0;
+                state.live_usage = None;
+                let sid = parsed.id.unwrap_or_else(|| dsh_session_id(&session_file));
+                if let Some(cwd) = parsed.cwd {
+                    state.cwds.insert(sid, cwd);
+                }
+                for mut record in parsed.records {
+                    if let Some(provider) = quota_provider_of(Source::Dsh, &record.model) {
+                        record.quota_account = Some(quota_active_account(provider));
+                    }
+                    state.records.push(record);
+                }
+                state.offset = size;
+                if index_history {
+                    self.history.update(&key, state, &self.session_index, 0, true);
+                }
+                state.records.retain(|record| normalize_ts(record.ts).is_some_and(|ts| ts >= cutoff));
+                dirty = true;
+            }
+        }
         // 只有遍历完所有 profile / WSL 根目录，才知道文件真的消失。
         // 逐根标记会让同一来源的其它根在每次轮询都被从 0 重新解析。
         if discover {
@@ -1640,7 +2009,7 @@ impl AnalyticsState {
                 }
                 let work_dir = if matches!(
                     state.source,
-                    Source::Codex | Source::ZCode | Source::Omp
+                    Source::Codex | Source::ZCode | Source::Omp | Source::Dsh
                 ) {
                     state
                         .cwds
@@ -1904,7 +2273,7 @@ impl AnalyticsState {
                     // 输出速率为基础（业界吞吐标准：以输出 token 计量）
                     "rate": rate,
                     "gen_rate": gen_rate,
-                    "latest_gen_rate": model_stat.and_then(|m| m.latest_gen_rate),
+                    "latest_gen_rate": model_stat.and_then(|m| m.smoothed_gen_rate()),
                     "sample_at": model_stat.map(|m| m.sample_at).filter(|at| *at > 0),
                     "total": s.total,
                     "output": s.output,
@@ -1963,7 +2332,7 @@ impl AnalyticsState {
                                     "requests": m.requests,
                                     "rate": span_rate(m.output, m.first, m.last),
                                     "gen_rate": tpot_rate(m.timed_output, m.gen_seconds),
-                                    "latest_gen_rate": m.latest_gen_rate,
+                                    "latest_gen_rate": m.smoothed_gen_rate(),
                                     "sample_at": (m.sample_at > 0).then_some(m.sample_at),
                                     "last": m.last,
                                 })
@@ -2282,4 +2651,44 @@ fn content_hash(payload: &serde_json::Value) -> String {
         hash = hash.wrapping_mul(0x100000001b3);
     }
     format!("{hash:016x}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(ts: i64, output: i64, seconds: f64) -> TurnRecord {
+        TurnRecord {
+            ts,
+            model: "m".into(),
+            input: 0,
+            output,
+            cache_read: 0,
+            cache_creation: 0,
+            sid: "s".into(),
+            quota_account: None,
+            gen_seconds: seconds,
+        }
+    }
+
+    #[test]
+    fn latest_rate_is_a_short_rolling_window() {
+        let mut row = ActiveModelRow::default();
+        // 50 tok/s, then 10 tok/s, then 50 tok/s within the window.
+        row.add(&record(1_000, 100, 2.0), 100);
+        row.add(&record(1_002, 10, 1.0), 10);
+        row.add(&record(1_006, 100, 2.0), 100);
+        let rate = row.smoothed_gen_rate().unwrap();
+        assert!((rate - 42.0).abs() < 0.05, "windowed rate = {rate}");
+
+        // A request older than 30 seconds no longer affects the display.
+        row.add(&record(1_040, 60, 2.0), 60);
+        let rate = row.smoothed_gen_rate().unwrap();
+        assert!((rate - 30.0).abs() < 0.05, "window slid past the older requests: {rate}");
+
+        // Old out-of-order records are still ignored after the window moves.
+        row.add(&record(1_001, 10_000, 1.0), 10_000);
+        let rate = row.smoothed_gen_rate().unwrap();
+        assert!((rate - 30.0).abs() < 0.05, "stale record was not counted: {rate}");
+    }
 }

@@ -27,7 +27,11 @@ import { dt, useLang } from "./i18n";
 
 const { main, groups, tools } = diskNavigation(isWindows);
 const NAV = [{ group: "", items: main }];
-const KEPT = ["worktrees", "projects", "system", "dupes", "sandboxes", "ai", "speed", "junk"];
+const KEPT = [
+  "worktrees", "projects", "system", "dupes", "sandboxes", "ai", "speed", "junk",
+  "dev", "models", "python", "browsers", "desktop", "uninstall", "startup",
+  "health", "history",
+];
 
 function About() {
   useLang();
@@ -43,6 +47,7 @@ function About() {
 export default function DiskApp() {
   useLang();
   const [view, setView] = useState("overview");
+  const [focusDrive, setFocusDrive] = useState<string | undefined>(undefined);
   const [query, setQuery] = useState("");
   const scroll = useRef<HTMLDivElement>(null);
   const returnTo = useRef<string | null>(null);
@@ -52,9 +57,10 @@ export default function DiskApp() {
   const [released, setReleased] = useState(0);
   const [opened, setOpened] = useState<Set<string>>(() => new Set());
 
-  const navigate = (next: string) => {
+  const navigate = (next: string, drive?: string) => {
     if (!tools.has(next) && !main.some(item => item.id === next)) return;
     if (view !== "more" || next === "more") setQuery("");
+    setFocusDrive(drive);
     setView(next);
   };
 
@@ -122,25 +128,25 @@ export default function DiskApp() {
           </div>}
         </div>}
         {view === "overview" && <Overview onNavigate={navigate} />}
-        {view === "dev" && <DevClean onRecovered={addMoved} />}
-        {view === "models" && <Models onRecovered={addMoved} />}
-        {view === "python" && <Python onRecovered={addMoved} />}
+        {kept("dev", <DevClean onRecovered={addMoved} />)}
+        {kept("models", <Models onRecovered={addMoved} />)}
+        {kept("python", <Python onRecovered={addMoved} />)}
         {kept("projects", <Projects onRecovered={addMoved} />)}
         {kept("worktrees", <Worktrees onRecovered={addMoved} />)}
         {kept("ai", <AiTools onRecovered={addMoved} onOpen={navigate} />)}
-        {view === "deep" && <DeepClean onRecovered={addMoved} />}
+        {view === "deep" && <DeepClean onRecovered={addMoved} initialDrive={focusDrive} />}
         {kept("dupes", <Duplicates onRecovered={addMoved} />)}
         {kept("sandboxes", <Sandboxes onRecovered={addMoved} />)}
         {kept("system", <SystemSpace onRecovered={addReleased} />)}
         {kept("junk", <Junk onRecovered={addMoved} />)}
-        {view === "desktop" && <Desktop onRecovered={addMoved} />}
-        {view === "browsers" && <Browsers onRecovered={addMoved} />}
+        {kept("desktop", <Desktop onRecovered={addMoved} />)}
+        {kept("browsers", <Browsers onRecovered={addMoved} />)}
         {view === "bin" && <RecycleBin onRecovered={addReleased} />}
-        {view === "uninstall" && <Uninstaller onRecovered={addMoved} />}
+        {kept("uninstall", <Uninstaller onRecovered={addMoved} />)}
         {kept("speed", <Speed />)}
-        {view === "startup" && <Startup />}
-        {view === "health" && <DriveHealth />}
-        {view === "history" && <History onRecovered={addMoved} />}
+        {kept("startup", <Startup />)}
+        {kept("health", <DriveHealth />)}
+        {kept("history", <History onRecovered={addMoved} />)}
         {view === "about" && <About />}
       </main></div>
     </div>

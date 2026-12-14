@@ -302,6 +302,16 @@ fn omp_home() -> PathBuf {
     default_home(".omp")
 }
 
+fn dsh_home() -> PathBuf {
+    if let Some(home) = std::env::var_os("DSH_HOME") {
+        let text = home.to_string_lossy();
+        if !text.trim().is_empty() {
+            return PathBuf::from(home);
+        }
+    }
+    default_home(".dsh")
+}
+
 fn default_home(dot_dir: &str) -> PathBuf {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
@@ -315,17 +325,20 @@ struct ScanHomes {
     zcode: Vec<PathBuf>,
     omp: Vec<PathBuf>,
     kimi_work: Vec<PathBuf>,
+    dsh: Vec<PathBuf>,
     wsl_count: usize,
     coverage_key: String,
 }
 
 fn scan_homes(aggregate: bool, wsl_distro: Option<&str>) -> ScanHomes {
-    let (mut kimi, mut codex, mut zcode, mut omp) = (vec![], vec![], vec![], vec![]);
+    let (mut kimi, mut codex, mut zcode, mut omp, mut dsh) =
+        (vec![], vec![], vec![], vec![], vec![]);
     if wsl_distro.is_none() {
         kimi.extend(accounts::profiles(accounts::Provider::Kimi).into_iter().map(|a| a.home));
         codex.extend(settings::codex_accounts().into_iter().map(|a| a.home));
         zcode.push(settings::local_home());
         omp.push(omp_home());
+        dsh.push(dsh_home());
     }
     // Each scan enumerates WSL homes once, regardless of the number of agents.
     let wsl_homes = match wsl_distro {
@@ -348,9 +361,19 @@ fn scan_homes(aggregate: bool, wsl_distro: Option<&str>) -> ScanHomes {
         kimi.extend([home.join(".kimi-code"), home.join(".kimi")]);
         codex.push(home.join(".codex"));
         omp.push(home.join(".omp"));
+        dsh.push(home.join(".dsh"));
         zcode.push(home);
     }
-    ScanHomes { kimi, codex, zcode, omp, kimi_work: kimi_work_homes(wsl_distro), wsl_count: wsl_home_count, coverage_key }
+    ScanHomes {
+        kimi,
+        codex,
+        zcode,
+        omp,
+        kimi_work: kimi_work_homes(wsl_distro),
+        dsh,
+        wsl_count: wsl_home_count,
+        coverage_key,
+    }
 }
 
 fn scan_analytics(
@@ -360,7 +383,19 @@ fn scan_analytics(
     now: i64,
 ) -> (bool, usize, String) {
     let homes = scan_homes(aggregate, wsl_distro);
-    (engine.scan_all(&homes.kimi, &homes.codex, &homes.zcode, &homes.omp, &homes.kimi_work, now), homes.wsl_count, homes.coverage_key)
+    (
+        engine.scan_all_full(
+            &homes.kimi,
+            &homes.codex,
+            &homes.zcode,
+            &homes.omp,
+            &homes.kimi_work,
+            &homes.dsh,
+            now,
+        ),
+        homes.wsl_count,
+        homes.coverage_key,
+    )
 }
 
 fn scan_scope(
@@ -528,7 +563,15 @@ async fn analytics_rate(
                     engine.rate_homes = Some((Instant::now(), scan_homes(aggregate, wsl.as_deref())));
                 }
                 let (_, homes) = engine.rate_homes.as_ref().unwrap();
-                engine.state.scan_live(&homes.kimi, &homes.codex, &homes.zcode, &homes.omp, &homes.kimi_work, now.timestamp());
+                engine.state.scan_live_full(
+                    &homes.kimi,
+                    &homes.codex,
+                    &homes.zcode,
+                    &homes.omp,
+                    &homes.kimi_work,
+                    &homes.dsh,
+                    now.timestamp(),
+                );
                 engine.scan_finished = Some(Instant::now());
             }
             let mut payload = engine.state.aggregate(2, &agent, now);

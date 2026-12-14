@@ -108,7 +108,7 @@ impl History {
                     let row: Value = serde_json::from_str(&line).ok()?;
                     normalize_ts(row.get("time")?.as_f64()? as i64)
                 }
-                Source::ZCode => None,
+                Source::ZCode | Source::Dsh => None,
             }
         });
         if start.is_some_and(|ts| ts >= cutoff) {

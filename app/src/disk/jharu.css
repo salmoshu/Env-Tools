@@ -3260,3 +3260,72 @@ body.disk-gadget-window { background: transparent !important; }
 .jharu-root.gadget-root { min-height: 0; height: 100vh; background: transparent; overflow: visible; }
 .jharu-root.gadget-root .g-shell { -webkit-app-region: drag; }
 .jharu-root.gadget-root button { -webkit-app-region: no-drag; }
+
+/* Clickable drive cards in Overview */
+.jharu-root .ov-drive {
+  border: 0;
+  border-radius: 10px;
+  padding: 8px 10px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  transition: background 0.15s ease, box-shadow 0.15s ease;
+}
+.jharu-root .ov-drive:hover {
+  background: var(--surface-2);
+}
+.jharu-root .ov-drive.is-active {
+  background: var(--accent-bg);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+.jharu-root .ov-drive:focus-visible,
+.jharu-root .deep-drive:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Drive picker in Space analysis */
+.jharu-root .deep-drives {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0 0 12px;
+}
+.jharu-root .deep-drive {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.jharu-root .deep-drive strong {
+  font-size: 13px;
+  font-weight: 600;
+}
+.jharu-root .deep-drive span {
+  font-size: 11px;
+  color: var(--text-2);
+}
+.jharu-root .deep-drive:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+.jharu-root .deep-drive.is-active {
+  border-color: var(--accent);
+  background: var(--accent-bg);
+  color: var(--accent);
+}
+.jharu-root .deep-drive.is-active span {
+  color: var(--accent);
+}
+.jharu-root .deep-drive:disabled {
+  opacity: 0.55;
+  cursor: default;
+}

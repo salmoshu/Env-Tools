@@ -2,9 +2,11 @@ use crate::places::{verdict, Signals, Verdict};
 use crate::safety::Facts;
 use crate::usage::{Seen, Usage};
 use serde::Serialize;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use crate::jharu_host::Emitter;
 
 #[derive(Serialize, Clone)]
@@ -45,6 +47,28 @@ pub fn default_root() -> PathBuf {
     return PathBuf::from("C:\\");
     #[cfg(not(target_os = "windows"))]
     return PathBuf::from("/");
+}
+
+/// Deep clean of a drive takes minutes. Re-opening the page asks for the same
+/// folders again, so a fresh result is reused briefly; an explicit Rescan
+/// (`force`) always measures again. Any successful clean invalidates it.
+const DEEP_CACHE_TTL: Duration = Duration::from_secs(120);
+
+type DeepCache = HashMap<String, (Instant, Vec<DeepEntry>)>;
+
+fn deep_cache() -> &'static Mutex<DeepCache> {
+    static CACHE: OnceLock<Mutex<DeepCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cache_key(root: &Path) -> String {
+    root.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase()
+}
+
+pub fn invalidate_cache() {
+    if let Ok(mut cache) = deep_cache().lock() {
+        cache.clear();
+    }
 }
 
 /// Paths that must never be descended into when measuring: separate volumes,
@@ -300,10 +324,21 @@ pub async fn deep_scan(
     app: crate::jharu_host::AppHandle,
     path: Option<String>,
     token: String,
+    force: bool,
 ) -> Result<Vec<DeepEntry>, String> {
     tokio::task::spawn_blocking(move || {
         let _busy = crate::autocare::activity();
         let root = path.map(PathBuf::from).unwrap_or_else(default_root);
+        let key = cache_key(&root);
+        if !force {
+            if let Ok(cache) = deep_cache().lock() {
+                if let Some((at, entries)) = cache.get(&key) {
+                    if at.elapsed() < DEEP_CACHE_TTL {
+                        return Ok(entries.clone());
+                    }
+                }
+            }
+        }
         let mut children: Vec<PathBuf> = std::fs::read_dir(&root)
             .map_err(|e| format!("Cannot read {}: {e}", root.display()))?
             .flatten()
@@ -361,6 +396,10 @@ pub async fn deep_scan(
 
         entries.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
         crate::spacehistory::record_deep(&app, &root, &entries);
+        if let Ok(mut cache) = deep_cache().lock() {
+            cache.retain(|_, (at, _)| at.elapsed() < DEEP_CACHE_TTL);
+            cache.insert(key, (Instant::now(), entries.clone()));
+        }
         Ok(entries)
     })
     .await

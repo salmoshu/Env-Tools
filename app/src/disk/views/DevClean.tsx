@@ -51,12 +51,12 @@ export default function DevClean({ onRecovered }: { onRecovered: (bytes: number)
   const [cleaning, setCleaning] = useState<string | null>(null);
   const scanId = useRef(0);
 
-  const runScan = async () => {
+  const runScan = async (force = false) => {
     const id = ++scanId.current;
     setScanning(true);
     setError(null);
     try {
-      const scanned = await invoke<ScanResult>("scan_system");
+      const scanned = await invoke<ScanResult>("scan_system", { force });
       if (scanId.current !== id) return;
       setResult(scanned);
       // Where the scan could only estimate what clearing frees (hard links
@@ -170,7 +170,7 @@ export default function DevClean({ onRecovered }: { onRecovered: (bytes: number)
           <h2 className="view-title">{dt("Dev clean")}</h2>
           <p className="view-sub">{dt("Known developer and ML cache locations")}</p>
         </div>
-        <button className="btn" onClick={runScan} disabled={scanning || !!cleaning || !!confirming}>
+        <button className="btn" onClick={() => runScan(true)} disabled={scanning || !!cleaning || !!confirming}>
           {dt(scanning ? "Scanning…" : "Rescan")}
         </button>
       </div>

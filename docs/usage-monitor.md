@@ -204,9 +204,16 @@ v0.7.48 起，Windows 本机还会自动扫描 Kimi Work 内嵌内核的
 `Kimi Work` agent 展示；可用 `KIMI_WORK_HOME` 覆盖该数据根目录。统计覆盖写入这些
 本地日志的 Agent/Work 会话，不代表未落本地日志的云端对话。
 
+v0.8.8 起支持 DeepSeek Harness（dsh）：自动扫描 `$DSH_HOME`（未设置时为
+`~/.dsh`）下的 `sessions/**/session.v*.jsonl(.zstd)`，按会话头部的工作目录
+归入项目，读取 `assistant/message` 中的 input/output/cacheRead/cacheWrite
+用量，并以独立 `DeepSeek Harness` agent 展示。旧格式或未压缩的 `.jsonl`
+同样支持；WSL 目标会读取对应用户主目录下的 `.dsh`。
+
 - KPI 卡片包括近 7 天 token、今日 token、今日缓存命中率和 Token 速率。
-  速率卡约每 5 秒独立读取活跃日志，优先显示最新已完成请求的实测速率。日志
-  缺少请求级计时时回退到可用的会话速率或吞吐。Codex 的请求计时可能包含首 token
+  速率卡约每 5 秒独立读取活跃日志，用最近 30 秒内已完成请求的输出 token 与
+  生成时长之和计算短窗平均速率，避免单次请求让数字频繁跳动，同时及时跟随
+  模型与负载变化。日志缺少请求级计时时回退到可用的会话速率或吞吐。Codex 的请求计时可能包含首 token
   等待，正在生成但尚未写入用量事件的请求不会提前显示速率。
   卡片足够宽时显示项目、`Agent/模型` 与速率，窄窗口只显示项目和速率。
   同名项目以 #1/#2 区分，悬浮可查看完整会话 ID。Agent 取实际产生会话的 CLI
