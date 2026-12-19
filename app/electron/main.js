@@ -47,7 +47,8 @@ const BOARD_MIN_HEIGHT = 78; // 38px 标题栏和一行额度
 // 需要通过 powershell.exe 调 SetWindowPos 在 Windows 侧置顶
 const IS_WSL = Boolean(process.env.WSL_DISTRO_NAME || process.env.WSL_INTEROP);
 const WSL_BACKEND = process.env.AI_USAGE_MONITOR_BACKEND === "wsl";
-let WSL_DISTRO = process.env.AI_USAGE_MONITOR_WSL_DISTRO || "";
+// 已启动的后端绑定启动时的发行版。保存外观等偏好不能清空或切换它。
+const WSL_DISTRO = process.env.AI_USAGE_MONITOR_WSL_DISTRO || "";
 // WSL 仓库锚点路径（现为 <repo>/app/backend-rs/Cargo.toml）；
 // 兼容旧启动器传入的 usage_monitor.py 路径与旧环境变量名。
 const WSL_REPO_MARK = process.env.ENV_TOOLS_WSL_REPO_MARK || process.env.AI_USAGE_MONITOR_WSL_SCRIPT || "";
@@ -721,6 +722,7 @@ function wslCommand(distro, args, { input = null, timeoutMs = 30000, interactive
 
 // 本机操作系统的展示名（Win11 探测：build >= 22000）
 function currentOsLabel() {
+  if (WSL_BACKEND && WSL_DISTRO) return `WSL · ${WSL_DISTRO}`;
   if (process.platform === "win32") {
     const build = Number((os.release().split(".")[2] || "0"));
     return build >= 22000 ? "Windows 11" : "Windows 10";
@@ -730,7 +732,7 @@ function currentOsLabel() {
 }
 
 const { loadConnections, resolveTargetAgent } = require("./sshTargets.js").registerTargets({
-  ipcMain, app, currentOsLabel, hasBackend: () => Boolean(backendPort), findLinuxAgentBinary, fetchWithTimeout,
+  ipcMain, app, currentOsLabel, hostname: os.hostname(), hasBackend: () => Boolean(backendPort), findLinuxAgentBinary, fetchWithTimeout,
   listDistros: process.platform === "win32" && !WSL_BACKEND ? listWslDistroNames : null,
 });
 
@@ -764,9 +766,10 @@ handleLocal("quota-reset", async (_event, provider, resetType, accountId) => {
       ? "/api/quota/reset/codex"
       : null;
   if (!path) return { ok: false, error: `unknown provider: ${provider}` };
+  if (typeof accountId !== "string" || !accountId.trim()) return { ok: false, error: "Missing reset account" };
   const body = provider === "glm"
-    ? { reset_type: resetType, account_id: accountId || "default" }
-    : { account_id: accountId || "default" };
+    ? { reset_type: resetType, account_id: accountId }
+    : { account_id: accountId };
   const result = await backendJson(path, body, FETCH_TIMEOUT_MS);
   if (result && result.ok) {
     if (usageFetchPromise) {
@@ -903,13 +906,7 @@ handleLocal("update-codex-accounts", async (_event, values) => {
 ipcMain.handle("get-settings", () => backendJson("/api/settings"));
 ipcMain.handle("set-settings", async (_event, values) => {
   const result = await backendJson("/api/settings", values || {});
-  if (result && result.ok) {
-    const settings = result.settings || {};
-    if (WSL_BACKEND && settings.environment === "wsl" && typeof settings.wsl_distro === "string") {
-      WSL_DISTRO = settings.wsl_distro;
-    }
-    await pushUsage();
-  }
+  if (result && result.ok) await pushUsage();
   return result;
 });
 handleLocal("save-api-keys", async (_event, values) => {

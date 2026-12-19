@@ -6,7 +6,7 @@ import ResetButton from "./ResetButton.jsx";
 import ResetChancesText from "./ResetChancesText.jsx";
 
 // 主窗口的额度卡片和到期提示共用同一份重置次数。
-export default function ResetChances({ account, target, readOnly }) {
+export default function ResetChances({ account, target, device, readOnly }) {
   const [reauthBusy, setReauthBusy] = useState(false);
   const credits = account.rate_limit_reset_credits;
   const cards = account.reset_cards;
@@ -36,9 +36,9 @@ export default function ResetChances({ account, target, readOnly }) {
     if (!parts.length) parts.push(t("dash.resetRemaining").replace("{n}", "0"));
   } else return null;
   const button = (action, close) => (
-    <ResetButton source={target} key={action.resetType || action.provider} provider={action.provider} resetType={action.resetType}
+    <ResetButton source={target} device={device} key={action.resetType || action.provider} provider={action.provider} resetType={action.resetType}
       accountId={account.account_id || "default"} accountLabel={account.account_label} what={action.what}
-      disabled={readOnly || !action.available || stale} onRequest={close}>{action.label}</ResetButton>
+      disabled={readOnly || !device || !action.available || stale} onRequest={close}>{action.label}</ResetButton>
   );
   const reauth = async () => {
     if (reauthBusy) return;

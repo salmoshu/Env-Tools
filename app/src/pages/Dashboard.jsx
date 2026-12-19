@@ -390,7 +390,7 @@ function QuotaWeeklyCard({ target, weekStart, accounts, selected, visible, perio
   );
 }
 
-function QuotaCard({ target, readOnly, account, versions, onUpgrade, upgrading, providerKey, accountState, tokenMode, estimates, onRefresh }) {
+function QuotaCard({ target, device, readOnly, account, versions, onUpgrade, upgrading, providerKey, accountState, tokenMode, estimates, onRefresh }) {
   const updated = account.fetched_at
     ? new Date(account.fetched_at).toLocaleTimeString("en-GB", { hour12: false })
     : "";
@@ -540,7 +540,7 @@ function QuotaCard({ target, readOnly, account, versions, onUpgrade, upgrading, 
           </div>
         );
       })}
-      <ResetChances account={account} target={target} readOnly={readOnly} />
+      <ResetChances account={account} target={target} device={device} readOnly={readOnly} />
     </div>
     {!readOnly && webAuthOpen ? (
       <KimiWebAuth target={target}
@@ -615,7 +615,9 @@ function QuotaErrorCard({ readOnly, err, onFix, providerKey, accountState, refre
 
 function targetLabel(item) {
   if (!item) return "";
-  if (item.kind === "aggregate") return t("dash.targetMerged");
+  if (item.kind === "aggregate") return item.includesWsl === false
+    ? t("dash.targetSingle").replace("{os}", item.label)
+    : t("dash.targetMerged");
   if (item.kind === "local") {
     return `${item.os || item.label || "local"} (${t("dash.targetCurrent")})`;
   }
@@ -825,6 +827,7 @@ export default function Dashboard({ lastPayload, refreshing, onRefresh, visible 
   const analyticsHash = useRef("");
   const [lang] = useLang();
 
+  const device = targets.find(item => item.kind === "local")?.device;
   const readOnly = target !== "local" && target !== "aggregate";
   const remoteUsage = useMemo(() => latestUsage(id => window.api.getUsage(id), setUsage), []);
   const refreshUsage = remoteUsage.refresh;
@@ -1496,7 +1499,7 @@ export default function Dashboard({ lastPayload, refreshing, onRefresh, visible 
               {accounts.map((account) => (
                 <QuotaCard
                   key={`${target}:${account.provider}:${account.account_id || "default"}`}
-                  target={target} readOnly={readOnly}
+                  target={target} device={device} readOnly={readOnly}
                   account={account}
                   versions={versions}
                   onUpgrade={readOnly ? null : setUpgradeProvider}

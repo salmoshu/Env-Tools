@@ -98,12 +98,15 @@ test("目标列表复用已解码的发行版名，Linux 后端不提供不可�
     const handlers = {};
     registerTargets({
       ipcMain: { handle: (name, fn) => { handlers[name] = fn; } },
-      app: { on() {} }, listDistros, currentOsLabel: () => "Local", hasBackend: () => true,
+      app: { on() {} }, listDistros, currentOsLabel: () => "Local", hostname: "test-pc", hasBackend: () => true,
     });
     return handlers["list-targets"]();
   }
   const win = await targets(async () => ["发行版 A", "docker-desktop", "Ubuntu"]);
   assert.deepEqual(win.targets.map(t => t.id), ["aggregate", "local", "wsl:发行版 A", "wsl:Ubuntu"]);
+  assert.equal(win.targets[1].device, "test-pc · Local");
+  assert.equal(win.targets[0].includesWsl, true);
   const linux = await targets(null);
+  assert.equal(linux.targets[0].includesWsl, false);
   assert.ok(linux.targets.every(t => t.kind !== "wsl" && !t.label.includes("WSL")));
 });

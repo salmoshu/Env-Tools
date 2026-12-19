@@ -3,7 +3,7 @@ const fs = require("node:fs");
 const { spawn } = require("node:child_process");
 const { connections, migrateConnections } = require("./targets.js");
 
-function registerTargets({ ipcMain, app, listDistros, currentOsLabel, hasBackend, findLinuxAgentBinary, fetchWithTimeout }) {
+function registerTargets({ ipcMain, app, listDistros, currentOsLabel, hostname, hasBackend, findLinuxAgentBinary, fetchWithTimeout }) {
   // --- SSH 远端目标（v0.5.0） ---------------------------------------------------
   // 连接定义持久化在 userData/connections.json；自举 = scp agent 二进制 +
   // ssh 启动（随机 token），日常经本地端口转发访问远端 agent。Tools 安装/升级
@@ -199,9 +199,10 @@ function registerTargets({ ipcMain, app, listDistros, currentOsLabel, hasBackend
   ipcMain.handle("list-targets", async () => {
     // v0.7.1：汇总目标置顶且为默认；本机目标带操作系统名（Win11 探测）；
     // WSL 目标改走后端 UNC 直读，无需 linux agent。
+    const os = currentOsLabel();
     const targets = [
-      { id: "aggregate", label: listDistros ? "Local + WSL" : currentOsLabel(), kind: "aggregate", ready: hasBackend() },
-      { id: "local", label: currentOsLabel(), kind: "local", os: currentOsLabel(), ready: hasBackend() },
+      { id: "aggregate", label: listDistros ? "Local + WSL" : os, includesWsl: Boolean(listDistros), kind: "aggregate", ready: hasBackend() },
+      { id: "local", label: os, kind: "local", os, device: [hostname, os].filter(Boolean).join(" · "), ready: hasBackend() },
     ];
     if (listDistros) {
       try {

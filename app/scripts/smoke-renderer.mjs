@@ -35,10 +35,33 @@ function fixture(linux) {
     await delay(1800);
     return final;
   };
+  const resets = [];
+  localStorage.setItem("ai-usage-monitor.display-providers", JSON.stringify(["OpenAI Codex", "GLM"]));
+  const sample = label => ({ data: {
+    versions: { "OpenAI Codex": { current: "1.0.0", latest: "2.0.0" } },
+    accounts: [
+      { provider: "OpenAI Codex", account_id: "default", account_label: label,
+        windows: [{ label: "5h", used_percent: 95 }], rate_limit_reset_credits: { available_count: 1 } },
+      { provider: "GLM", account_id: "default", account_label: label,
+        windows: [{ label: "5h", used_percent: 95 }], reset_cards: { five_hour: [{}], week: [] } },
+    ],
+  }});
   const api = {
     platform: linux ? "linux" : "win32",
     isMaximized: async () => false,
-    listTargets: async () => ({ targets: [{ id: "aggregate", label: "Local", kind: "aggregate" }] }),
+    listTargets: async () => ({ targets: [
+      { id: "aggregate", label: "Local", includesWsl: !linux, kind: "aggregate" },
+      { id: "local", label: "Local", device: "test-machine · " + (linux ? "Linux" : "Windows"), kind: "local" },
+      { id: "ssh:a", label: "SSH · a@lab:22", kind: "ssh" },
+      { id: "ssh:b", label: "SSH · b@lab:2222", kind: "ssh" },
+    ] }),
+    onUsageUpdate: publish => { publish(sample("Test account")); return () => {}; },
+    getAgentAccounts: async () => ({ ok: true, active: "default", accounts: [{ id: "default", label: "Test account" }] }),
+    quotaReset: async (...args) => { resets.push(args); return { ok: true, data: { code: "reset" } }; },
+    getUsage: async target => {
+      await delay(target === "ssh:a" ? 800 : 5);
+      return sample(target === "ssh:a" ? "Old account" : "New account");
+    },
     getSettings: async () => ({ ok: true }),
     componentDetect: async env => { calls.push(env); return { ok: true, components: { node: "22.16.0", npm: "10.9.1" } }; },
     diskEvents: async i => {
@@ -79,6 +102,35 @@ function fixture(linux) {
       result.dashboardRequests = calls.length;
       check(!document.querySelector(".disk-shell") && !calls.length, "Disk loaded before opening its page");
       check(!performance.getEntriesByType("resource").some(x => x.name.includes("/DiskPage")), "Eager disk bundle");
+      const reset = provider => find('.qcard[data-provider-key="' + provider + '"] .reset-action-btn:not(:disabled)');
+      await wait(() => reset("codex") && reset("glm"), "Missing local reset actions");
+      reset("codex").click();
+      await wait(() => find(".dialog.reset .dialog-context"), "Reset dialog missing");
+      const context = find(".dialog.reset .dialog-context").textContent;
+      check(context.includes("test-machine") && context.includes("Test account") && context.includes("default"),
+        "Reset confirmation omitted device or account");
+      find(".dialog.reset .dialog-btns button", 1).click();
+      await wait(() => resets.length === 1, "Local action not dispatched");
+      check(resets[0][0] === "aggregate" && resets[0][1] === "codex" && resets[0][3] === "default", "Incorrect local identity");
+      const chooseTarget = async label => {
+        const trigger = find(".analytics-content .head-controls .days-field .kselect-trigger");
+        trigger.click();
+        const option = () => [...document.querySelectorAll(".head-controls .kselect-item")].find(o => o.textContent.includes(label));
+        await wait(option, "Missing target " + label);
+        option().click();
+        await wait(() => trigger.textContent.includes(label), "Target did not change");
+      };
+      await chooseTarget("a@lab");
+      await delay(100);
+      await chooseTarget("b@lab");
+      await delay(1100);
+      check(find(".qcard .qname")?.textContent.includes("New account"), "Late response overwrote the new target");
+      check(!reset("codex") && !reset("glm") && !find(".qcard .agent-account-control"), "Remote account controls enabled");
+      find(".qcard .reset-chances-text").click();
+      await wait(() => find(".reset-expiry-actions button"), "Missing remote reset detail");
+      check(!find(".reset-expiry-actions button:not(:disabled)") && resets.length === 1, "Remote action enabled in detail");
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+      result.accounts = true;
       find(".main-tab", 1).click();
       await wait(() => find(".tool-card[data-component=nodejs] .tool-btn:not(:disabled)"), "Component actions unavailable");
       result.tools = linux ? "linux" : "windows";
@@ -163,6 +215,7 @@ try {
   const data = JSON.parse(Buffer.from(report, "base64"));
   console.log(data);
   assert.deepEqual(data.errors, []);
+  assert.equal(data.result.accounts, true);
   assert.equal(process.argv[3] === "linux" ? data.result.linuxStorage : data.result.previews, true);
 } finally {
   server.close();
