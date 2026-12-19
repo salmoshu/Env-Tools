@@ -151,23 +151,13 @@ try {
 
     # 同步应用文件：Electron 主进程 + React 构建产物（dist/ 随仓库提交，无需
     # Windows 侧再构建）+ 静态资源
-    $appFiles = @(
-        "electron\main.js",
-        "electron\preload.js",
-        "electron\set-topmost.ps1",
-        "electron\assets\logo.svg",
-        "electron\assets\logo.png",
-        "electron\assets\logo.ico",
-        "dist\index.html",
-        "dist\assets\app.js",
-        "dist\assets\index.css",
-        "package.json"
-    )
-    foreach ($file in $appFiles) {
-        $destination = Join-Path $appDir $file
-        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destination) | Out-Null
-        Copy-Item -LiteralPath (Join-Path $SourceDir $file) -Destination $destination -Force
+    foreach ($folder in @("electron", "dist")) {
+        $src = Join-Path $SourceDir $folder
+        $dst = Join-Path $appDir $folder
+        New-Item -ItemType Directory -Force -Path $dst | Out-Null
+        Get-ChildItem -LiteralPath $src -Force | Copy-Item -Destination $dst -Recurse -Force
     }
+    Copy-Item -LiteralPath (Join-Path $SourceDir "package.json") -Destination $appDir -Force
 
     $sourcePackage = Join-Path $SourceDir "package.json"
     $runtimePackage = Join-Path $runtimeDir "package.json"

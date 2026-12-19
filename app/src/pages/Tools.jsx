@@ -190,14 +190,17 @@ export default function Tools({ lastPayload }) {
 
   const saveSsh = async (list) => {
     const result = await window.api.sshSave(list);
-    if (result && result.connections) setSshList(result.connections);
+    if (result?.ok) setSshList(result.connections);
+    else setSshNote(result?.error || t("state.unknownError"));
+    return result?.ok;
   };
 
-  const connectSsh = async (host) => {
-    setSshBusy(host);
+  const connectSsh = async (connection) => {
+    const host = `${connection.user ? connection.user + "@" : ""}${connection.host}:${connection.port}`;
+    setSshBusy(connection.id);
     setSshNote(t("tools.connectingNote").replace("{host}", host));
     try {
-      const result = await window.api.sshConnect(host);
+      const result = await window.api.sshConnect(connection.id);
       if (result && result.ok) {
         showToast(t("tools.connectedNote").replace("{host}", host), "ok");
         setSshNote("");
@@ -387,7 +390,7 @@ export default function Tools({ lastPayload }) {
           <h2>{t("tools.remote")}</h2>
           <div className="panel-hint">{t("tools.remoteHint")}</div>
           {sshList.map((c) => (
-            <div className="login-row" key={c.host}>
+            <div className="login-row" key={c.id}>
               <div className="login-info">
                 <div className="login-name">{c.user ? `${c.user}@` : ""}{c.host}</div>
                 <div className="login-method">port {c.port}</div>
@@ -396,17 +399,16 @@ export default function Tools({ lastPayload }) {
                 type="button"
                 className="login-btn"
                 disabled={Boolean(sshBusy)}
-                onClick={() => connectSsh(c.host)}
+                onClick={() => connectSsh(c)}
               >
-                {sshBusy === c.host ? t("tools.connecting") : t("tools.connect")}
+                {sshBusy === c.id ? t("tools.connecting") : t("tools.connect")}
               </button>
               <button
                 type="button"
                 className="login-btn"
                 style={{ background: "transparent", color: "var(--faint)", borderColor: "var(--border)" }}
                 onClick={async () => {
-                  await window.api.sshDisconnect(c.host);
-                  await saveSsh(sshList.filter((item) => item.host !== c.host));
+                  await saveSsh(sshList.filter((item) => item.id !== c.id));
                 }}
               >
                 {t("tools.remove")}
@@ -434,12 +436,12 @@ export default function Tools({ lastPayload }) {
               className="login-btn"
               disabled={!sshForm.host.trim()}
               onClick={async () => {
-                await saveSsh([...sshList, {
+                const saved = await saveSsh([...sshList, {
                   host: sshForm.host.trim(),
                   port: Number(sshForm.port) || 22,
                   user: sshForm.user.trim(),
                 }]);
-                setSshForm({ host: "", port: "22", user: "" });
+                if (saved) setSshForm({ host: "", port: "22", user: "" });
               }}
             >
               {t("tools.add")}

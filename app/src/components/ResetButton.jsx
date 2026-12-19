@@ -7,9 +7,9 @@ import Dialog from "./Dialog.jsx";
  * 外层按钮的 80% 门槛由配额行控制，hint 中的按钮始终存在；
  * 两者共用确认与任务状态，确认后立即关闭弹框，右侧常驻状态直到任务结束。
  */
-export default function ResetButton({ provider, resetType = null, accountId = "default", accountLabel, what, disabled = false, onRequest, children }) {
+export default function ResetButton({ source, provider, resetType = null, accountId = "default", accountLabel, what, disabled = false, onRequest, children }) {
   const state = useResetState();
-  const target = { provider, resetType, accountId, accountLabel, what };
+  const target = { source, provider, resetType, accountId, accountLabel, what };
   const pending = Boolean(state.pending[resetKey(target)]);
   return (
     <button type="button" className="reset-action-btn" disabled={disabled || pending} aria-busy={pending}
@@ -31,7 +31,7 @@ export function ResetConfirmation() {
         <button type="button" onClick={confirmReset}>{t("dash.resetDlgOk")}</button>
       </>}>
       <div className="dialog-context">
-        <strong>{confirmation.provider === "codex" ? "OpenAI Codex" : "GLM"}</strong>
+        <strong>{t("dash.localAccount")} · {confirmation.provider === "codex" ? "OpenAI Codex" : "GLM"}</strong>
         <span>{confirmation.accountLabel || confirmation.accountId || "default"} · {confirmation.what}</span>
       </div>
     </Dialog>

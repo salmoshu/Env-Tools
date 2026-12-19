@@ -514,7 +514,7 @@ function AccountApiKeysPanel({ provider, accounts, reload }) {
     setSavingId(accountId);
     setNote({ cls: "settings-note", key: "state.saving" });
     try {
-      const result = await window.api.saveApiKeys({ provider, account_id: accountId, api_key: apiKey });
+      const result = await window.api.saveApiKeys("local", { provider, account_id: accountId, api_key: apiKey });
       if (!result || !result.ok) throw new Error((result && result.error) || t("state.unknownError"));
       setValues((previous) => ({ ...previous, [accountId]: "" }));
       await reload().catch(() => {});
@@ -668,7 +668,7 @@ function AgentAccountsPanel({ provider, settings, lastPayload, onSaved }) {
     try {
       const environment = (settings && settings.environment)
         || (lastPayload && lastPayload.data && lastPayload.data.environment);
-      const result = await window.api.loginAgent(provider, environment, accountId);
+      const result = await window.api.loginAgent("local", provider, environment, accountId);
       if (!result || !result.ok) throw new Error((result && result.error) || t("state.unknownError"));
       setNote({ cls: "settings-note ok", key: "settings.loginStarted" });
       try { window.api.refresh(); } catch {}

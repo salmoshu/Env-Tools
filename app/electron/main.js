@@ -13,9 +13,11 @@ const { spawn, execSync, exec } = require("child_process");
 const os = require("os");
 const path = require("path");
 const fs = require("fs");
-const { createHash } = require("node:crypto");
 const { installTarget, installScope, installConflict } = require("./installTarget.js");
 const { openInstalledApps } = require("./installedApps.js");
+
+const { localAction } = require("./targets.js");
+const handleLocal = (channel, handler) => ipcMain.handle(channel, localAction(handler));
 
 const REPO_ROOT = path.join(__dirname, "..", "..");
 // v0.7.0 起数据引擎全部原生（env-tools-api），python 引擎不再是依赖；
@@ -675,7 +677,6 @@ ipcMain.handle("open-tools", async () => {
 // --- 连接目标（v0.4.0 Connection 概念） --------------------------------------
 // 以“当前所在系统”为主（local agent），其余目标：WSL 发行版（v0.7.1 起由本机
 // 后端经 UNC 直读，无需 agent）、SSH 主机（v0.5.0，自举 agent 后走 HTTP）。
-const WSL_AGENT_PORT = 19100;
 
 function findLinuxAgentBinary() {
   // 打包版：resources/app/agent/env-agent-linux（package.mjs 嵌入）
@@ -725,247 +726,9 @@ function currentOsLabel() {
   return "Linux";
 }
 
-// --- SSH 远端目标（v0.5.0） ---------------------------------------------------
-// 连接定义持久化在 userData/connections.json；自举 = scp agent 二进制 +
-// ssh 启动（随机 token），日常经本地端口转发访问远端 agent。Tools 安装/升级
-// 动作仍限 local/WSL 目标（脚本材料在仓库侧）。
-let sshConnections = [];
-let sshSeq = 1;
-const sshSessions = new Map(); // host → { localPort, token, tunnelChild }
-
-function connectionsFile() {
-  return path.join(app.getPath("userData"), "connections.json");
-}
-
-function loadConnections() {
-  try {
-    const parsed = JSON.parse(fs.readFileSync(connectionsFile(), "utf8"));
-    if (Array.isArray(parsed)) sshConnections = parsed.filter((c) => c && c.host);
-  } catch {}
-}
-
-function saveConnections() {
-  try {
-    fs.mkdirSync(path.dirname(connectionsFile()), { recursive: true });
-    fs.writeFileSync(connectionsFile(), JSON.stringify(sshConnections, null, 2));
-  } catch {}
-}
-
-function sshArgs(connection, remoteCommand) {
-  const args = [
-    "-p", String(connection.port || 22),
-    "-o", "BatchMode=yes",
-    "-o", "ConnectTimeout=10",
-  ];
-  if (connection.user) args.push("-l", connection.user);
-  args.push(connection.host);
-  if (remoteCommand) args.push(remoteCommand);
-  return args;
-}
-
-function runSsh(connection, remoteCommand, timeoutMs = 45000) {
-  return new Promise((resolve) => {
-    const child = spawn("ssh", sshArgs(connection, remoteCommand), {
-      stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true,
-    });
-    let stdout = "";
-    let settled = false;
-    const finish = (result) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve(result);
-    };
-    const timer = setTimeout(() => {
-      try { child.kill(); } catch {}
-      finish({ error: "ssh command timed out" });
-    }, timeoutMs);
-    child.stdout.on("data", (d) => (stdout += String(d)));
-    child.stderr.on("data", (d) => (stdout += String(d)));
-    child.on("error", (err) => finish({ error: err.message }));
-    child.on("close", (code) => finish({ code, stdout: stdout.trim() }));
-  });
-}
-
-function sshAgentPath() {
-  const packed = path.join(__dirname, "..", "agent", "env-agent-linux");
-  if (fs.existsSync(packed)) return packed;
-  return findLinuxAgentBinary();
-}
-
-async function ensureSshAgent(connection) {
-  const existing = sshSessions.get(connection.host);
-  if (existing) {
-    try {
-      const res = await fetchWithTimeout(`http://127.0.0.1:${existing.localPort}/api/health`, {
-        headers: { "x-env-token": existing.token },
-        timeoutMs: 3000,
-      });
-      if (res.ok) return { ok: true, ...existing };
-    } catch {}
-  }
-  const binary = sshAgentPath();
-  if (!binary) return { ok: false, error: "linux agent binary not found in this package" };
-  const remoteDir = "~/.local/share/env-tools";
-  const token = require("node:crypto").randomBytes(16).toString("hex");
-
-  // stage 1：建立远端目录并上传 agent（scp 参数数组，不拼 shell）
-  const mkdir = await runSsh(connection, `mkdir -p ${remoteDir}`);
-  if (mkdir.error) return { ok: false, error: `ssh failed: ${mkdir.error}` };
-  const scp = await new Promise((resolve) => {
-    // scp 没有 -l 选项，用户名并入 host（user@host:path）
-    const hostSpec = `${connection.user ? connection.user + "@" : ""}${connection.host}`;
-    const args = ["-P", String(connection.port || 22)];
-    args.push(binary, `${hostSpec}:${remoteDir}/env-agent`);
-    const child = spawn("scp", args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
-    let err = "";
-    child.stderr.on("data", (d) => (err += String(d)));
-    const timer = setTimeout(() => { try { child.kill(); } catch {} resolve({ error: "scp timed out" }); }, 180000);
-    child.on("error", (e) => { clearTimeout(timer); resolve({ error: e.message }); });
-    child.on("close", (code) => { clearTimeout(timer); resolve(code === 0 ? { ok: true } : { error: `scp exit ${code}: ${err.trim().slice(-200)}` }); });
-  });
-  if (scp.error) return { ok: false, error: scp.error };
-
-  // stage 2：随机 token 启动（SSH 场景非 loopback-only，必须鉴权）
-  const start = await runSsh(
-    connection,
-    `chmod +x ${remoteDir}/env-agent && pkill -f 'env-agent --port ${WSL_AGENT_PORT}' 2>/dev/null; ` +
-    `nohup ${remoteDir}/env-agent --port ${WSL_AGENT_PORT} --token ${token} >${remoteDir}/agent.log 2>&1 & disown; sleep 1; echo started`,
-  );
-  if (start.error) return { ok: false, error: `agent start failed: ${start.error}` };
-
-  // stage 3：本地端口转发隧道
-  let localPort = 19150 + (sshSeq++ % 40);
-  const tunnelChild = spawn("ssh", [
-    "-p", String(connection.port || 22),
-    "-o", "BatchMode=yes",
-    "-o", "ExitOnForwardFailure=yes",
-    "-N",
-    "-L", `${localPort}:127.0.0.1:${WSL_AGENT_PORT}`,
-    ...(connection.user ? ["-l", connection.user] : []),
-    connection.host,
-  ], { stdio: ["ignore", "ignore", "ignore"], windowsHide: true, detached: process.platform !== "win32" });
-  for (let attempt = 0; attempt < 8; attempt++) {
-    await new Promise((r) => setTimeout(r, 1200));
-    try {
-      const res = await fetchWithTimeout(`http://127.0.0.1:${localPort}/api/health`, {
-        headers: { "x-env-token": token },
-        timeoutMs: 3000,
-      });
-      if (res.ok) {
-        sshSessions.set(connection.host, { localPort, token, tunnelChild });
-        return { ok: true, localPort, token };
-      }
-    } catch {}
-  }
-  try { tunnelChild.kill(); } catch {}
-  return { ok: false, error: "tunnel or remote agent did not become healthy (check ssh access & ~/.local/share/env-tools/agent.log)" };
-}
-
-ipcMain.handle("ssh-list", () => ({ ok: true, connections: sshConnections }));
-ipcMain.handle("ssh-save", (_event, list) => {
-  if (!Array.isArray(list)) return { ok: false, error: "invalid list" };
-  sshConnections = list
-    .filter((c) => c && typeof c.host === "string" && c.host.trim())
-    .map((c, index) => ({
-      id: `ssh:${c.host}`,
-      host: c.host.trim(),
-      port: Number(c.port) || 22,
-      user: (c.user || "").trim(),
-    }));
-  saveConnections();
-  return { ok: true, connections: sshConnections };
+const { loadConnections, resolveTargetAgent } = require("./sshTargets.js").registerTargets({
+  ipcMain, app, IS_WSL, currentOsLabel, hasBackend: () => Boolean(backendPort), findLinuxAgentBinary, fetchWithTimeout,
 });
-ipcMain.handle("ssh-connect", async (_event, host) => {
-  const connection = sshConnections.find((c) => c.host === host);
-  if (!connection) return { ok: false, error: `unknown ssh host: ${host}` };
-  return ensureSshAgent(connection);
-});
-ipcMain.handle("ssh-disconnect", (_event, host) => {
-  const session = sshSessions.get(host);
-  if (session) {
-    try { session.tunnelChild.kill(); } catch {}
-    sshSessions.delete(host);
-  }
-  return { ok: true };
-});
-
-ipcMain.handle("list-targets", async () => {
-  // v0.7.1：汇总目标置顶且为默认；本机目标带操作系统名（Win11 探测）；
-  // WSL 目标改走后端 UNC 直读，无需 linux agent。
-  const targets = [
-    { id: "aggregate", label: "All sources (merged)", kind: "aggregate", ready: Boolean(backendPort) },
-    { id: "local", label: currentOsLabel(), kind: "local", os: currentOsLabel(), ready: Boolean(backendPort) },
-  ];
-  if (process.platform === "win32" || IS_WSL) {
-    try {
-      const raw = await new Promise((resolve) => {
-        const child = spawn("wsl.exe", ["--list", "--quiet"], { stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
-        let out = "";
-        child.stdout.on("data", (d) => (out += String(d)));
-        child.on("error", () => resolve(""));
-        child.on("close", () => resolve(out));
-        setTimeout(() => resolve(out), 8000);
-      });
-      const distros = raw
-        .replace(/\0/g, "")
-        .split("\n")
-        .map((line) => line.trim())
-        // Docker's internal WSL distros aren't agent data sources.
-        .filter((name) => name && !/^docker-desktop(?:-data)?$/i.test(name));
-      for (const distro of distros) {
-        targets.push({
-          id: `wsl:${distro}`,
-          label: `WSL · ${distro}`,
-          kind: "wsl",
-          distro,
-          ready: true,
-        });
-      }
-    } catch {}
-  }
-  for (const connection of sshConnections) {
-    const session = sshSessions.get(connection.host);
-    targets.push({
-      id: `ssh:${connection.host}`,
-      label: `SSH · ${connection.user ? connection.user + "@" : ""}${connection.host}`,
-      kind: "ssh",
-      host: connection.host,
-      ready: Boolean(session),
-    });
-  }
-  return { ok: true, targets };
-});
-ipcMain.handle("connect-target", async (_event, targetId) => {
-  if (targetId === "local" || targetId === "aggregate") return { ok: true };
-  // WSL 目标 v0.7.1 起走后端 UNC 直读，无需 agent 自举
-  if (targetId.startsWith("wsl:")) return { ok: true };
-  if (targetId.startsWith("ssh:")) {
-    const host = targetId.slice(4);
-    const result = await ensureSshAgent(sshConnections.find((c) => c.host === host) || { host });
-    if (result.ok) return { ok: true, localPort: result.localPort, token: result.token };
-    return result;
-  }
-  return { ok: false, error: `unknown target: ${targetId}` };
-});
-// 按目标解析 agent 访问点（本机后端 / SSH 隧道）。WSL 目标不再走 agent，
-// 分析经本机后端的 UNC 扫描、配额按应用运行侧读取（见 get-usage/get-analytics）。
-async function resolveTargetAgent(targetId) {
-  if (!targetId || targetId === "local" || targetId === "aggregate") {
-    if (!backendPort) return null;
-    return { base: `http://127.0.0.1:${backendPort}`, headers: {} };
-  }
-  if (targetId.startsWith("ssh:")) {
-    const session = sshSessions.get(targetId.slice(4));
-    if (!session) return null;
-    return {
-      base: `http://127.0.0.1:${session.localPort}`,
-      headers: { "x-env-token": session.token },
-    };
-  }
-  return null;
-}
 
 ipcMain.handle("get-usage", async (_event, targetId) => {
   // v0.7.1：配额一律用应用运行侧的本机后端读取（不跨 WSL 取配额）；
@@ -990,7 +753,7 @@ ipcMain.handle("get-usage", async (_event, targetId) => {
 // 同步刷新语义：后端重置成功时已失效配额缓存，这里先等任何在途的配额
 // 拉取收尾（它可能还拿着重置前的旧数据），再 await 一次全新广播——IPC
 // 返回时所有窗口的卡片已是重置后的数值，前端结果提示即所见即所得
-ipcMain.handle("quota-reset", async (_event, provider, resetType, accountId) => {
+handleLocal("quota-reset", async (_event, provider, resetType, accountId) => {
   const path = provider === "glm"
     ? "/api/quota/reset/glm"
     : provider === "codex"
@@ -1047,9 +810,9 @@ ipcMain.handle("get-disk-drives", async () => {
   try { return await backendFetch("/api/disk/drives"); }
   catch (err) { return { ok: false, error: err.message }; }
 });
-ipcMain.handle("open-zcode", () => require("./zcodeLauncher").openZcode());
+handleLocal("open-zcode", () => require("./zcodeLauncher").openZcode());
 // Kimi 网页授权：refresh_token 交后端验证并落盘（Windows 侧凭证优先于 WSL 回退）
-ipcMain.handle("save-kimi-web-credential", async (_e, body) =>
+handleLocal("save-kimi-web-credential", async (_e, body) =>
   backendFetch("/api/kimi/web-credential", 30000, body || {}).catch((err) => ({
     ok: false,
     error: err.message,
@@ -1069,189 +832,9 @@ ipcMain.handle("disk-scan", async (_e, path, top, depth) => {
   catch (err) { return { ok: false, error: err.message }; }
 });
 
-ipcMain.handle("get-analytics-rolling", async (_event, agent, seconds, targetId, opts) => {
-  const aggregate = targetId === "aggregate";
-  const target = targetId || "local";
-  const extra = opts || {};
-  let query = `?agent=${encodeURIComponent(agent || "kimi")}&seconds=${encodeURIComponent(seconds ?? 3600)}` +
-    `${aggregate ? "&aggregate=1" : ""}&scope=${encodeURIComponent(target)}`;
-  if (extra.at) query += `&at=${encodeURIComponent(extra.at)}`;
-  if (extra.window) query += `&window=${encodeURIComponent(extra.window)}`;
-  if (extra.account) query += `&account_id=${encodeURIComponent(extra.account)}`;
-  if (extra.history) query += "&history=1";
-  if (Number.isFinite(extra.pct)) query += `&pct=${encodeURIComponent(extra.pct)}`;
-  if (Number.isFinite(extra.share)) query += `&share=${encodeURIComponent(extra.share)}`;
-  if (extra.plan) query += `&plan=${encodeURIComponent(extra.plan)}`;
-  if (target.startsWith("wsl:")) query += `&wsl_distro=${encodeURIComponent(target.slice(4))}`;
-  const remoteRolling = async (host) => {
-    const session = sshSessions.get(host);
-    if (!session) throw new Error(`SSH target ${host} is not connected`);
-    const res = await fetchWithTimeout(`http://127.0.0.1:${session.localPort}/api/analytics/rolling${query}`, {
-      headers: { "x-env-token": session.token },
-      timeoutMs: ANALYTICS_TIMEOUT_MS,
-    });
-    if (!res.ok) throw new Error(`Rolling engine returned ${res.status}`);
-    const result = await res.json();
-    if (!result || !result.ok) throw new Error((result && result.error) || "Rolling engine unavailable");
-    return result;
-  };
-  const recordAssessment = async (result, host = null) => {
-    if (!result || !result.ok || !Number.isFinite(extra.pct) || !extra.window) return result;
-    const complete = result.coverageComplete !== false && !(result.failedSources > 0);
-    const payload = {
-      provider: agent,
-      account: extra.account || "default",
-      window: Number(extra.window),
-      scope: target,
-      cohort: result.coverageKey || "",
-      plan: extra.plan || "",
-      at: Number(extra.at || result.at),
-      elapsed: Number(seconds),
-      pct: Number(extra.pct),
-      share: extra.share,
-      tokens: Number(result.tokens || 0),
-      complete,
-    };
-    try {
-      const assessment = host
-        ? await (await fetchWithTimeout(`http://127.0.0.1:${sshSessions.get(host).localPort}/api/quota/history/record`, {
-          method: "POST", headers: { "x-env-token": sshSessions.get(host).token, "Content-Type": "application/json" },
-          body: JSON.stringify(payload), timeoutMs: SETTINGS_TIMEOUT_MS,
-        })).json()
-        : await backendFetch("/api/quota/history/record", SETTINGS_TIMEOUT_MS, payload);
-      return assessment && assessment.ok !== false && Array.isArray(assessment.history)
-        ? { ...result, ...assessment, coverageComplete: complete }
-        : { ...result, coverageComplete: complete };
-    } catch {
-      return { ...result, coverageComplete: complete };
-    }
-  };
-  try {
-    if (target.startsWith("ssh:")) {
-      const host = target.slice(4);
-      const result = await remoteRolling(host);
-      const assessed = await recordAssessment({ ...result, sourceCount: 1, failedSources: 0 }, host);
-      return { ...assessed, sourceCount: 1, failedSources: 0 };
-    }
-    const local = await backendFetch(`/api/analytics/rolling${query}`);
-    if (!local || !local.ok) return local;
-    if (!aggregate || sshSessions.size === 0) return recordAssessment(local);
-    const hosts = [...sshSessions.keys()].sort();
-    const remote = await Promise.all(hosts.map(async (host) => {
-      try { return await remoteRolling(host); } catch { return null; }
-    }));
-    const available = remote.filter(Boolean);
-    const failedSources = Number(local.failedSources || 0) + remote.length - available.length;
-    const combined = {
-      ...local,
-      history: null,
-      estimate: null,
-      usable: false,
-      externalActivity: false,
-      coverageKey: createHash("sha256").update(JSON.stringify([local.coverageKey || "", hosts])).digest("hex"),
-      tokens: Number(local.tokens || 0) + available.reduce((sum, result) => sum + Number(result.tokens || 0), 0),
-      sourceCount: Number(local.sourceCount || 1) + available.length,
-      failedSources,
-      coverageComplete: local.coverageComplete !== false && available.every(result => result.coverageComplete !== false),
-    };
-    return recordAssessment(combined);
-  } catch (err) {
-    return { ok: false, error: `Rolling engine unavailable: ${err.message}` };
-  }
-});
-
-function analyticsParams(options, keys = ["range", "from", "to"]) {
-  const params = new URLSearchParams();
-  for (const key of keys) {
-    if (options?.[key] != null) params.set(key, options[key]);
-  }
-  return params;
-}
-
-ipcMain.handle("get-quota-weekly", async (_event, targetId, provider, accountId, weekStart, period) => {
-  const target = targetId || "local";
-  const query = new URLSearchParams({ agent: provider, account_id: accountId, scope: target, week_start: weekStart, ...Object.fromEntries(analyticsParams(period)) });
-  const endpoint = `/api/quota/history/weekly?${query}`;
-  try {
-    if (target.startsWith("ssh:")) {
-      const remote = await resolveTargetAgent(target);
-      if (!remote) return { ok: false };
-      const response = await fetchWithTimeout(`${remote.base}${endpoint}`, {
-        headers: remote.headers, timeoutMs: SETTINGS_TIMEOUT_MS,
-      });
-      if (!response.ok) return { ok: false, unsupported: response.status === 404 };
-      return await response.json();
-    }
-    return await backendFetch(endpoint, SETTINGS_TIMEOUT_MS);
-  } catch {
-    return { ok: false };
-  }
-});
-
-ipcMain.handle("get-live-rate", async (_event, agent, targetId, expanded) => {
-  const target = targetId || "local";
-  let query = `?agent=${encodeURIComponent(agent || "all")}&active=${expanded ? "1" : "0"}`;
-  if (target === "aggregate") query += "&aggregate=1";
-  if (target.startsWith("wsl:")) query += `&wsl_distro=${encodeURIComponent(target.slice(4))}`;
-  try {
-    if (target.startsWith("ssh:")) {
-      const remote = await resolveTargetAgent(target);
-      if (!remote) return { ok: false };
-      const response = await fetchWithTimeout(`${remote.base}/api/analytics/rate${query}`, {
-        headers: remote.headers, timeoutMs: 30000,
-      });
-      if (!response.ok) return { ok: false, unsupported: response.status === 404 };
-      return await response.json();
-    }
-    return await backendFetch(`/api/analytics/rate${query}`, 30000);
-  } catch {
-    return { ok: false };
-  }
-});
-
-ipcMain.handle("get-analytics", async (_event, days, agent, targetId, options) => {
-  const aggregate = targetId === "aggregate";
-  const params = analyticsParams(options, ["range", "from", "to", "page", "sort", "order", "group", "speed"]);
-  params.set("days", days || 30);
-  params.set("agent", agent || "all");
-  if (aggregate) params.set("aggregate", "1");
-  const query = `?${params}`;
-  if (aggregate) {
-    // 汇总目标：本机后端一次扫描本机 + WSL 家目录（会话跨源合并）
-    try {
-      return await backendFetch(`/api/analytics${query}`);
-    } catch (err) {
-      return { ok: false, error: `Analytics engine unavailable: ${err.message}` };
-    }
-  }
-  // SSH 目标：经本地端口转发访问远端 agent（请求带自举时的随机 token）
-  if (targetId && targetId.startsWith("ssh:")) {
-    const host = targetId.slice(4);
-    const session = sshSessions.get(host);
-    if (!session) return { ok: false, error: `SSH target ${host} is not connected — connect it in Tools first` };
-    try {
-      const res = await fetchWithTimeout(`http://127.0.0.1:${session.localPort}/api/analytics${query}`, {
-        headers: { "x-env-token": session.token },
-        timeoutMs: ANALYTICS_TIMEOUT_MS,
-      });
-      if (res.ok) return await res.json();
-    } catch {}
-    return { ok: false, error: `SSH agent for ${host} is unreachable (tunnel may have dropped)` };
-  }
-  // WSL 目标（v0.7.1）：本机后端经 UNC 直读该发行版家目录，无 agent 依赖
-  if (targetId && targetId.startsWith("wsl:")) {
-    const distro = targetId.slice(4);
-    try {
-      return await backendFetch(`/api/analytics${query}&wsl_distro=${encodeURIComponent(distro)}`);
-    } catch (err) {
-      return { ok: false, error: `Analytics engine unavailable: ${err.message}` };
-    }
-  }
-  try {
-    return await backendFetch(`/api/analytics${query}`);
-  } catch (err) {
-    return { ok: false, error: `Analytics engine unavailable: ${err.message}` };
-  }
+require("./analyticsIpc.js").registerAnalytics({
+  ipcMain, resolveTargetAgent, backendFetch, fetchWithTimeout,
+  analyticsTimeout: ANALYTICS_TIMEOUT_MS, settingsTimeout: SETTINGS_TIMEOUT_MS,
 });
 ipcMain.handle("get-backend-status", async () => {
   const info = { running: Boolean(backendPort), port: backendPort, engine: "env-tools-api (not running)" };
@@ -1368,7 +951,7 @@ ipcMain.handle("get-agent-accounts", (_event, provider) => {
   const pathname = agentAccountsPath(provider);
   return pathname ? backendJson(pathname) : { ok: false, error: `unknown provider: ${provider}` };
 });
-ipcMain.handle("update-agent-accounts", async (_event, provider, values) => {
+handleLocal("update-agent-accounts", async (_event, provider, values) => {
   const pathname = agentAccountsPath(provider);
   if (!pathname) return { ok: false, error: `unknown provider: ${provider}` };
   const result = await backendJson(pathname, values || {},
@@ -1394,7 +977,7 @@ ipcMain.handle("update-agent-accounts", async (_event, provider, values) => {
   return result;
 });
 ipcMain.handle("get-codex-accounts", () => backendJson("/api/codex-accounts"));
-ipcMain.handle("update-codex-accounts", async (_event, values) => {
+handleLocal("update-codex-accounts", async (_event, values) => {
   const result = await backendJson("/api/codex-accounts", values || {});
   if (result && result.ok) {
     for (const window of liveWindows()) window.webContents.send("codex-accounts-update", result);
@@ -1415,7 +998,7 @@ ipcMain.handle("set-settings", async (_event, values) => {
   }
   return result;
 });
-ipcMain.handle("save-api-keys", async (_event, values) => {
+handleLocal("save-api-keys", async (_event, values) => {
   const scopedProvider = values && values.provider;
   const scoped = scopedProvider !== undefined || (values && values.api_key !== undefined);
   let result;
@@ -1492,7 +1075,7 @@ function loginSpec(agent, environment, profileHome = "") {
   return { command: commandName, args: ["login"], env };
 }
 
-ipcMain.handle("login-agent", async (_event, agent, environment, accountId) => {
+handleLocal("login-agent", async (_event, agent, environment, accountId) => {
   const selectedEnvironment = environment || (WSL_BACKEND ? "wsl" : "windows");
   let profileHome = "";
   if (PROFILE_HOME_ENV[agent] && accountId) {
@@ -1941,7 +1524,7 @@ function wslAgentInstalled(distro, component) {
     .catch(() => false);
 }
 
-ipcMain.handle("upgrade-agents", async (_event, providers, environment, windowsSetupScript) => {
+handleLocal("upgrade-agents", async (_event, providers, environment, windowsSetupScript) => {
   const targets = Array.isArray(providers) ? providers : [];
   const spec = installSpec("upgrade", providers, environment, windowsSetupScript);
   if (!spec) return { ok: false, error: "no upgradable target" };

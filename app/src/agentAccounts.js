@@ -184,13 +184,7 @@ export function useAgentAccounts(provider, quotaAccounts = [], sync = true) {
   const dismissNotice = useCallback(() => setNotice(""), []);
 
   const selectAccount = useCallback(async (id) => {
-    if (!sync) {
-      setNotice("");
-      commitActive(id);
-      const result = { ok: true, account_sync: { requested: 1, succeeded: ["local"], failed: [] } };
-      announceAccountSync(provider, result);
-      return result;
-    }
+    if (!sync) return { ok: false, error: "Read-only target" };
     if (switchingRef.current) return false;
     setSwitchFailure(null);
     if (id === activeRef.current) return { ok: true };
@@ -198,7 +192,7 @@ export function useAgentAccounts(provider, quotaAccounts = [], sync = true) {
     setSwitching(true);
     setNotice("");
     try {
-      const result = await window.api.updateAgentAccounts(provider, { action: "set-active", id });
+      const result = await window.api.updateAgentAccounts("local", provider, { action: "set-active", id });
       if (!result || !result.ok) throw new Error((result && result.error) || t("state.unknownError"));
       announceAccountSync(provider, result, true);
       applyPayload(result);
@@ -219,7 +213,7 @@ export function useAgentAccounts(provider, quotaAccounts = [], sync = true) {
   }, [applyPayload, commitActive, provider, reload, sync]);
 
   const updateAccounts = useCallback(async (values) => {
-    const result = await window.api.updateAgentAccounts(provider, values);
+    const result = await window.api.updateAgentAccounts("local", provider, values);
     if (result && result.ok) applyPayload(result);
     return result;
   }, [applyPayload, provider]);

@@ -18,6 +18,7 @@ import Select from "../components/Select.jsx";
 import AnalyticsRange from "../components/AnalyticsRange.jsx";
 import { calendarYear, fetchAnalytics, readPeriod, trendBuckets } from "../analyticsRange.js";
 import { sessionGroups, useSessionPage } from "../useSessionPage.js";
+import { latestUsage } from "../usageTarget.js";
 import ResetChances from "../components/ResetChances.jsx";
 import BrandIcon from "../components/BrandIcon.jsx";
 import UpgradeOverlay from "../components/UpgradeOverlay.jsx";
@@ -363,7 +364,7 @@ function QuotaWeeklyCard({ target, weekStart, accounts, selected, visible, perio
   );
 }
 
-function QuotaCard({ account, versions, onUpgrade, upgrading, providerKey, accountState, tokenMode, estimates, onRefresh }) {
+function QuotaCard({ target, readOnly, account, versions, onUpgrade, upgrading, providerKey, accountState, tokenMode, estimates, onRefresh }) {
   const updated = account.fetched_at
     ? new Date(account.fetched_at).toLocaleTimeString("en-GB", { hour12: false })
     : "";
@@ -389,7 +390,7 @@ function QuotaCard({ account, versions, onUpgrade, upgrading, providerKey, accou
     <div className="qcard" data-provider-key={providerKey || undefined}>
       <div className="qcard-head qcard-head-summary">
         <BrandIcon of={account.provider} size={16} />
-        <span className="qname" title={account.provider}>{account.provider}</span>
+        <span className="qname" title={account.provider}>{account.provider}{readOnly && account.account_label ? ` · ${account.account_label}` : ""}</span>
         {isUpgrading ? (
           <span className="qver qver-status" role="status" title={upgradeHint}>
             <span className="spin-dot" aria-hidden="true" />
@@ -424,7 +425,7 @@ function QuotaCard({ account, versions, onUpgrade, upgrading, providerKey, accou
       {showWebNotice ? (
         <div className={`kimi-web-notice ${webAuthIssue ? "auth" : "warn"}`} title={webSession.message || ""}>
           <span className="kimi-web-notice-text">{webMessage}</span>
-          {webAuthIssue ? (
+          {readOnly ? null : webAuthIssue ? (
             <button type="button" className="kimi-web-btn" onClick={() => setWebAuthOpen(true)}>
               {t("dash.kimiWebReauth")}
             </button>
@@ -509,10 +510,10 @@ function QuotaCard({ account, versions, onUpgrade, upgrading, providerKey, accou
           </div>
         );
       })}
-      <ResetChances account={account} />
+      <ResetChances account={account} target={target} readOnly={readOnly} />
     </div>
-    {webAuthOpen ? (
-      <KimiWebAuth
+    {!readOnly && webAuthOpen ? (
+      <KimiWebAuth target={target}
         account={account}
         onClose={() => setWebAuthOpen(false)}
         onSaved={() => onRefresh && onRefresh()}
@@ -523,7 +524,7 @@ function QuotaCard({ account, versions, onUpgrade, upgrading, providerKey, accou
 }
 
 /** 配额异常占位卡片：按 provider 类型分级引导，API 型绝不引导"去登录" */
-function QuotaErrorCard({ err, onFix, providerKey, accountState, refreshing = false }) {
+function QuotaErrorCard({ readOnly, err, onFix, providerKey, accountState, refreshing = false }) {
   const [expanded, setExpanded] = useState(false);
   // 与页头共用实际刷新周期，直到刷新完成信号或刷新看门狗结束。
   const retry = () => {
@@ -567,10 +568,10 @@ function QuotaErrorCard({ err, onFix, providerKey, accountState, refreshing = fa
       </button>
       {expanded && <div className="qerror-detail">{message}</div>}
       <div className="qerror-actions">
-        {kind === "login" && (
+        {!readOnly && kind === "login" && (
           <button className="qerror-btn" onClick={() => onFix && onFix("login")}>{t("err.goLogin")}</button>
         )}
-        {kind === "keys" && (
+        {!readOnly && kind === "keys" && (
           <button className="qerror-btn" onClick={() => onFix && onFix("settings")}>{t("err.addKey")}</button>
         )}
         <button className="qerror-btn ghost" disabled={refreshing} aria-busy={refreshing} onClick={retry}>
@@ -589,7 +590,7 @@ function targetLabel(item) {
     return `${item.os || item.label || "local"} (${t("dash.targetCurrent")})`;
   }
   if (item.kind === "wsl") return `${t("dash.targetWsl")} · ${item.distro}`;
-  if (item.kind === "ssh") return `${t("dash.targetSsh")} · ${item.host}`;
+  if (item.kind === "ssh") return item.label;
   return item.label;
 }
 
@@ -794,25 +795,17 @@ export default function Dashboard({ lastPayload, refreshing, onRefresh, visible 
   const analyticsHash = useRef("");
   const [lang] = useLang();
 
-  // 配额按目标路由：本地/汇总目标吃 60s 广播（lastPayload），远端目标走 get-usage
-  const refreshUsage = useCallback(async (nextTarget) => {
-    if (nextTarget === "local" || nextTarget === "aggregate") return;
-    try {
-      const result = await window.api.getUsage(nextTarget);
-      if (result && (result.data || result.error)) setUsage(result);
-    } catch {}
-  }, []);
-
+  const readOnly = target !== "local" && target !== "aggregate";
+  const remoteUsage = useMemo(() => latestUsage(id => window.api.getUsage(id), setUsage), []);
+  const refreshUsage = remoteUsage.refresh;
   useEffect(() => {
-    if (target !== "local" && target !== "aggregate") refreshUsage(target);
-  }, [target, refreshUsage]);
-
-  useEffect(() => {
-    const timer = setInterval(() => {
-      if (target !== "local" && target !== "aggregate") refreshUsage(target);
-    }, 60000);
-    return () => clearInterval(timer);
-  }, [target, refreshUsage]);
+    if (!target.startsWith("ssh:") || !visible) return;
+    setUsage(null);
+    refreshUsage(target);
+    const timer = setInterval(() => refreshUsage(target), 60000);
+    return () => { clearInterval(timer); remoteUsage.cancel(); };
+  }, [target, visible, remoteUsage, refreshUsage]);
+  useEffect(() => { setUpgradeProvider(null); }, [target]);
 
   const requestAnalytics = useCallback(async (nextPeriod, nextAgent, nextTarget, force = false) => {
     const combo = JSON.stringify([nextTarget, nextAgent, nextPeriod]);
@@ -867,19 +860,25 @@ export default function Dashboard({ lastPayload, refreshing, onRefresh, visible 
   }, []);
 
   useEffect(() => {
+    if (!visible) return;
+    let current = true;
     window.api.listTargets().then((result) => {
+      if (!current) return;
       if (result && result.targets) {
         setTargets(result.targets);
         // 目标列表就绪后校验当前选择：不在列表（或旧的 local 默认）则回落到汇总
         const ids = new Set(result.targets.map((item) => item.id));
         setTarget((prev) => {
           if (ids.has(prev)) return prev;
-          try { localStorage.setItem(TARGET_KEY, "aggregate"); } catch {}
-          return "aggregate";
+          const legacy = result.targets.filter(item => item.kind === "ssh" && `ssh:${item.host}` === prev);
+          const next = legacy.length === 1 ? legacy[0].id : "aggregate";
+          try { localStorage.setItem(TARGET_KEY, next); } catch {}
+          return next;
         });
       }
     }).catch(() => {});
-  }, []);
+    return () => { current = false; };
+  }, [visible]);
 
   useEffect(() => {
     requestAnalytics(period, agent, target);
@@ -895,9 +894,9 @@ export default function Dashboard({ lastPayload, refreshing, onRefresh, visible 
     requestAnalytics(period, agent, target, true);
   }), [period, agent, target, requestAnalytics, refreshUsage]);
 
-  const usagePayload = target === "local" || target === "aggregate"
-    ? lastPayload
-    : (usage || { data: null });
+  const usagePayload = target.startsWith("ssh:")
+    ? (usage?.target === target ? usage.payload : null)
+    : lastPayload;
   const data = usagePayload && usagePayload.data;
   // 多场升级并发时，仅当前平台/发行版的 provider 显示角标。
   const upgradingTargets = getUpgradingTargets(install, data);
@@ -905,7 +904,8 @@ export default function Dashboard({ lastPayload, refreshing, onRefresh, visible 
   const errors = (data && data.errors) || [];
   const versions = (data && data.versions) || {};
   const allAccounts = (data && data.accounts) || [];
-  const accountStates = useAgentAccountStates(allAccounts, target === "local" || target === "aggregate");
+  const localStates = useAgentAccountStates(allAccounts, !readOnly);
+  const accountStates = readOnly ? {} : localStates;
   const [displaySel, setDisplaySel] = useState(readDisplaySelection);
   const [editingQuotas, setEditingQuotas] = useState(false);
   const isViewed = (item) => matchesViewedAccount(item, allAccounts, accountStates);
@@ -997,7 +997,7 @@ export default function Dashboard({ lastPayload, refreshing, onRefresh, visible 
     const duplicate = getUpgradingTargets(install, data).some((target) => targets.includes(target));
     if (duplicate) return;
     try {
-      const result = await window.api.upgrade(targets, data.environment, data.windows_setup_script);
+      const result = await window.api.upgrade(target, targets, data.environment, data.windows_setup_script);
       setInstallResult({ ok: Boolean(result && result.ok), error: result && result.error });
     } catch (err) {
       setInstallResult({ ok: false, error: String(err.message || err) });
@@ -1005,7 +1005,7 @@ export default function Dashboard({ lastPayload, refreshing, onRefresh, visible 
       // 升级完成后刷新用量数据（版本号变化）
       if (onRefresh) onRefresh();
     }
-  }, [install.runs, usagePayload, onRefresh]);
+  }, [install.runs, usagePayload, onRefresh, target]);
 
   // 速率展示口径：设置页 speedMode = gen 时优先纯生成速率（无逐请求计时回退吞吐）
   const fmtRate = (v) => (v >= 100 ? abbrev(Math.round(v)) : v.toFixed(1));
@@ -1444,6 +1444,7 @@ export default function Dashboard({ lastPayload, refreshing, onRefresh, visible 
             )}
           </div>
         </div>
+        {readOnly && <div className="table-hint">{t(target.startsWith("ssh:") ? "dash.remoteReadOnly" : "dash.wslReadOnly")}</div>}
         {editingQuotas ? (
           <QuotaPicker data={data} selected={displaySel} onChange={updateSelection} />
         ) : !displaySel.size ? (
@@ -1464,34 +1465,36 @@ export default function Dashboard({ lastPayload, refreshing, onRefresh, visible 
             <div className="quota-grid" style={{ marginTop: (usagePayload && usagePayload.error) ? 10 : 0 }}>
               {accounts.map((account) => (
                 <QuotaCard
-                  key={`${account.provider}:${account.account_id || "default"}`}
+                  key={`${target}:${account.provider}:${account.account_id || "default"}`}
+                  target={target} readOnly={readOnly}
                   account={account}
                   versions={versions}
-                  onUpgrade={setUpgradeProvider}
-                  upgrading={upgrading}
+                  onUpgrade={readOnly ? null : setUpgradeProvider}
+                  upgrading={readOnly ? null : upgrading}
                   providerKey={agentProviderKey(account.provider)}
                   accountState={accountStates[agentProviderKey(account.provider)]}
                   tokenMode={quotaTokenMode}
                   estimates={quotaEstimates}
-                  onRefresh={onRefresh}
+                  onRefresh={target.startsWith("ssh:") ? () => refreshUsage(target) : onRefresh}
                 />
               ))}
               {(usagePayload && !usagePayload.error ? shownErrors : []).map((err) => {
-                const errorKey = `${err.provider}:${err.account_id || "default"}`;
+                const errorKey = `${target}:${err.provider}:${err.account_id || "default"}`;
                 const providerKey = agentProviderKey(err.provider);
                 const displayError = loginFeedback[errorKey] ? { ...err, login_feedback: loginFeedback[errorKey] } : err;
                 return (<QuotaErrorCard
-                  key={`${err.provider}:${err.account_id || "default"}:${err.error}`}
+                  key={`${errorKey}:${err.error}`} readOnly={readOnly}
                   err={displayError}
                   providerKey={providerKey}
                   accountState={accountStates[providerKey]}
                   refreshing={refreshing}
                   onFix={async (action) => {
                     if (action === "refresh") {
-                      if (onRefresh) onRefresh();
+                      if (target.startsWith("ssh:")) await refreshUsage(target);
+                      else if (onRefresh) onRefresh();
                     } else if (action === "login" && providerKey) {
                       setLoginFeedback((prev) => ({ ...prev, [errorKey]: { ok: true, text: t("err.loginStarting") } }));
-                      const result = await window.api.loginAgent(providerKey, data && data.environment, err.account_id || "default");
+                      const result = await window.api.loginAgent(target, providerKey, data && data.environment, err.account_id || "default");
                       if (!result || !result.ok) {
                         setLoginFeedback((prev) => ({ ...prev, [errorKey]: { ok: false, text: t("err.loginNeedsSettings") } }));
                         openQuotaSettings(providerKey);
@@ -1657,7 +1660,7 @@ export default function Dashboard({ lastPayload, refreshing, onRefresh, visible 
 
       {sessionsCard}
       </div>
-      {upgradeProvider && (
+      {!readOnly && upgradeProvider && (
         <UpgradeOverlay
           provider={upgradeProvider}
           payload={usagePayload || { data: {} }}

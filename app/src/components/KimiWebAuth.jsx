@@ -15,7 +15,7 @@ function errorHint(code) {
   return "";
 }
 
-export default function KimiWebAuth({ account, onClose, onSaved }) {
+export default function KimiWebAuth({ target, account, onClose, onSaved }) {
   const [token, setToken] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -39,7 +39,7 @@ export default function KimiWebAuth({ account, onClose, onSaved }) {
     setError("");
     setErrorCode("");
     try {
-      const result = await window.api?.saveKimiWebCredential?.({
+      const result = await window.api?.saveKimiWebCredential?.(target, {
         account_id: (account && account.account_id) || "default",
         refresh_token: value,
       });

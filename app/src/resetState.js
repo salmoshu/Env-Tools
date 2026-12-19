@@ -36,7 +36,7 @@ export async function confirmReset() {
   let message;
   let kind = "ok";
   try {
-    const result = await window.api.quotaReset(target.provider, target.resetType, target.accountId);
+    const result = await window.api.quotaReset(target.source, target.provider, target.resetType, target.accountId);
     if (!result?.ok) throw new Error(result?.error || t("dash.resetFailed"));
     const data = result.data || {};
     if (target.provider === "codex") {

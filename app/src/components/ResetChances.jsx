@@ -6,7 +6,7 @@ import ResetButton from "./ResetButton.jsx";
 import ResetChancesText from "./ResetChancesText.jsx";
 
 // 主窗口的额度卡片和到期提示共用同一份重置次数。
-export default function ResetChances({ account }) {
+export default function ResetChances({ account, target, readOnly }) {
   const [reauthBusy, setReauthBusy] = useState(false);
   const credits = account.rate_limit_reset_credits;
   const cards = account.reset_cards;
@@ -36,15 +36,15 @@ export default function ResetChances({ account }) {
     if (!parts.length) parts.push(t("dash.resetRemaining").replace("{n}", "0"));
   } else return null;
   const button = (action, close) => (
-    <ResetButton key={action.resetType || action.provider} provider={action.provider} resetType={action.resetType}
+    <ResetButton source={target} key={action.resetType || action.provider} provider={action.provider} resetType={action.resetType}
       accountId={account.account_id || "default"} accountLabel={account.account_label} what={action.what}
-      disabled={!action.available || stale} onRequest={close}>{action.label}</ResetButton>
+      disabled={readOnly || !action.available || stale} onRequest={close}>{action.label}</ResetButton>
   );
   const reauth = async () => {
     if (reauthBusy) return;
     setReauthBusy(true);
     try {
-      const result = await window.api?.openZcode?.();
+      const result = await window.api?.openZcode?.(target);
       if (!result?.ok) throw new Error(result?.error || "unavailable");
       showToast(t("dash.credReauthOpened"), "info", 8000);
     } catch (error) {
@@ -58,7 +58,7 @@ export default function ResetChances({ account }) {
       {credExpired && (
         <div className="cred-expired-warning">
           <span>{t(credStatus.server_rejected ? "dash.credRejected" : "dash.credExpired")}{credStatus.exp_human ? `（${credStatus.exp_human}）` : ""}</span>
-          {credStatus.can_open_client === false ? (
+          {readOnly || credStatus.can_open_client === false ? (
             <span>{t("dash.credRebind")}</span>
           ) : (
             <button type="button" className="cred-reauth-btn" disabled={reauthBusy} onClick={reauth}>
@@ -80,7 +80,7 @@ export default function ResetChances({ account }) {
       </>}>
         {t("dash.resetChances")}: {parts.join(" · ")}
       </ResetChancesText>
-      {actions.filter((action) => action.available && action.urgent && !stale).map((action) => button(action))}
+      {!readOnly && actions.filter((action) => action.available && action.urgent && !stale).map((action) => button(action))}
     </div>
   );
 }
