@@ -1,11 +1,5 @@
-//! 会话用量分析引擎（v0.4.0 起原生实现，口径与原 Python 实现的
-//! --analytics 完全一致）。
-//!
-//! 扫描 Kimi Code / Kimi Work（sessions/**/wire.jsonl 的 turn 级
-//! usage.record）与 Codex CLI（~/.codex/sessions/**/rollout-*.jsonl 的
-//! token_count 事件，取 last_token_usage 单轮增量），GLM / DeepSeek 以自定义
-//! 模型接入其它 CLI，按模型名归因。与 Python 版的差异只在性能形态：解析
-//! 位置（offset）保留在本进程内存中，作为常驻服务重复请求只读取新增字节。
+//! 会话用量分析。客户端决定 Agent 筛选、会话和速率的身份，原始模型名
+//! 用于模型统计，订阅归属由 quota_provider_of 及请求的账号证据单独决定。
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::BufRead;
@@ -21,8 +15,8 @@ pub(crate) use launchers::{is_generic_work_dir, launcher_sessions, LauncherSessi
 
 pub const RECORD_RETENTION_DAYS: i64 = 400;
 pub const SESSION_CAP: usize = 500;
-pub const AGENTS: [&str; 10] = [
-    "all", "kimi", "kimi-work", "codex", "glm", "deepseek", "omp", "zcode", "dsh", "pi",
+pub const AGENTS: [&str; 8] = [
+    "all", "kimi", "kimi-work", "codex", "omp", "zcode", "dsh", "pi",
 ];
 /// 速率卡全屏"活跃明细"窗口：近 1 天（15m/60m 速率 KPI 仍按各自短窗计算）
 pub const ACTIVE_WINDOW_SECS: i64 = 86_400;
@@ -1200,28 +1194,7 @@ pub(crate) fn build_weekly_quota<'a>(
     }).collect()
 }
 
-pub fn agent_of(source: Source, model: &str) -> &'static str {
-    // omp/zcode/kimi-work 源整体归各自 agent：底层模型可任意，
-    // 按模型归并会把这些客户端的用量混进别家统计，且筛选/图标都以客户端身份为准
-    if matches!(source, Source::Omp | Source::ZCode | Source::KimiWork | Source::Dsh | Source::Pi) {
-        return cli_of(source);
-    }
-    let lowered = model.to_lowercase();
-    if lowered.contains("glm") || lowered.contains("zhipu") || lowered.starts_with("zai/") {
-        "glm"
-    } else if lowered.contains("deepseek") {
-        "deepseek"
-    } else if source == Source::Codex {
-        "codex"
-    } else {
-        "kimi"
-    }
-}
-
-/// 配额厂商归因（额度估算专用）：把各源用量折算到对应配额账号。
-/// 与 agent_of 不同——omp 需按底层模型前缀归并（omp 用 kimi/gpt 模型
-/// 烧的是同一份 kimi/codex 订阅额度，估算窗口总额时必须计入）；
-/// deepseek 等 API 型无配额窗口，返回 None 不参与估算
+/// 订阅厂商只用于配额窗口，不改变会话客户端或模型。
 pub fn quota_provider_of(source: Source, model: &str) -> Option<&'static str> {
     match source {
         Source::Kimi | Source::KimiWork => Some("kimi"),
@@ -1294,7 +1267,6 @@ struct SessionRow {
     work_dir: String,
     /// 产生该会话的 CLI（kimi/kimi-work/codex/zcode/omp），用于 agent/model 展示
     cli: &'static str,
-    agent_totals: HashMap<&'static str, i64>,
     /// 会话内各模型的 token 总量：keys 即模型列表，最大值即主力模型
     model_totals: HashMap<String, i64>,
     /// 会话内各模型的速率明细：速率卡"最新会话"行展示最新模型的独立速率，
@@ -1396,7 +1368,6 @@ struct ActiveSessionRow {
     project: String,
     work_dir: String,
     cli: &'static str,
-    agent_totals: HashMap<&'static str, i64>,
     models: HashMap<String, ActiveModelRow>,
     output: i64,
     total: i64,
@@ -2049,11 +2020,6 @@ impl AnalyticsState {
         week_start: &str,
     ) -> serde_json::Value {
         let days = days.clamp(1, 365) as i64;
-        let agent = if AGENTS.contains(&agent) {
-            agent
-        } else {
-            "all"
-        };
         let today = date_string(now);
         let day_list: Vec<String> = (0..days)
             .rev()
@@ -2107,7 +2073,7 @@ impl AnalyticsState {
                         }
                     }
                 }
-                let record_agent = agent_of(state.source, &record.model);
+                let record_agent = cli_of(state.source);
                 if agent != "all" && record_agent != agent {
                     continue;
                 }
@@ -2147,7 +2113,6 @@ impl AnalyticsState {
                             last: record.ts,
                             ..Default::default()
                         });
-                    *act.agent_totals.entry(record_agent).or_default() += total;
                     act.output += record.output;
                     act.total += total;
                     act.requests += 1;
@@ -2208,6 +2173,7 @@ impl AnalyticsState {
                 *model_total.entry(record.model.clone()).or_default() += total;
                 model_agent
                     .entry(record.model.clone())
+                    .and_modify(|cli| { if *cli != record_agent { *cli = "all"; } })
                     .or_insert(record_agent);
                 let normalized = normalize_work_dir(&work_dir);
                 *project_total
@@ -2226,7 +2192,6 @@ impl AnalyticsState {
                         project: project.clone(),
                         work_dir: work_dir.clone(),
                         cli: cli_of(state.source),
-                        agent_totals: HashMap::new(),
                         model_totals: HashMap::new(),
                         model_stats: HashMap::new(),
                         last_model: String::new(),
@@ -2256,7 +2221,6 @@ impl AnalyticsState {
                         ..Default::default()
                     });
                 model_stat.add(record, total);
-                *session.agent_totals.entry(record_agent).or_default() += total;
                 session.input += record.input;
                 session.output += record.output;
                 session.cache_read += record.cache_read;
@@ -2335,12 +2299,6 @@ impl AnalyticsState {
         let latest_sessions: Vec<serde_json::Value> = latest_rows
             .iter()
             .map(|s| {
-                let dominant = s
-                    .agent_totals
-                    .iter()
-                    .max_by_key(|(_, total)| **total)
-                    .map(|(name, _)| *name)
-                    .unwrap_or("kimi");
                 let model = if !s.last_model_main.is_empty() {
                     s.last_model_main.clone()
                 } else if !s.last_model.is_empty() {
@@ -2363,7 +2321,7 @@ impl AnalyticsState {
                     "project": s.project,
                     "session_id": s.sid,
                     "model": model,
-                    "agent": dominant,
+                    "agent": s.cli,
                     "cli": s.cli,
                     // 输出速率为基础（业界吞吐标准：以输出 token 计量）
                     "rate": rate,
@@ -2401,12 +2359,6 @@ impl AnalyticsState {
                 let session_rows: Vec<serde_json::Value> = sessions
                     .iter()
                     .map(|s| {
-                        let dominant = s
-                            .agent_totals
-                            .iter()
-                            .max_by_key(|(_, total)| **total)
-                            .map(|(name, _)| *name)
-                            .unwrap_or("kimi");
                         let mut model_rows: Vec<(&String, &ActiveModelRow)> =
                             s.models.iter().collect();
                         // 最新用过的模型置顶：用户把"顶部模型"理解为当前在用模型；
@@ -2435,7 +2387,7 @@ impl AnalyticsState {
                             .collect();
                         serde_json::json!({
                             "session_id": s.sid,
-                            "agent": dominant,
+                            "agent": s.cli,
                             "cli": s.cli,
                             "tokens": s.total,
                             "output": s.output,
@@ -2558,17 +2510,11 @@ impl AnalyticsState {
             .iter()
             .take(SESSION_CAP)
             .map(|session| {
-                let dominant = session
-                    .agent_totals
-                    .iter()
-                    .max_by_key(|(_, total)| **total)
-                    .map(|(name, _)| *name)
-                    .unwrap_or("kimi");
                 serde_json::json!({
                     "session_id": session.sid,
                     "project": session.project,
                     "work_dir": session.work_dir,
-                    "agent": dominant,
+                    "agent": session.cli,
                     "cli": session.cli,
                     "models": session.model_totals.keys().cloned().collect::<Vec<_>>(),
                     "input": session.input,
@@ -2622,7 +2568,7 @@ impl AnalyticsState {
         let last_week_end = last_week_start_ts + week_so_far_secs;
         for state in self.files.values() {
             for record in &state.records {
-                let record_agent = agent_of(state.source, &record.model);
+                let record_agent = cli_of(state.source);
                 if agent != "all" && record_agent != agent {
                     continue;
                 }

@@ -501,12 +501,11 @@ async fn analytics(
         .and_then(|raw| raw.parse().ok())
         .unwrap_or(30)
         .clamp(1, 365);
-    let agent = params
-        .get("agent")
-        .map(String::as_str)
-        .filter(|raw| analytics::AGENTS.contains(raw))
-        .unwrap_or("all")
-        .to_string();
+    let agent = params.get("agent").map(String::as_str).unwrap_or("all");
+    if !analytics::AGENTS.contains(&agent) {
+        return Json(serde_json::json!({"ok": false, "error": "Unknown agent. Select a client."}));
+    }
+    let agent = agent.to_owned();
     let aggregate = params
         .get("aggregate")
         .map(|v| v == "1" || v == "true")
@@ -562,8 +561,11 @@ async fn analytics_rate(
     axum::extract::State(state): axum::extract::State<AppState>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Json<Value> {
-    let agent = params.get("agent").map(String::as_str)
-        .filter(|raw| analytics::AGENTS.contains(raw)).unwrap_or("all").to_owned();
+    let agent = params.get("agent").map(String::as_str).unwrap_or("all");
+    if !analytics::AGENTS.contains(&agent) {
+        return Json(serde_json::json!({"ok": false, "error": "Unknown agent. Select a client."}));
+    }
+    let agent = agent.to_owned();
     let wsl = params.get("wsl_distro").filter(|name| !name.is_empty()).cloned();
     let aggregate = wsl.is_none() && params.get("aggregate").is_some_and(|v| v == "1" || v == "true");
     let expanded = params.get("active").is_some_and(|v| v == "1");

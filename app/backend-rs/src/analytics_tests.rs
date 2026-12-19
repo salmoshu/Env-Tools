@@ -5,7 +5,7 @@ use std::path::Path;
 
 use chrono::TimeZone;
 
-use crate::analytics::{agent_of, AnalyticsState, Source};
+use crate::analytics::{cli_of, AnalyticsState, Source};
 
 fn kimi_line(
     ts: i64,
@@ -50,23 +50,16 @@ fn codex_token_line(
 }
 
 #[test]
-fn agent_attribution_matches_python_rules() {
-    assert_eq!(agent_of(Source::Kimi, "kimi-code/k3-256k"), "kimi");
-    assert_eq!(agent_of(Source::Codex, "gpt-5.6-sol"), "codex");
-    assert_eq!(agent_of(Source::Kimi, "zai/glm-5.3-flash"), "glm");
-    assert_eq!(agent_of(Source::Codex, "GLM-x"), "glm");
-    assert_eq!(
-        agent_of(Source::Kimi, "deepseek/deepseek-v4-flash"),
-        "deepseek"
-    );
-    // ZCode 是智谱独立 CLI：不论底层模型名是什么，会话都归 zcode，不并入 glm
-    assert_eq!(agent_of(Source::ZCode, "GLM-5.3"), "zcode");
-    assert_eq!(agent_of(Source::ZCode, "gpt-6.1-sol"), "zcode");
-    assert_eq!(agent_of(Source::Omp, "glm-5.3"), "omp");
-    assert_eq!(agent_of(Source::KimiWork, "k3-agent"), "kimi-work");
-    assert_eq!(agent_of(Source::KimiWork, "glm-5.3"), "kimi-work");
-    assert_eq!(agent_of(Source::Dsh, "deepseek-flash"), "dsh");
-    assert_eq!(agent_of(Source::Dsh, "glm-5.3"), "dsh");
+fn supported_agents_are_clients() {
+    let sources = [
+        (Source::Kimi, "kimi"), (Source::Codex, "codex"), (Source::KimiWork, "kimi-work"),
+        (Source::Omp, "omp"), (Source::ZCode, "zcode"), (Source::Dsh, "dsh"), (Source::Pi, "pi"),
+    ];
+    for (source, name) in sources {
+        assert_eq!(cli_of(source), name);
+        assert!(crate::analytics::AGENTS.contains(&name));
+    }
+    assert_eq!(crate::analytics::AGENTS.len(), sources.len() + 1);
 }
 
 #[test]
@@ -377,7 +370,7 @@ fn aggregate_matches_python_contract() {
     write_file(
         &wire,
         &[
-            // GLM / DeepSeek 以自定义模型接入 kimi CLI：按模型名归因
+            // 通过 Kimi 使用不同模型，客户端筛选必须保留全部请求。
             kimi_line(ts, "kimi-for-coding", 100, 0, 0, 0),
             kimi_line(ts, "zai/glm-5.3-flash", 200, 0, 0, 0),
             kimi_line(ts, "deepseek/deepseek-v4-flash", 50, 0, 0, 0),
@@ -400,22 +393,22 @@ fn aggregate_matches_python_contract() {
         .with_ymd_and_hms(2026, 9, 16, 12, 0, 0)
         .unwrap();
     let all = state.aggregate(7, "all", now);
-    assert_eq!(
-        all["agents"].as_array().unwrap().len(),
-        3,
-        "kimi/glm/deepseek 归因齐全"
-    );
-    let agent_rank = all["agent_rank"].as_array().unwrap();
-    assert_eq!(agent_rank[0]["agent"], "glm");
-    assert_eq!(agent_rank[0]["total"], 200);
-    assert_eq!(agent_rank[0]["requests"], 1);
-
-    // 单独查看 GLM
-    let glm = state.aggregate(7, "glm", now);
-    assert_eq!(glm["agents"].as_array().unwrap().len(), 1);
-    assert_eq!(glm["kpi"]["today_total"], 200);
-    assert_eq!(glm["model_rank"].as_array().unwrap().len(), 1);
-    assert_eq!(glm["sessions"].as_array().unwrap()[0]["agent"], "glm");
+    assert_eq!(all["agents"], serde_json::json!(["kimi"]));
+    let rank = &all["agent_rank"][0];
+    assert_eq!(rank["agent"], "kimi");
+    assert_eq!(rank["total"], 350);
+    assert_eq!(rank["requests"], 3);
+    let kimi = state.aggregate(7, "kimi", now);
+    assert_eq!(kimi["kpi"]["today_total"], 350);
+    assert_eq!(kimi["model_rank"].as_array().unwrap().len(), 3);
+    assert_eq!(kimi["sessions"][0]["agent"], "kimi");
+    assert_eq!(kimi["kpi"]["rate"]["latest_sessions"][0]["agent"], "kimi");
+    let period = crate::analytics::Period { start: None, end: now.date_naive() };
+    let page = crate::analytics::Page::parse(&std::collections::HashMap::from([("page".into(), "1".into())])).unwrap();
+    let result = state.history_report(period, Some(&page), "kimi", now, "monday");
+    assert_eq!(result["session_total"], 350);
+    assert_eq!(result["sessions"][0]["agent"], "kimi");
+    assert_eq!(result["sessions"][0]["models"].as_array().unwrap().len(), 3);
 
     // KPI 汇总（窗口内全部来源）
     assert_eq!(all["kpi"]["today_total"], 350);
@@ -484,8 +477,7 @@ fn rate_card_labels_cli_not_model_vendor_prefix() {
         .with_ymd_and_hms(2026, 9, 16, 8, 0, 0)
         .unwrap()
         .timestamp();
-    // 自定义模型名带 deepseek/ 前缀：计费归因仍是 deepseek，
-    // 但 agent/model 标签必须显示真实 CLI（Kimi Code）
+    // 供应商前缀保留在模型名中，客户端始终为 Kimi Code。
     write_file(&wire, &[kimi_line(ts, "deepseek/k3.1-pro", 100, 20, 0, 0)]);
     std::fs::create_dir_all(&home).unwrap();
     std::fs::write(
@@ -502,7 +494,7 @@ fn rate_card_labels_cli_not_model_vendor_prefix() {
     let all = state.aggregate(7, "all", now);
     let latest = &all["kpi"]["rate"]["latest_sessions"][0];
     assert_eq!(latest["cli"], "kimi");
-    assert_eq!(latest["agent"], "deepseek");
+    assert_eq!(latest["agent"], "kimi");
     assert_eq!(latest["model"], "deepseek/k3.1-pro");
     assert_eq!(all["sessions"][0]["cli"], "kimi");
     let active = &all["kpi"]["rate"]["active_1d"]["projects"][0]["sessions"][0];
@@ -851,9 +843,9 @@ fn active_1d_groups_projects_sessions_and_models() {
     assert!(models[0]["rate"].is_null());
     assert_eq!(models[1]["model"], "kimi-code/k3");
 
-    // beta 会话按模型名归因 deepseek
+    // beta 会话由 Kimi 发起，即使使用了 DeepSeek。
     let beta_sessions = projects[0]["sessions"].as_array().unwrap();
-    assert_eq!(beta_sessions[0]["agent"], "deepseek");
+    assert_eq!(beta_sessions[0]["agent"], "kimi");
 }
 
 #[test]

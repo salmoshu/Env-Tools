@@ -1081,12 +1081,12 @@ export default function Dashboard({ lastPayload, refreshing, onRefresh, visible 
     const share = sessionsGrand > 0 ? ((session.total || 0) / sessionsGrand) * 100 : 0;
     const ago = Math.max(0, nowSec - (session.last || 0));
     return (
-      <tr key={session.session_id}>
+      <tr key={session.session_key || session.session_id}>
         <td className="l mono" title={session.session_id}>
           {session.session_id.replace("session_", "").replace(/^codex-/, "").slice(0, 8)}…
         </td>
         <td className="l" title={session.work_dir}>{session.project}</td>
-        <td className="l"><span className="sess-agent"><BrandIcon of={session.agent} size={12} />{AGENT_LABELS[session.agent] || session.agent}</span></td>
+        <td className="l"><span className="sess-agent"><BrandIcon of={session.cli || session.agent} size={12} />{AGENT_LABELS[session.cli || session.agent] || session.cli || session.agent}</span></td>
         <td className="l mono" title={(session.models || []).join(", ")}>
           {(session.models || []).length > 1
             ? `${session.models.length} models`
@@ -1263,7 +1263,7 @@ export default function Dashboard({ lastPayload, refreshing, onRefresh, visible 
                     );
                     const latestModel = models[0];
                     return (
-                    <div className="act-session" key={s.session_id}>
+                    <div className="act-session" key={s.session_key || s.session_id}>
                       <div className="act-session-row">
                         <span className="mono act-sid" title={s.session_id}>
                           {String(s.session_id).replace("session_", "").replace(/^codex-/, "").slice(0, 8)}…
@@ -1319,7 +1319,7 @@ export default function Dashboard({ lastPayload, refreshing, onRefresh, visible 
               return (
                 <div
                   className="rate-row"
-                  key={item.session_id || `${item.project}#${dupIdx}`}
+                  key={item.session_key || item.session_id || `${item.project}#${dupIdx}`}
                   title={`${item.project} · ${item.session_id || "?"} · ${item.model || item.agent} · ${t("dash.rateEndedAgo").replace("{d}", fmtSpan(item.ended_ago_seconds || 0))}`}
                 >
                   <span className="rate-name">{item.project}</span>

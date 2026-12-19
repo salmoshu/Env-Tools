@@ -1,7 +1,7 @@
 //! A per-scope, per-log daily index. The bounded request cache is still used
 //! for live rates, reset windows and today's KPIs. Only the index is needed to
 //! answer historical queries. No prompts, responses or credentials are stored.
-use super::{agent_of, cli_of, is_generic_work_dir, normalize_ts, normalize_work_dir, session_project_name, session_work_dir, FileState, Source};
+use super::{cli_of, is_generic_work_dir, normalize_ts, normalize_work_dir, session_project_name, session_work_dir, FileState, Source};
 use chrono::{Days, Local, NaiveDate, TimeZone};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -298,21 +298,14 @@ struct Session<'a> {
     project: String,
     cli: &'static str,
     models: BTreeSet<&'a str>,
-    agents: BTreeMap<&'static str, i64>,
     usage: Usage,
 }
 
 impl Session<'_> {
-    fn agent(&self) -> &'static str {
-        self.agents
-            .iter()
-            .max_by_key(|(_, total)| *total)
-            .map_or("", |(agent, _)| *agent)
-    }
     fn group(&self, group: &str) -> &str {
         match group {
             "project" => &self.project,
-            "agent" => self.agent(),
+            "agent" => self.cli,
             _ => "",
         }
     }
@@ -350,7 +343,7 @@ impl History {
             .values()
             .flat_map(|file| file.rows.iter().map(move |r| (file.source, r)))
             .filter(move |(source, row)| {
-                row.day >= start && row.day <= end && (agent == "all" || agent_of(*source, &row.model) == agent)
+                row.day >= start && row.day <= end && (agent == "all" || cli_of(*source) == agent)
             })
     }
 
@@ -367,7 +360,6 @@ impl History {
             }
             s.usage.add(&row.usage);
             s.models.insert(&row.model);
-            *s.agents.entry(agent_of(source, &row.model)).or_default() += row.usage.total();
             total += row.usage.total();
         }
         // Sort and compute denominators before paging, including groups that
@@ -406,7 +398,7 @@ impl History {
                 let u = &s.usage;
                 let group = groups[s.group(&query.group)];
                 json!({
-                    "session_id":s.sid, "agent":s.agent(), "cli":s.cli, "project":s.project,
+                    "session_id":s.sid, "agent":s.cli, "cli":s.cli, "project":s.project,
                     "work_dir":s.cwd, "models":s.models, "first":u.first, "last":u.last,
                     "requests":u.requests, "total":u.total(), "input":u.input, "output":u.output,
                     "cache_read":u.cache_read, "cache_creation":u.cache_creation,
