@@ -50,6 +50,7 @@ function fixture(linux) {
       if (cmd === "overview_quick") return { drives: [], saved_total: 0, recent: [], saved_weeks: [], prefs: {} };
       if (cmd === "overview_load") return { cpu: 17, memory_used: 25, memory_total: 100 };
       if (cmd === "overview_cleanable" || cmd === "app_leftovers") return [];
+      if (cmd === "system_space_scan" && linux) return { platform: "other", is_admin: false, items: [] };
       if (cmd === "list_apps") {
         const app = { name: "Demo", path: "C:\\Demo", uninstall_command: "demo.exe", size_bytes: 0, data_bytes: 0 };
         return preview("app-list-preview", token, [app], [{ ...app, size_bytes: 2048 }]);
@@ -95,19 +96,30 @@ function fixture(linux) {
       find(".main-tab", 2).click();
       await wait(() => find(".disk-shell .disk-nav-item", 3), "Missing apps navigation");
       find(".disk-shell .disk-nav-item", 3).click();
-      await wait(() => find(".app-row-main"), "App preview unavailable");
-      check(!find(".app-row-main").disabled && !find(".app-size").textContent.includes("KB"), "App preview not interactive");
-      find(".app-row-main").click();
-      await wait(() => find(".uninstall-layout .panel .btn"), "App details unavailable");
-      check(find(".uninstall-layout .panel .btn").disabled, "Uninstall before validation");
-      await wait(() => !find(".uninstall-layout .panel .btn").disabled, "Uninstall did not unlock after validation");
-      find(".disk-workspace-tabs button", 1).click();
-      await wait(() => find(".su-row input"), "Startup preview unavailable");
-      check(!find(".su-row input").disabled, "Startup preview locked");
-      find(".su-row input").click();
-      await delay(2100);
-      check(find(".su-row input").checked, "Selection lost after task inventory");
-      result.previews = true;
+      if (linux) {
+        await wait(() => count("system_space_scan") && find(".disk-shell .empty-state"), "Missing Linux system storage");
+        check(!find(".disk-workspace-tabs") && !count("list_apps") && !count("startup_scan"), "Unsupported Linux actions");
+        check(document.querySelectorAll(".disk-shell .disk-nav-item").length === 5, "Unsupported Linux Trash list");
+        check(!/macOS|sleep image|睡眠镜像/.test(find(".disk-shell").innerText), "Wrong Linux guidance");
+        find(".disk-shell .disk-nav-item", 4).click();
+        await wait(() => find('[data-view="health"]'), "Linux drive information unavailable");
+        check(!find('[data-view="speed"], [data-view="sandboxes"]'), "Unsupported Linux tools");
+        result.linuxStorage = true;
+      } else {
+        await wait(() => find(".app-row-main"), "App preview unavailable");
+        check(!find(".app-row-main").disabled && !find(".app-size").textContent.includes("KB"), "App preview not interactive");
+        find(".app-row-main").click();
+        await wait(() => find(".uninstall-layout .panel .btn"), "App details unavailable");
+        check(find(".uninstall-layout .panel .btn").disabled, "Uninstall before validation");
+        await wait(() => !find(".uninstall-layout .panel .btn").disabled, "Uninstall did not unlock after validation");
+        find(".disk-workspace-tabs button", 1).click();
+        await wait(() => find(".su-row input"), "Startup preview unavailable");
+        check(!find(".su-row input").disabled, "Startup preview locked");
+        find(".su-row input").click();
+        await delay(2100);
+        check(find(".su-row input").checked, "Selection lost after task inventory");
+        result.previews = true;
+      }
       find(".main-tab").click();
       await delay(500);
       const before = calls.length;
@@ -137,7 +149,9 @@ try {
   await once(server, "listening");
   const child = spawn(browser, ["--headless=new", "--disable-gpu", "--disable-background-networking",
     "--disable-extensions", "--disable-sync", "--no-first-run", "--disable-component-update",
-    "--user-data-dir=" + profile, "--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/130.0",
+    "--user-data-dir=" + profile, process.argv[3] === "linux"
+      ? "--user-agent=Mozilla/5.0 (X11; Linux x86_64) Chrome/130.0"
+      : "--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/130.0",
     "--virtual-time-budget=120000", "--dump-dom", "http://127.0.0.1:" + server.address().port + "/"],
     { windowsHide: true, timeout: 60000 });
   let dom = "", logs = "";
@@ -149,7 +163,7 @@ try {
   const data = JSON.parse(Buffer.from(report, "base64"));
   console.log(data);
   assert.deepEqual(data.errors, []);
-  assert.equal(data.result.previews, true);
+  assert.equal(process.argv[3] === "linux" ? data.result.linuxStorage : data.result.previews, true);
 } finally {
   server.close();
   if (resolve(dirname(profile)) === resolve(tmpdir()) && basename(profile).startsWith("env-tools-fixture-")) {

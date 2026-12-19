@@ -3,7 +3,7 @@ import { scanStamps } from "../cleanSelection.js";
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "../adapter";
 import { listen, type UnlistenFn } from "../adapter";
-import { formatBytes, isWindows } from "../format";
+import { formatBytes, isWindows, isMac } from "../format";
 import ConfirmClean from "../components/ConfirmClean";
 import Treemap from "../components/Treemap";
 import type { CleanOutcome, DeepEntry, Verdict } from "../types";
@@ -304,7 +304,7 @@ export default function DeepClean({
           {unreadable.length > 0 && !scanning && (
             <div className="banner-info">
               {dt(unreadable.length === 1 ? "Env-Tools could not read everything in {n} folder, so it is smaller on the map than on disk, or missing from it: {names}." : "Env-Tools could not read everything in {n} folders, so they are smaller on the map than on disk, or missing from it: {names}.", { n: unreadable.length, names: unreadable.map((e) => e.name).join(", ") })}{dt(" ")}
-              {dt(isWindows ? "Run Env-Tools as an administrator to measure them." : "Grant Full Disk Access in System Settings → Privacy and Security to measure them.")}
+              {dt(isWindows ? "Run Env-Tools as an administrator to measure them." : isMac ? "Grant Full Disk Access in System Settings → Privacy and Security to measure them." : "Check read and directory access permissions, then rescan.")}
             </div>
           )}
           {scanning && (
@@ -415,7 +415,7 @@ export default function DeepClean({
 
       <p className="footnote">
         {dt("System locations are protected and can never be cleaned from Env-Tools.")}{dt(" ")}
-        {dt(isWindows ? "If some folders show 0 B, they need administrator rights to read — run Env-Tools as an administrator to measure them." : "If some folders show 0 B, grant Full Disk Access in System Settings → Privacy & Security.")}
+        {dt(isWindows ? "If some folders show 0 B, they need administrator rights to read — run Env-Tools as an administrator to measure them." : isMac ? "If some folders show 0 B, grant Full Disk Access in System Settings → Privacy & Security." : "If a folder shows 0 B, check your permissions to read it and its subfolders.")}
       </p>
     </>
   );

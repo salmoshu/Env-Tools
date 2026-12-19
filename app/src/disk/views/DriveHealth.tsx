@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { invoke } from "../adapter";
-import { formatBytes, isWindows } from "../format";
+import { formatBytes, isWindows, isMac } from "../format";
 import type { DriveInfo, Forecast, HealthReport } from "../types";
 import ForecastNote from "../components/ForecastNote";
 import { dt, useLang } from "../i18n";
@@ -274,11 +274,13 @@ export default function DriveHealth() {
 
                 {!sd && (
                   <p className="footnote left" style={{ marginTop: 10 }}>
-                    {report.smart_tool_available
-                      ? dt("This drive does not expose wear or temperature to smartctl.")
-                      : isWindows
-                        ? dt("Wear level, temperature, and power-on hours are not read on Windows yet — capacity and the fill forecast above are still accurate.")
-                        : dt("Wear level, temperature, and power-on hours need smartmontools — install it with brew install smartmontools, then refresh.")}
+                    {isWindows
+                      ? dt("Wear level, temperature, and power-on hours are not read on Windows yet — capacity and the fill forecast above are still accurate.")
+                      : !isMac
+                        ? dt("Linux reports capacity and fill forecasts here. SMART readings are unavailable.")
+                        : report.smart_tool_available
+                          ? dt("This drive does not expose wear or temperature to smartctl.")
+                          : dt("Wear level, temperature, and power-on hours need smartmontools — install it with brew install smartmontools, then refresh.")}
                   </p>
                 )}
               </div>

@@ -36,5 +36,7 @@ test("Linux 隐藏未实现的卸载、启动项和回收站管理，保留文�
   assert.deepEqual(main.map(item => item.id), ["overview", "cleanup", "deep", "apps", "more"]);
   assert.deepEqual(system.map(item => item.id), ["system"]);
   assert.ok(cleanup.some(item => item.id === "browsers"));
-  assert.ok(!groups.flatMap(group => group.items).some(item => item.id === "sandboxes"));
+  const more = groups.flatMap(group => group.items);
+  assert.ok(!more.some(item => ["speed", "sandboxes"].includes(item.id)));
+  assert.equal(more.find(item => item.id === "health").sub, "Capacity and forecast");
 });

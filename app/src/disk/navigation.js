@@ -43,7 +43,12 @@ export function diskNavigation(windows, mac = false) {
     main: main.filter(item => item.id !== "bin").map(item =>
       item.id === "apps" ? { ...item, label: "System space" } : item),
     cleanup, system: system.filter(item => item.id === "system"),
-    groups: groups.map(group => ({ ...group, items: group.items.filter(item => item.id !== "sandboxes") })),
+    groups: groups.map(group => ({
+      ...group,
+      items: group.items
+        .filter(item => !["sandboxes", "speed"].includes(item.id))
+        .map(item => item.id === "health" ? { ...item, sub: "Capacity and forecast" } : item),
+    })),
   };
 }
 

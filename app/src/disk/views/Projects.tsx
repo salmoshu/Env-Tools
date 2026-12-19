@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "../adapter";
 import { listen, type UnlistenFn } from "../adapter";
-import { formatBytes, isWindows } from "../format";
+import { formatBytes, isWindows, isMac } from "../format";
 import ConfirmClean from "../components/ConfirmClean";
 import Select from "../../components/Select.jsx";
 import type { Safety } from "../types";
@@ -257,7 +257,7 @@ export default function Projects({ onRecovered }: { onRecovered: (bytes: number)
         <input
           className="bf-root-input"
           value={rootInput}
-          placeholder={dt(isWindows ? "Add a folder, e.g. D:\\code" : "Add a folder, e.g. /Volumes/Work/code")}
+          placeholder={dt(isWindows ? "Add a folder, e.g. D:\\code" : isMac ? "Add a folder, e.g. /Volumes/Work/code" : "Add a folder, e.g. /home/user/code")}
           onChange={(e) => setRootInput(e.target.value)}
           onKeyDown={(e) => e.key === "Enter" && addRoot()}
         />

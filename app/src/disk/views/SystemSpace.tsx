@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "../adapter";
 import { listen, type UnlistenFn } from "../adapter";
-import { formatBytes, isWindows } from "../format";
+import { formatBytes, isWindows, isMac } from "../format";
 import type { Reason, Safety } from "../types";
 import { dt } from "../i18n";
 
@@ -83,7 +83,7 @@ interface Busy {
 }
 
 const SAFETY_LABEL: Record<Safety, string> = { safe: "Safe", caution: "Caution", risky: "Risky" };
-const ADMIN_WORD = isWindows ? "Windows administrator" : "macOS administrator";
+const ADMIN_WORD = isWindows ? "Windows administrator" : isMac ? "macOS administrator" : "administrator";
 
 /// Explanations quote commands in `backticks`; show those as code.
 function withCode(text: string) {
@@ -218,7 +218,7 @@ export default function SystemSpace({ onRecovered }: { onRecovered: (bytes: numb
             )}
             {confirming.action.admin && (
               <p className="modal-body">
-                {isWindows ? dt("Windows") : dt("macOS")}{dt(" ")}{dt("will ask for")}{dt(" ")}{ADMIN_WORD}{dt(" ")}{dt("permission. Env-Tools itself keeps running without it, and only this one command is run with it.")}</p>
+                {isWindows ? dt("Windows") : isMac ? dt("macOS") : "Linux"}{dt(" ")}{dt("will ask for")}{dt(" ")}{ADMIN_WORD}{dt(" ")}{dt("permission. Env-Tools itself keeps running without it, and only this one command is run with it.")}</p>
             )}
             {confirming.action.slow && (
               <p className="modal-body">{dt("This takes a while. Keep the computer on until it finishes; you can use Env-Tools meanwhile.")}</p>
@@ -254,7 +254,7 @@ export default function SystemSpace({ onRecovered }: { onRecovered: (bytes: numb
         <div>
           <h2 className="view-title">{dt("System space")}</h2>
           <p className="view-sub">{dt("Large things the system keeps that are not ordinary files:")}{dt(" ")}
-            {isWindows ? dt("hibernation, restore points, snapshots, Docker") : dt("local snapshots, the sleep image, Docker")}
+            {isWindows ? dt("hibernation, restore points, snapshots, Docker") : isMac ? dt("local snapshots, the sleep image, Docker") : "Docker"}
           </p>
         </div>
         <button className="btn" onClick={scan} disabled={working || confirming != null}>
@@ -417,7 +417,8 @@ export default function SystemSpace({ onRecovered }: { onRecovered: (bytes: numb
           <p className="footnote">
             {isWindows
               ? dt("Page file and sleep image are listed for information only: Env-Tools never changes them. Windows reports its tools' results in the system language; where Env-Tools cannot read a figure it says so and shows the tool's own output.")
-              : dt("The sleep image is listed for information only: Env-Tools never changes it. Where Env-Tools cannot read a figure from a system tool it says so and shows the tool's own output.")}
+              : isMac ? dt("The sleep image is listed for information only: Env-Tools never changes it. Where Env-Tools cannot read a figure from a system tool it says so and shows the tool's own output.")
+              : dt("On Linux, this page shows Docker storage when the Docker client is available.")}
           </p>
         </>
       )}

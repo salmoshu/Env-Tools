@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "../adapter";
 import { listen, type UnlistenFn } from "../adapter";
-import { formatBytes, isWindows } from "../format";
+import { formatBytes, isWindows, isMac } from "../format";
 import type { Reason, Safety } from "../types";
 import { dt } from "../i18n";
 import Select from "../../components/Select.jsx";
@@ -401,7 +401,7 @@ export default function Duplicates({ onRecovered }: { onRecovered: (bytes: numbe
           <input
             type="text"
             value={adding}
-            placeholder={isWindows ? dt("Add a folder, e.g. D:\\Photos") : dt("Add a folder, e.g. /Volumes/Archive")}
+            placeholder={isWindows ? dt("Add a folder, e.g. D:\\Photos") : dt(isMac ? "Add a folder, e.g. /Volumes/Archive" : "Add a folder, e.g. /mnt/archive")}
             onChange={(e) => setAdding(e.target.value)}
             onKeyDown={(e) => e.key === "Enter" && addFolder()}
             disabled={busy}

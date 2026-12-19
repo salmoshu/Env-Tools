@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "../adapter";
 import { listen, type UnlistenFn } from "../adapter";
-import { formatBytes, isWindows } from "../format";
+import { formatBytes, isWindows, isMac } from "../format";
 import ConfirmClean from "../components/ConfirmClean";
 import type { WorktreeItem, WorktreeRemoveOutcome, WorktreeReport } from "../types";
 import { dt, useLang } from "../i18n";
@@ -212,7 +212,7 @@ export default function Worktrees({ onRecovered }: { onRecovered: (bytes: number
 
       {report && !report.git_available && (
         <div className="banner-info">
-          {dt("Env-Tools needs git to check whether a worktree's work is merged, and could not find it. Install git{install}, then rescan.", { install: dt(isWindows ? " (git-scm.com)" : " (Xcode command line tools or Homebrew)") })}
+          {dt("Env-Tools needs git to check whether a worktree's work is merged, and could not find it. Install git{install}, then rescan.", { install: dt(isWindows ? " (git-scm.com)" : isMac ? " (Xcode command line tools or Homebrew)" : " (using your package manager)") })}
         </div>
       )}
 
