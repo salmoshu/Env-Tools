@@ -7,13 +7,13 @@
 #   latest 端点），按 semver 取最大；已装版本读卸载注册表
 #   （HKCU/HKLM Uninstall 下 DisplayName = "ZCode x.y.z"）。
 #   静默安装走 NSIS /S；ZCode 正在运行时安装器可能静默失败，脚本
-#   先尝试结束 ZCode 进程再装。
+#   下载、检查安装包后请求正常退出；窗口未关闭时保留会话并报告失败。
 #   代理：官网与 CDN 国内直连可达，脚本内 web 请求一律直连。
 
 [CmdletBinding()]
 param()
 
-$ErrorActionPreference = 'Continue'
+$ErrorActionPreference = 'Stop'
 $dir = Split-Path -Parent $MyInvocation.MyCommand.Path
 
 $envtoolsVersionFile = Join-Path $dir '..\..\VERSION'
@@ -69,7 +69,42 @@ function Get-LatestZcode {
     }
 }
 
-# --- 主流程 ---------------------------------------------------------------------
+function Invoke-ZcodeUpdate([string]$Version, [string]$Installer) {
+    $url = "https://cdn-zcode.z.ai/zcode/electron/releases/$Version/windows-x64/ZCode-$Version-win-x64.exe"
+    Log "下载安装包: $url"
+    $ProgressPreference = 'SilentlyContinue'
+    Invoke-WebRequest -Uri $url -OutFile $Installer -UseBasicParsing -ErrorAction Stop
+    # A proxy may return an HTML error page with status 200.
+    $file = [IO.File]::OpenRead($Installer)
+    try {
+        if ($file.ReadByte() -ne 0x4d -or $file.ReadByte() -ne 0x5a) { throw '下载内容不是 Windows 可执行文件' }
+    } finally { $file.Dispose() }
+
+    $running = @(Get-Process -Name 'ZCode' -ErrorAction SilentlyContinue)
+    if ($running.Count) {
+        Log '安装包已下载，正在请求 ZCode 正常退出 ...'
+        foreach ($process in $running) {
+            if ($process.MainWindowHandle) { [void]$process.CloseMainWindow() }
+        }
+        for ($i=0; $i -lt 10 -and (Get-Process -Name 'ZCode' -ErrorAction SilentlyContinue); $i++) {
+            Start-Sleep -Seconds 1
+        }
+        if (Get-Process -Name 'ZCode' -ErrorAction SilentlyContinue) { throw '请保存工作并退出 ZCode，随后重试更新' }
+    }
+
+    $process = Start-Process -FilePath $Installer -ArgumentList '/S' -Wait -PassThru -ErrorAction Stop
+    if ($process.ExitCode -ne 0) { throw "安装器退出码 $($process.ExitCode)" }
+    # An old uninstall entry can survive for most of an asynchronous update.
+    for ($i = 0; $i -lt 60; $i++) {
+        $after = Get-InstalledZcode
+        if ($after -and $after -match '^\d+\.\d+\.\d+(?:\.\d+)?$' -and [version]$after -ge [version]$Version) {
+            return $after
+        }
+        Start-Sleep -Seconds 3
+    }
+    throw "安装后未检测到目标版本 $Version，注册表版本为 '$after'"
+}
+
 Log '=== zcode setup start ==='
 $before = Get-InstalledZcode
 $beforeText = if ($before) { $before } else { '未安装' }
@@ -88,39 +123,16 @@ if ($before -and ([version]$before -ge [version]$latest)) {
 }
 Log "准备安装/更新: $beforeText -> $latest"
 
-# NSIS 安装器在应用运行中会静默失败，先结束 ZCode 进程（桌面应用，重开无害）
-$running = Get-Process -Name 'ZCode' -ErrorAction SilentlyContinue
-if ($running) {
-    Log 'ZCode 正在运行，先退出以便更新（安装后可重新打开）...'
-    $running | Stop-Process -Force -ErrorAction SilentlyContinue
-    Start-Sleep -Seconds 2
-}
-
-$url = "https://cdn-zcode.z.ai/zcode/electron/releases/$latest/windows-x64/ZCode-$latest-win-x64.exe"
-$installer = Join-Path $env:TEMP "ZCode-$latest-win-x64.exe"
-Log "下载安装包: $url"
+$installer = Join-Path $env:TEMP ("ZCode-$latest-" + [guid]::NewGuid().ToString('N') + '.exe')
 try {
-    $ProgressPreference = 'SilentlyContinue'
-    Invoke-WebRequest -Uri $url -OutFile $installer -UseBasicParsing
+    $after = Invoke-ZcodeUpdate $latest $installer
+    Log "完成: $beforeText -> $after"
+    Log '=== zcode setup done ==='
 } catch {
-    Log "ERROR: 下载失败 - $($_.Exception.Message)"
+    Log "ERROR: 更新失败 - $($_.Exception.Message)"
     exit 1
+} finally {
+    if (Test-Path -LiteralPath $installer) {
+        Remove-Item -LiteralPath $installer -Force -ErrorAction SilentlyContinue
+    }
 }
-$size = [math]::Round((Get-Item $installer).Length / 1MB)
-Log "下载完成 ($size MB)，静默安装 (/S) ..."
-& $installer /S | Out-Null
-$rc = $LASTEXITCODE
-# NSIS /S 异步解包：进程退出即返回，轮询注册表确认落地（最多 180s）
-$after = $null
-for ($i = 0; $i -lt 60; $i++) {
-    Start-Sleep -Seconds 3
-    $after = Get-InstalledZcode
-    if ($after) { break }
-}
-Remove-Item $installer -Force -ErrorAction SilentlyContinue
-if (-not $after) {
-    Log "ERROR: 安装后未在注册表发现 ZCode（installer exit=$rc）；请手动运行安装包确认"
-    exit 1
-}
-Log "完成: $beforeText -> $after"
-Log '=== zcode setup done ==='

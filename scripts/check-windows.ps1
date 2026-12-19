@@ -141,3 +141,70 @@ Write-Host 'Verified sshd preflight, failed listener and firewall rollback.'
     if (Get-NodeRuntime testnode '') { throw 'accepted missing npm' }
 }
 Write-Host 'Verified Node.js and npm runtime checks.'
+
+& {
+    . (Get-ScriptFunctions 'windows/zcode/setup_zcode.ps1' @('Invoke-ZcodeUpdate'))
+    . (Get-ScriptFunctions 'windows/kdesk/setup_elevated.ps1' @('Save-KdeskSnapshot'))
+    $temp = Join-Path ([IO.Path]::GetTempPath()) ("envtools-installer-" + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $temp | Out-Null
+    $installer = Join-Path $temp 'test.exe'
+    $data = @{ mode=''; steps=''; polls=0 }
+    function Log { }
+    function Start-Sleep { }
+    function Get-Process { $data.steps+='P'; if ($data.mode -eq 'busy') { [pscustomobject]@{MainWindowHandle=0} } }
+    function Invoke-WebRequest {
+        param($Uri, $OutFile, [switch]$UseBasicParsing, $ErrorAction)
+        if ($OutFile -ne $installer) { throw 'unexpected path' }
+        $data.steps+='D'
+        if ($data.mode -eq 'offline') { throw 'offline' }
+        $content = if ($data.mode -eq 'html') { 'html' } else { 'MZ' }
+        [IO.File]::WriteAllText($OutFile, $content)
+    }
+    function Start-Process {
+        param($FilePath, $ArgumentList, [switch]$Wait, [switch]$PassThru, $ErrorAction)
+        if (!$Wait -or !$PassThru -or $FilePath -ne $installer -or $ArgumentList -ne '/S') { throw 'wrong arguments' }
+        $data.steps+='I'
+        [pscustomobject]@{ ExitCode=([int]($data.mode -eq 'exit')) }
+    }
+    function Get-InstalledZcode {
+        $data.polls++
+        if ($data.mode -eq 'lag' -and $data.polls -gt 1) { return '2.1.0' }
+        return '1.1.0'
+    }
+    function robocopy {
+        if ($args -contains '/L') { $script:LASTEXITCODE = 1; return }
+        $script:LASTEXITCODE = $rc
+        if ($rc -eq 1) { [IO.File]::WriteAllText((Join-Path $args[1] 'kwallpaper.exe'), 'new') }
+    }
+    try {
+        foreach ($test in @('offline','html','busy','exit','old','lag')) {
+            $data.mode=$test; $data.steps=''; $data.polls=0
+            $failed=$false
+            try { $installed=Invoke-ZcodeUpdate '2.1.0' $installer }
+            catch { $failed=$true }
+            if ($failed -ne ($test -ne 'lag')) { throw "unexpected ZCode result: $test" }
+            if ($test -in @('offline','html') -and $data.steps -ne 'D') { throw 'process touched on a failed download' }
+            if ($test -eq 'busy' -and $data.steps.Contains('I')) { throw 'started installation while busy' }
+            if ($test -eq 'exit' -and $data.polls) { throw 'ignored failing installer' }
+            if ($test -eq 'old' -and $data.polls -ne 60) { throw 'old registry entry accepted' }
+            if ($test -eq 'lag' -and ($data.steps -ne 'DPI' -or $installed -ne '2.1.0' -or $data.polls -ne 2)) { throw 'failed version poll' }
+        }
+        $snapshot = Join-Path $temp 'snapshot'
+        New-Item -ItemType Directory -Path $snapshot | Out-Null
+        $file = Join-Path $snapshot 'kwallpaper.exe'
+        [IO.File]::WriteAllText($file, 'old')
+        foreach ($rc in @(16,8,0,1)) {
+            $failed=$false
+            try { Save-KdeskSnapshot 'fixture' $snapshot } catch { $failed=$true }
+            if ($failed -ne ($rc -ne 1)) { throw "unexpected backup result: $rc" }
+            $expected = if ($rc -eq 1) { 'new' } else { 'old' }
+            if ([IO.File]::ReadAllText($file) -ne $expected) { throw 'previous snapshot was damaged' }
+        }
+    } finally {
+        if ((Split-Path -Parent $temp) -eq [IO.Path]::GetTempPath().TrimEnd('\') -and
+            (Split-Path -Leaf $temp) -match '^envtools-installer-[a-f0-9]{32}$') {
+            Remove-Item -LiteralPath $temp -Recurse -Force
+        }
+    }
+}
+Write-Host 'Verified ZCode download, exit and version checks and KDesk snapshot preservation.'

@@ -16,8 +16,8 @@
 # self-elevate
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltinRole]::Administrator)) {
-    Start-Process powershell -Verb RunAs -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File',"`"$PSCommandPath`""
-    exit
+    $elevated = Start-Process powershell -Verb RunAs -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File',"`"$PSCommandPath`"" -Wait -PassThru -ErrorAction Stop
+    exit $elevated.ExitCode
 }
 
 $dir = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -42,6 +42,42 @@ New-Item -ItemType Directory -Path $logDir,$stateDir -Force | Out-Null
 
 function Log($msg) {
     "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')  $msg" | Out-File $log -Append -Encoding utf8
+}
+
+# Create and validate a new snapshot before moving the old one. Never mirror
+# into the only good backup. The dry run avoids a copy at every unchanged logon.
+function Save-KdeskSnapshot([string]$Source, [string]$Destination) {
+    $ErrorActionPreference = 'Stop'
+    $opts = @('/MIR', '/XJ', '/R:2', '/W:2', '/NFL', '/NDL', '/NJH', '/NJS', '/NP')
+    $hasPrevious = Test-Path -LiteralPath $Destination
+    if ($hasPrevious) {
+        $item = Get-Item -LiteralPath $Destination
+        if (!$item.PSIsContainer -or $item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw "invalid snapshot path: $Destination"
+        }
+        robocopy $Source $Destination @opts /L | Out-Null
+        $check = $LASTEXITCODE
+        if ($check -lt 0 -or $check -gt 7) { throw "snapshot comparison failed, exit=$check" }
+        if ($check -eq 0 -and (Test-Path -LiteralPath (Join-Path $Destination 'kwallpaper.exe') -PathType Leaf)) { return }
+    }
+    $id = [guid]::NewGuid().ToString('N')
+    $stage = "$Destination.partial-$id"
+    $old = "$Destination.previous-$id"
+    New-Item -ItemType Directory -Path $stage | Out-Null
+    robocopy $Source $stage @opts | Out-Null
+    $code = $LASTEXITCODE
+    Log "backup robocopy exit=$code (0-7 = success)"
+    if ($code -lt 0 -or $code -gt 7 -or !(Test-Path -LiteralPath (Join-Path $stage 'kwallpaper.exe') -PathType Leaf)) {
+        throw "snapshot failed, exit=$code, staging=$stage"
+    }
+    if ($hasPrevious) { [IO.Directory]::Move($Destination, $old) }
+    try {
+        [IO.Directory]::Move($stage, $Destination)
+    } catch {
+        if ($hasPrevious) { [IO.Directory]::Move($old, $Destination) }
+        throw
+    }
+    if ($hasPrevious) { Log "previous snapshot retained at $old" }
 }
 
 Log '=== setup start ==='
@@ -106,11 +142,9 @@ if ($hasSnapshot) {
     $restoreCode = Invoke-KdeskSnapshotRestore -Backup $backup -Target $target -LogFile $log
     Log "snapshot restore robocopy exit=$restoreCode (0-7 = success)"
     if ($restoreCode -gt 7) {
-        # v0.7.25 黑屏修复（二）：还原失败不再中止。中止路径发生在杀掉壁纸进程
-        # 之后，服务与 kwallpaper 永不重启，桌面必然黑屏。还原失败只意味着本次
-        # 跳过"版本回退"，已安装文件保持原样，后续照常拉起桌面。
+        # 保留原快照，只恢复桌面进程并报告失败。
         $restoreFailed = $true
-        Log 'WARNING: snapshot restore failed; keeping existing install files and continuing'
+        Log 'WARNING: snapshot restore failed; keeping the previous snapshot'
     }
 } else {
     Log 'snapshot backup missing; skipping version restore (installed copy left as-is)'
@@ -120,9 +154,18 @@ if ($hasSnapshot) {
 # missing this re-establishes it from the intact install (self-heal), so future
 # logons get the normal restore path again. Skipped after a failed restore —
 # the target may be a half-copied mix and must not become the new snapshot.
-if (-not $restoreFailed) {
-    robocopy $target $backup /MIR /R:2 /W:2 /NFL /NDL /NJH /NJS /NP | Out-Null
-    Log "backup robocopy exit=$LASTEXITCODE (0-7 = success)"
+try {
+    if ($restoreFailed) { throw 'partial restore, original backup retained' }
+    Save-KdeskSnapshot -Source $target -Destination $backup
+} catch {
+    Log "ERROR: $($_.Exception.Message). No further changes will be made."
+    # Recovery only. A failed snapshot must not leave the desktop blank.
+    if (-not $portable) { Start-Service -Name 'kdeskcore' -ErrorAction SilentlyContinue }
+    $wallpaper = Join-Path $target 'kwallpaper.exe'
+    if (Test-Path -LiteralPath $wallpaper -PathType Leaf) {
+        Start-Process -FilePath $wallpaper -ErrorAction SilentlyContinue
+    }
+    exit 1
 }
 
 # 持久屏蔽桌面助手（改名 + IFEO），放在快照刷新之后，保证还原/刷新都不会复活它
