@@ -1046,6 +1046,10 @@ fn requested_provider(params: &HashMap<String, String>) -> Result<accounts::Prov
 }
 
 async fn get_accounts(Query(params): Query<HashMap<String, String>>) -> Json<Value> {
+    if params.get("sync_targets").is_some_and(|s| s == "1") {
+        let homes = tokio::task::spawn_blocking(accounts::sync_homes).await.unwrap_or_default();
+        return Json(serde_json::json!({"ok":true, "homes":homes}));
+    }
     match requested_provider(&params) {
         Ok(provider) => Json(settings::accounts_payload(provider)),
         Err(err) => Json(error_payload(err)),
@@ -1057,7 +1061,6 @@ async fn update_account_provider(
     provider: accounts::Provider,
     payload: Value,
 ) -> Json<Value> {
-    let changed = payload.get("action").and_then(Value::as_str) != Some("set-active");
     let result = tokio::task::spawn_blocking(move || {
         if provider == accounts::Provider::Codex {
             settings::update_codex_accounts(&payload)
@@ -1067,8 +1070,7 @@ async fn update_account_provider(
     })
     .await
     .unwrap_or_else(|err| Err(format!("account update worker failed: {err}")));
-    if changed
-        && result
+    if result
             .as_ref()
             .map(|value| value.get("ok").and_then(Value::as_bool).unwrap_or(false))
             .unwrap_or(false)

@@ -2,7 +2,9 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::settings::{env_value, local_home, read_json, write_private_json};
+use crate::settings::{env_value, local_home, read_json};
+
+mod switch;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Provider {
@@ -220,7 +222,7 @@ fn profiles_from_config(provider: Provider, config: &Value) -> Vec<AccountProfil
         let Some(id) = entry.get("id").and_then(Value::as_str) else {
             continue;
         };
-        if id == "default"
+        if id == "default" || id.eq_ignore_ascii_case("_default-original")
             || !valid_account_id(id)
             || profiles.iter().any(|profile| profile.id == id)
         {
@@ -308,49 +310,16 @@ fn credentials_env_name(provider: Provider) -> Option<&'static str> {
     }
 }
 
-/// default 账号 codex 凭证的自愈解析：
-/// - 无备份（从未物化）→ ~/.codex/auth.json；
-/// - 备份存在且 ~/.codex 与备份同 account_id（用户 re-login default，
-///   新凭证落在了 ~/.codex）→ 取 last_refresh 较新者；~/.codex 较新时回写
-///   备份，若当前激活的是命名账号则重新物化（保持 ~/.codex = 活动账号）；
-/// - 备份存在且 id 不同（物化态）→ 备份（default 的真实登录）。
-fn resolve_codex_default_credential(dot_codex: &Path) -> Option<PathBuf> {
-    let backup = codex_default_backup(&crate::settings::local_home());
-    if !backup.is_file() || dot_codex == backup {
-        return dot_codex.is_file().then_some(dot_codex.to_path_buf());
-    }
-    if !dot_codex.is_file() {
-        return Some(backup);
-    }
-    let read_field = |path: &Path| -> (String, String) {
-        let value = crate::settings::read_json(path).unwrap_or_else(|_| serde_json::json!({}));
-        let tokens = value.get("tokens").cloned().unwrap_or_else(|| serde_json::json!({}));
-        (
-            tokens.get("account_id").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-            value.get("last_refresh").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-        )
+// 读取配额不应改写登录文件。命名账号占用默认 CLI 路径期间，仅使用独立的默认登录。
+fn resolve_codex_default_credential(live: &Path) -> Option<PathBuf> {
+    let _guard = switch::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let config = switch::registry(&registry_path(Provider::Codex)).ok()?;
+    let path = if effective_active(Provider::Codex, &config).as_deref() == Some("default") {
+        live.to_path_buf()
+    } else {
+        codex_default_backup(&local_home())
     };
-    let (backup_id, backup_refresh) = read_field(&backup);
-    let (live_id, live_refresh) = read_field(dot_codex);
-    if backup_id != live_id {
-        // 物化态：~/.codex 是命名账号，default 用备份
-        return Some(backup);
-    }
-    if live_refresh > backup_refresh {
-        // re-login 的新凭证：采纳并回写备份
-        if copy_atomic(dot_codex, &backup).is_ok() {
-            let active = load_registry(Provider::Codex)
-                .get("active")
-                .and_then(|v| v.as_str())
-                .unwrap_or("default")
-                .to_string();
-            if active != "default" {
-                let _ = materialize_codex_active(&crate::settings::local_home(), &active);
-            }
-        }
-        return Some(backup);
-    }
-    Some(backup)
+    path.is_file().then_some(path)
 }
 
 pub fn credential_path(profile: &AccountProfile) -> Option<PathBuf> {
@@ -366,12 +335,6 @@ pub fn credential_path(profile: &AccountProfile) -> Option<PathBuf> {
                     return Some(explicit);
                 }
             }
-            // 物化状态（命名账号激活时）：~/.codex/auth.json 是"当前活动
-            // 账号"的凭证（Zed 直连 codex 只读默认 CODEX_HOME），default
-            // 账号的真实登录在 _default-original 备份里——配额/重置等
-            // 按账号维度的操作必须用真实凭证，否则所有账号显示同一份额
-            // 物化态的 default 真实登录在备份里；同账号 re-login 时
-            // 取较新者并自愈（见 resolve_codex_default_credential）
             resolve_codex_default_credential(&path)
         }
         Provider::Kimi => {
@@ -592,6 +555,11 @@ fn payload_from_config(provider: Provider, config: &Value) -> Value {
         .into_iter()
         .map(|profile| {
             let status = credential_status(&profile);
+            let login_home = if provider == Provider::Codex && profile.is_default && active.as_deref() != Some("default") {
+                codex_default_backup(&local_home()).parent().unwrap().to_owned()
+            } else {
+                profile.home.clone()
+            };
             serde_json::json!({
                 "id": profile.id,
                 "label": profile.label,
@@ -600,6 +568,7 @@ fn payload_from_config(provider: Provider, config: &Value) -> Value {
                 "configured": status.get("configured").cloned().unwrap_or(Value::Bool(false)),
                 "source": status.get("source").cloned().unwrap_or(Value::String("missing".into())),
                 "home": profile.home.display().to_string(),
+                "login_home": login_home.display().to_string(),
             })
         })
         .collect::<Vec<_>>();
@@ -664,7 +633,7 @@ fn apply_action(provider: Provider, config: &Value, payload: &Value) -> Result<V
                 }
                 generated
             };
-            if id == "default" || existing.iter().any(|profile| profile.id == id) {
+            if id == "default" || id.eq_ignore_ascii_case("_default-original") || existing.iter().any(|profile| profile.id.eq_ignore_ascii_case(&id)) {
                 return Err(format!("Account id is already reserved or registered: {id}"));
             }
             let had_no_active = effective_active(provider, &config).is_none();
@@ -741,9 +710,7 @@ fn account_from_config(provider: Provider, config: &Value, id: &str) -> Option<A
 }
 
 pub fn update_accounts(provider: Provider, payload: &Value) -> Result<Value, String> {
-    let config = apply_action(provider, &load_registry(provider), payload)?;
-    write_private_json(&registry_path(provider), &config)?;
-    Ok(payload_from_config(provider, &config))
+    update_selected_scopes(provider, payload)
 }
 
 fn ensure_active_profile(provider: Provider, target: &mut Value, source: &Value, id: &str) -> Result<(), String> {
@@ -774,102 +741,13 @@ fn ensure_active_profile(provider: Provider, target: &mut Value, source: &Value,
     Err(format!("{} account not found: {id}", provider.display_name()))
 }
 
-/// 更新当前机器所有可访问的账号注册表。
-///
-/// 账号切换同步 active 字段；如果目标环境缺少所选账号，则补齐其 ID 与名称，
-/// 账号凭证和 profile 仍由各环境自己管理。Windows 原生后端可以通过
-/// `\\wsl.localhost` 访问 WSL 用户目录，因此这里同时写入本机注册表和所有已发现的 WSL 用户注册表，并返回每个
-/// scope 的结果供前端提示；其它账号管理动作保持单环境语义。
-/// codex 凭证随账号切换同步到 WSL（v0.7.42）：default → ~/.codex/auth.json，
-/// 命名账号 → ~/.config/ai-usage-monitor/codex-accounts/<id>/auth.json。
-/// registry 的 active 镜像只改"选了谁"，两侧 default 登录/命名账号凭证
-/// 各自独立，切换后 WSL 仍用旧登录的根因即在此；这里把当前账号的
-/// auth.json 一并镜像过去。仅 Windows 侧发起（wsl_homes 非空才会被调用）。
-/// 命名账号还会额外写入 ~/.codex/auth.json：未安装受管 wrapper 的发行版
-/// （或 wrapper 失效时）codex 只读这个默认路径，不同步就会一直用旧账号。
-/// ~/.codex/auth.json 的 default 登录备份目录（首次物化命名账号前保存，
-/// 切回 default 时恢复）。
+/// 命名账号生效期间，为默认账号保留独立的登录目录。
 fn codex_default_backup(home: &Path) -> PathBuf {
     home.join(".config")
         .join("ai-usage-monitor")
         .join("codex-accounts")
         .join("_default-original")
         .join("auth.json")
-}
-
-fn copy_atomic(src: &Path, dst: &Path) -> Result<(), String> {
-    let data = std::fs::read(src)
-        .map_err(|err| format!("cannot read {}: {err}", src.display()))?;
-    if let Some(parent) = dst.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|err| format!("cannot create {}: {err}", parent.display()))?;
-    }
-    let tmp = dst.with_extension("json.tmp-sync");
-    std::fs::write(&tmp, &data)
-        .map_err(|err| format!("cannot write {}: {err}", tmp.display()))?;
-    std::fs::rename(&tmp, &dst)
-        .map_err(|err| format!("cannot replace {}: {err}", dst.display()))?;
-    Ok(())
-}
-
-/// 物化活动账号凭证到 home 的 ~/.codex/auth.json（v0.7.42 补强）。
-/// 背景：Zed 的 codex-acp 直连其内置 codex、绕过 ~/.local/bin 账号包装器，
-/// 只读默认 CODEX_HOME——注册表/包装器对 Zed 会话无效，必须在切换时把
-/// 选中账号的凭证写进 ~/.codex。命名账号激活前首次备份本机 default 登录
-/// （_default-original），切回 default 时恢复。
-fn materialize_codex_active(home: &Path, id: &str) -> Result<(), String> {
-    let dot_codex = home.join(".codex").join("auth.json");
-    // 切换前留一份 previous-auth.json，误切/凭据异常时可手工恢复
-    if dot_codex.is_file() {
-        let _ = copy_atomic(&dot_codex, &home.join(".codex").join("previous-auth.json"));
-    }
-    let backup = codex_default_backup(home);
-    let named = home
-        .join(".config")
-        .join("ai-usage-monitor")
-        .join("codex-accounts")
-        .join(id)
-        .join("auth.json");
-    if id == "default" {
-        // 恢复本机原 default 登录；无备份说明 ~/.codex 从未被物化覆盖，no-op
-        if backup.is_file() {
-            copy_atomic(&backup, &dot_codex)?;
-        }
-        return Ok(());
-    }
-    if dot_codex.is_file() && !backup.is_file() {
-        copy_atomic(&dot_codex, &backup)?;
-    }
-    copy_atomic(&named, &dot_codex)
-}
-
-fn sync_codex_credentials_to_wsl(home: &Path, id: &str) -> Result<(), String> {
-    let local = crate::settings::local_home();
-    let managed = local
-        .join(".config")
-        .join("ai-usage-monitor")
-        .join("codex-accounts");
-    let src = if id == "default" {
-        local.join(".codex").join("auth.json")
-    } else {
-        managed.join(id).join("auth.json")
-    };
-    if id == "default" {
-        // default：Windows 的 default 登录即权威凭证，直接落到 ~/.codex
-        return copy_atomic(&src, &home.join(".codex").join("auth.json"));
-    }
-    // 命名账号：先落到 codex-accounts/<id>（wrapper 用），再物化到
-    // ~/.codex（Zed 直连用）——物化前由 materialize 首次备份原登录
-    copy_atomic(
-        &src,
-        &home
-            .join(".config")
-            .join("ai-usage-monitor")
-            .join("codex-accounts")
-            .join(id)
-            .join("auth.json"),
-    )?;
-    materialize_codex_active(home, id)
 }
 
 /// 检测仍在运行的 Codex 客户端（app-server / codex-acp / 桌面版）。
@@ -918,60 +796,91 @@ fn codex_running_clients() -> Vec<Value> {
     found
 }
 
-pub fn update_active_all_scopes(provider: Provider, payload: &Value) -> Result<Value, String> {
-    if payload.get("action").and_then(Value::as_str) != Some("set-active") {
-        return update_accounts(provider, payload);
+/// 只有用户展开同步选择器，或提交非空选择时才枚举跨系统目录。
+pub fn sync_homes() -> Vec<PathBuf> {
+    let mut homes = crate::settings::wsl_homes();
+    if cfg!(unix) && env_value("WSL_DISTRO_NAME").is_some() {
+        let windows_home = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", "[Console]::OutputEncoding=[Text.Encoding]::UTF8; $env:USERPROFILE"])
+            .output().ok().filter(|out| out.status.success());
+        if let Some(profile) = windows_home {
+            let path = String::from_utf8_lossy(&profile.stdout);
+            if let Ok(out) = std::process::Command::new("wslpath").args(["-u", path.trim()]).output() {
+                let dir = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+                if out.status.success() && dir.is_absolute() && dir.is_dir() { homes.push(dir); }
+            }
+        }
     }
-    let id = payload.get("id").and_then(Value::as_str).unwrap_or("");
+    homes
+}
 
-    let config = apply_action(provider, &load_registry(provider), payload)?;
-    write_private_json(&registry_path(provider), &config)?;
-    // local 也物化：Windows 本机的 Zed codex-acp 同样绕过账号包装器
-    if provider == Provider::Codex {
-        materialize_codex_active(&crate::settings::local_home(), id)?;
+fn selected_scopes(payload: &Value, available: impl FnOnce() -> Vec<PathBuf>) -> Result<Vec<PathBuf>, String> {
+    let Some(scopes) = payload.get("sync_homes") else { return Ok(Vec::new()) };
+    let selected = scopes.as_array().ok_or("Invalid sync selection")?;
+    if selected.is_empty() { return Ok(Vec::new()); }
+    let choices = available();
+    let mut result = Vec::new();
+    for scope in selected {
+        let value = scope.as_str().ok_or("Invalid sync target")?;
+        let path = choices.iter().find(|p| p.to_str() == Some(value))
+            .ok_or("Account sync target is no longer available")?;
+        if !result.contains(path) { result.push(path.clone()); }
     }
+    Ok(result)
+}
 
+fn update_selected_scopes(provider: Provider, payload: &Value) -> Result<Value, String> {
+    let action = payload["action"].as_str().unwrap_or("");
+    let switching = action == "set-active";
+    let scopes = if switching { selected_scopes(payload, sync_homes)? } else { Vec::new() };
+    let guard = switch::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let path = registry_path(provider);
+    let before = switch::registry(&path)?;
+    // A login process may finish after a newer switch. Only refresh the selected profile.
+    if switching && payload["only_if_active"].as_bool() == Some(true)
+        && effective_active(provider, &before).as_deref() != payload["id"].as_str()
+    {
+        drop(guard);
+        return Ok(payload_from_config(provider, &before));
+    }
+    let config = apply_action(provider, &before, payload)?;
+    let changed_active = effective_active(provider, &before) != effective_active(provider, &config);
+    let activate = switching || (action == "remove" && changed_active);
+    let live = default_home(Provider::Codex).join("auth.json");
+    if provider == Provider::Codex && activate && live.starts_with(config_dir().join("codex-accounts")) {
+        return Err("Cannot switch from a managed CODEX_HOME. Launch Env-Tools outside the account wrapper.".into());
+    }
+    let credential = switch::commit(provider, &local_home(), &live, &path, &before, &config, activate, None)?;
     let mut succeeded = vec!["local".to_string()];
     let mut failed = Vec::new();
-    for home in crate::settings::wsl_homes() {
-        let scope = format!("WSL {}", home.display());
-        let path = home
-            .join(".config")
-            .join("ai-usage-monitor")
-            .join(provider.spec().registry_file);
-        let mut existing = read_json(&path).unwrap_or_else(|_| serde_json::json!({}));
-        if let Err(error) = ensure_active_profile(provider, &mut existing, &config, id) {
-            failed.push(serde_json::json!({ "scope": scope, "error": error }));
-            continue;
-        }
-        match apply_action(provider, &existing, payload)
-            .and_then(|next| write_private_json(&path, &next).map(|_| next))
-        {
-            Ok(_) => {
-                // codex：凭证随切换镜像，否则 WSL 侧 default/命名账号仍是旧登录
-                if provider == Provider::Codex {
-                    if let Err(error) = sync_codex_credentials_to_wsl(&home, id) {
-                        failed.push(serde_json::json!({
-                            "scope": format!("{scope} credentials"),
-                            "error": error,
-                        }));
-                        continue;
-                    }
-                }
-                succeeded.push(scope);
-            }
+    for home in scopes {
+        let scope = home.display().to_string();
+        let path = home.join(".config/ai-usage-monitor").join(provider.spec().registry_file);
+        let result = (|| -> Result<(), String> {
+            let mut current = switch::registry(&path)?;
+            let before = current.clone();
+            ensure_active_profile(provider, &mut current, &config, payload["id"].as_str().unwrap_or(""))?;
+            let next = apply_action(provider, &current, payload)?;
+            switch::commit(provider, &home, &home.join(".codex/auth.json"), &path,
+                           &before, &next, true, credential.as_deref())?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => succeeded.push(scope),
             Err(error) => failed.push(serde_json::json!({ "scope": scope, "error": error })),
         }
     }
-
+    drop(guard);
     let mut result = payload_from_config(provider, &config);
-    result["account_sync"] = serde_json::json!({
-        "requested": succeeded.len() + failed.len(),
-        "succeeded": succeeded,
-        "failed": failed,
-    });
-    if provider == Provider::Codex {
-        result["running_clients"] = Value::Array(codex_running_clients());
+    if switching {
+        result["account_sync"] = serde_json::json!({
+            "requested": succeeded.len() + failed.len(),
+            "succeeded": succeeded,
+            "failed": failed,
+        });
+        if provider == Provider::Codex {
+            result["running_clients"] = Value::Array(codex_running_clients());
+        }
     }
     Ok(result)
 }
@@ -1000,53 +909,13 @@ mod tests {
     }
 
     #[test]
-    fn codex_wsl_sync_mirrors_named_account_into_default_home() {
-        let _lock = crate::settings::TEST_ENV_LOCK.lock().unwrap();
-        let root = std::env::temp_dir().join(format!(
-            "env-tools-codex-wsl-sync-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let local = root.join("local");
-        let wsl = root.join("wsl");
-        let default_src = local.join(".codex").join("auth.json");
-        let named_src = local
-            .join(".config")
-            .join("ai-usage-monitor")
-            .join("codex-accounts")
-            .join("work")
-            .join("auth.json");
-        std::fs::create_dir_all(default_src.parent().unwrap()).unwrap();
-        std::fs::create_dir_all(named_src.parent().unwrap()).unwrap();
-        std::fs::write(&default_src, r#"{"account":"default"}"#).unwrap();
-        std::fs::write(&named_src, r#"{"account":"work"}"#).unwrap();
-        let saved_home = std::env::var_os("HOME");
-        std::env::set_var("HOME", &local);
-
-        sync_codex_credentials_to_wsl(&wsl, "default").unwrap();
-        let wsl_default = wsl.join(".codex").join("auth.json");
-        assert_eq!(std::fs::read_to_string(&wsl_default).unwrap(), r#"{"account":"default"}"#);
-
-        sync_codex_credentials_to_wsl(&wsl, "work").unwrap();
-        // 命名账号：profile 与默认路径都必须是当前账号，否则无 wrapper 的
-        // 发行版仍读 ~/.codex 里的旧登录
-        let wsl_named = wsl
-            .join(".config")
-            .join("ai-usage-monitor")
-            .join("codex-accounts")
-            .join("work")
-            .join("auth.json");
-        assert_eq!(std::fs::read_to_string(&wsl_named).unwrap(), r#"{"account":"work"}"#);
-        assert_eq!(std::fs::read_to_string(&wsl_default).unwrap(), r#"{"account":"work"}"#);
-
-        match saved_home {
-            Some(value) => std::env::set_var("HOME", value),
-            None => std::env::remove_var("HOME"),
-        }
-        let _ = std::fs::remove_dir_all(&root);
+    fn account_sync_cannot_include_unselected_homes() {
+        use serde_json::json;
+        assert!(selected_scopes(&json!({}), || panic!("local only")).unwrap().is_empty());
+        let available = || vec![PathBuf::from("ubuntu/alice"), PathBuf::from("ubuntu/bob")];
+        let chosen = json!({"sync_homes":["ubuntu/bob","ubuntu/bob"]});
+        assert_eq!(selected_scopes(&chosen, available).unwrap(), vec![PathBuf::from("ubuntu/bob")]);
+        assert!(selected_scopes(&json!({"sync_homes":["a/../bob"]}), available).is_err());
     }
 
     #[test]

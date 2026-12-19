@@ -576,6 +576,8 @@ function AccountApiKeysPanel({ provider, accounts, reload }) {
 function AgentAccountsPanel({ provider, settings, lastPayload, onSaved }) {
   const definition = AGENT_ACCOUNTS[provider];
   const [label, setLabel] = useState("");
+  const [syncOptions, setSyncOptions] = useState(null);
+  const [syncHomes, setSyncHomes] = useState([]);
   const [editingId, setEditingId] = useState("");
   const [editingLabel, setEditingLabel] = useState("");
   const [note, setNote] = useState({ cls: "settings-note", text: "" });
@@ -642,14 +644,15 @@ function AgentAccountsPanel({ provider, settings, lastPayload, onSaved }) {
 
   const activate = async (accountId) => {
     setNote({ cls: "settings-note", key: "state.saving" });
-    const result = await selectAccount(accountId);
+    const result = await selectAccount(accountId, syncHomes);
+    setSyncHomes([]);
     const ok = Boolean(result && result.ok !== false);
     const failed = result && result.account_sync && result.account_sync.failed || [];
     setNote(failed.length
-      ? { cls: "settings-note error", key: "settings.accountSyncPartial", detail: failed.map((item) => item.scope).join(", ") }
+      ? { cls: "settings-note error", text: t("settings.accountSyncPartial").replace("{n}", String(failed.length)).replace("{scopes}", failed.map(item => item.scope).join(", ")) }
       : ok
         ? { cls: "settings-note ok", key: "settings.accountActivated" }
-        : { cls: "settings-note error", key: "settings.accountSwitchFailed" });
+        : { cls: "settings-note error", key: "settings.accountSwitchFailed", detail: result?.error });
   };
 
   const rename = async (accountId) => {
@@ -711,6 +714,31 @@ function AgentAccountsPanel({ provider, settings, lastPayload, onSaved }) {
               </div>
             ) : null}
           </div>
+          <div className="set-row">
+            <div className="set-row-text">
+              <div className="set-row-desc">{t("settings.syncScope")}</div>
+              {provider === "codex" && <div className="set-row-desc">{t("settings.syncCodex")}</div>}
+              {syncOptions?.map(home => (
+                <label key={home} style={{ display: "block", overflowWrap: "anywhere" }}>
+                  <input type="checkbox" disabled={busy} checked={syncHomes.includes(home)}
+                    onChange={event => setSyncHomes(event.target.checked ? [...syncHomes, home] : syncHomes.filter(h => h !== home))} />
+                  {home}
+                </label>
+              ))}
+              {syncOptions?.length === 0 && <div className="set-row-desc">{t("settings.noSyncTargets")}</div>}
+            </div>
+            <button type="button" className="login-btn" disabled={busy} onClick={async () => {
+              setSyncHomes([]);
+              if (syncOptions) { setSyncOptions(null); return; }
+              setPending(true);
+              try {
+                const result = await window.api.accountSyncTargets();
+                if (!result?.ok) throw new Error(result?.error || t("state.unknownError"));
+                setSyncOptions(result.homes);
+              } catch (error) { setNote({ cls: "settings-note error", text: error.message }); }
+              finally { setPending(false); }
+            }}>{t(syncOptions ? "upgrade.cancel" : "settings.chooseSync")}</button>
+          </div>
           {ready && registry.length === 0 ? (
             <div className="set-row set-row-desc-only">
               <div className="set-row-text"><div className="set-row-desc">{t("settings.accountsEmpty")}</div></div>
@@ -757,8 +785,8 @@ function AgentAccountsPanel({ provider, settings, lastPayload, onSaved }) {
                     </>
                   ) : (
                     <>
-                      <button type="button" className="login-btn" disabled={busy || account.id === activeId} onClick={() => activate(account.id)}>
-                        {t(account.id === activeId ? "settings.accountActive" : "settings.accountUse")}
+                      <button type="button" className="login-btn" disabled={busy || (account.id === activeId && !syncHomes.length) || (provider === "codex" && !account.configured)} onClick={() => activate(account.id)}>
+                        {t(account.id === activeId ? (syncHomes.length ? "settings.syncNow" : "settings.accountActive") : "settings.accountUse")}
                       </button>
                       {definition.credential === "login" ? (
                         <button type="button" className="login-btn" disabled={busy} onClick={() => login(account.id)}>{t("settings.loginBtn")}</button>

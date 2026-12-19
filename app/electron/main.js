@@ -863,83 +863,7 @@ function broadcastAgentAccounts(provider, payload) {
 function broadcastLoginAgent(payload) {
   for (const window of liveWindows()) window.webContents.send("login-agent-update", payload);
 }
-const ACCOUNT_REGISTRY_FILES = {
-  kimi: "kimi-accounts.json",
-  codex: "codex-accounts.json",
-  glm: "glm-accounts.json",
-  deepseek: "deepseek-accounts.json",
-};
-function syncWindowsHostActiveAccount(provider, id) {
-  const filename = ACCOUNT_REGISTRY_FILES[provider];
-  if (!filename) return { ok: false, scope: "Windows host", error: `unknown provider: ${provider}` };
-  const dir = path.join(os.homedir(), ".config", "ai-usage-monitor");
-  const file = path.join(dir, filename);
-  let config = {};
-  try {
-    if (fs.existsSync(file)) config = JSON.parse(fs.readFileSync(file, "utf8"));
-  } catch (error) {
-    return { ok: false, scope: "Windows host", error: `cannot read account registry: ${error.message}` };
-  }
-  const accounts = Array.isArray(config.accounts) ? config.accounts : [];
-  const exists = id === "default"
-    ? config.default_removed !== true
-    : accounts.some((account) => account && account.id === id);
-  if (!exists) return { ok: false, scope: "Windows host", error: `account ${id} is not registered on Windows host` };
-  try {
-    fs.mkdirSync(dir, { recursive: true });
-    config.active = id;
-    fs.writeFileSync(file, `${JSON.stringify(config, null, 2)}\n`, "utf8");
-    return { ok: true, scope: "Windows host" };
-  } catch (error) {
-    return { ok: false, scope: "Windows host", error: `cannot write account registry: ${error.message}` };
-  }
-}
-// codex 凭证随账号切换同步到 Windows 宿主（WSL 后端模式的对称路径）：
-// 注册表 active 只改"选了谁"，default/命名账号的 auth.json 两侧独立，
-// 不同步则宿主侧仍是旧登录。经 wsl.exe cat 读取，避免枚举 WSL 用户目录。
-function syncCodexCredentialsFromWsl(id) {
-  const ACCOUNT_ID = /^[A-Za-z0-9_-]{1,64}$/;
-  if (!/^[A-Za-z0-9_-]{1,64}$/.test(id)) {
-    return Promise.resolve({ ok: false, scope: "Windows host credentials", error: `invalid account id: ${id}` });
-  }
-  if (!WSL_DISTRO) {
-    return Promise.resolve({ ok: false, scope: "Windows host credentials", error: "no WSL distro configured" });
-  }
-  const rel = id === "default"
-    ? ".codex/auth.json"
-    : `.config/ai-usage-monitor/codex-accounts/${id}/auth.json`;
-  return new Promise((resolve) => {
-    exec(`wsl.exe -d ${WSL_DISTRO} --exec bash -c "cat \"$HOME/${rel}\""`,
-      { timeout: 15000, windowsHide: true, maxBuffer: 1024 * 1024 },
-      (err, stdout) => {
-        if (err || !stdout || stdout.length < 2) {
-          resolve({ ok: false, scope: "Windows host credentials", error: `cannot read WSL ${rel}` });
-          return;
-        }
-        // 除对应 profile 外，也物化到宿主 ~/.codex/auth.json（Zed 的
-        // codex-acp 直连内置 codex，只读默认 CODEX_HOME）；物化前首次
-        // 备份本机 default 登录到 codex-accounts/_default-original/
-        const targets = id === "default" ? [rel] : [rel, ".codex/auth.json"];
-        try {
-          const dotCodex = path.join(os.homedir(), ".codex", "auth.json");
-          const backup = path.join(os.homedir(), ".config", "ai-usage-monitor",
-            "codex-accounts", "_default-original", "auth.json");
-          if (id !== "default" && fs.existsSync(dotCodex) && !fs.existsSync(backup)) {
-            fs.mkdirSync(path.dirname(backup), { recursive: true });
-            fs.writeFileSync(backup, fs.readFileSync(dotCodex, "utf8"), "utf8");
-          }
-          for (const target of targets) {
-            const dst = path.join(os.homedir(), target);
-            fs.mkdirSync(path.dirname(dst), { recursive: true });
-            fs.writeFileSync(dst, stdout, "utf8");
-          }
-          resolve({ ok: true, scope: "Windows host credentials" });
-        } catch (error) {
-          resolve({ ok: false, scope: "Windows host credentials", error: String(error.message || error) });
-        }
-      });
-  });
-}
+ipcMain.handle("account-sync-targets", () => backendJson("/api/accounts?sync_targets=1", null, FETCH_TIMEOUT_MS));
 
 async function refreshAgentAccounts(provider) {
   const result = await backendJson(agentAccountsPath(provider));
@@ -957,22 +881,8 @@ handleLocal("update-agent-accounts", async (_event, provider, values) => {
   const result = await backendJson(pathname, values || {},
     values?.action === "set-active" ? FETCH_TIMEOUT_MS : SETTINGS_TIMEOUT_MS);
   if (result && result.ok) {
-    if (WSL_BACKEND && (values || {}).action === "set-active" && result.account_sync) {
-      const host = await syncWindowsHostActiveAccount(provider, values.id || "default");
-      const sync = result.account_sync;
-      const extraScopes = [host];
-      if (host.ok && provider === "codex") {
-        extraScopes.push(await syncCodexCredentialsFromWsl(values.id || "default"));
-      }
-      sync.requested = Number(sync.requested || 0) + extraScopes.length;
-      for (const scope of extraScopes) {
-        if (scope.ok) sync.succeeded = [...(sync.succeeded || []), scope.scope];
-        else sync.failed = [...(sync.failed || []), { scope: scope.scope, error: scope.error }];
-      }
-      result.account_sync = sync;
-    }
     broadcastAgentAccounts(provider, result);
-    if ((values || {}).action !== "set-active") await pushUsage();
+    pushUsage().catch(() => {});
   }
   return result;
 });
@@ -981,7 +891,7 @@ handleLocal("update-codex-accounts", async (_event, values) => {
   const result = await backendJson("/api/codex-accounts", values || {});
   if (result && result.ok) {
     for (const window of liveWindows()) window.webContents.send("codex-accounts-update", result);
-    if ((values || {}).action !== "set-active") await pushUsage();
+    pushUsage().catch(() => {});
   }
   return result;
 });
@@ -1048,12 +958,8 @@ function loginSpec(agent, environment, profileHome = "") {
   const homeEnv = PROFILE_HOME_ENV[agent];
   if (!commandName) return null;
   if (WSL_BACKEND && environment === "windows") {
-    // WSL 后端只能提供 WSL profile 路径；Windows 环境沿用当前进程的默认
-    // profile，避免把 POSIX 路径误传给 PowerShell。
-    return {
-      command: "powershell.exe",
-      args: ["-NoProfile", "-Command", `${commandName} login`],
-    };
+    // 登录必须与返回 profile 的后端同侧，不能把 WSL 路径当成本机登录。
+    if (!profileHome) return null;
   }
   if (WSL_BACKEND) {
     if (!WSL_DISTRO) return null;
@@ -1084,7 +990,7 @@ handleLocal("login-agent", async (_event, agent, environment, accountId) => {
     const account = accountResult && accountResult.ok
       && (accountResult.accounts || []).find((item) => item.id === accountId);
     if (!account) return { ok: false, error: `${agent} account not found: ${accountId}` };
-    profileHome = typeof account.home === "string" ? account.home : "";
+    profileHome = account.login_home || account.home || "";
     if (!WSL_BACKEND && profileHome) {
       try {
         fs.mkdirSync(profileHome, { recursive: true });
@@ -1104,10 +1010,16 @@ handleLocal("login-agent", async (_event, agent, environment, accountId) => {
         ...(spec.env ? { env: spec.env } : {}),
       });
       child.once("error", (err) => resolve({ ok: false, error: err.message }));
-      child.once("close", (code) => {
-        const ok = code === 0;
-        broadcastLoginAgent({ agent, account_id: accountId || "default", ok, error: ok ? "" : `login process exited with code ${code}` });
-        if (ok) pushUsage().catch(() => {});
+      child.once("close", async (code) => {
+        let error = code === 0 ? "" : `login process exited with code ${code}`;
+        if (!error && agent === "codex" && accountId && accountId !== "default") {
+          const refreshed = await backendJson(agentAccountsPath(agent), {
+            action: "set-active", id: accountId, only_if_active: true,
+          }, FETCH_TIMEOUT_MS);
+          if (!refreshed.ok) error = refreshed.error || "Could not refresh the active Codex login";
+        }
+        broadcastLoginAgent({ agent, account_id: accountId || "default", ok: !error, error });
+        if (!error) pushUsage().catch(() => {});
       });
       child.once("spawn", () => {
         child.unref();

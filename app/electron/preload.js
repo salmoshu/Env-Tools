@@ -70,6 +70,7 @@ contextBridge.exposeInMainWorld("api", {
   setSettings: (values) => ipcRenderer.invoke("set-settings", values),
   getApiKeyStatus: () => ipcRenderer.invoke("api-key-status"),
   saveApiKeys: (target, values) => ipcRenderer.invoke("save-api-keys", target, values),
+  accountSyncTargets: () => ipcRenderer.invoke("account-sync-targets"),
   getAgentAccounts: (provider) => ipcRenderer.invoke("get-agent-accounts", provider),
   updateAgentAccounts: (target, provider, values) => ipcRenderer.invoke("update-agent-accounts", target, provider, values),
   onAgentAccountsUpdate: (callback) => subscribe("agent-accounts-update", callback),
