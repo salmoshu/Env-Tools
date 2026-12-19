@@ -70,3 +70,24 @@ test("汇总图表、速率和校准均只查本机加 WSL，SSH 断开不回落
   await handlers["get-quota-weekly"]("ssh:b", "codex", "work", "sunday");
   assert.match(calls[4][0], /^remote\/api\/quota\/history\/weekly\?.*scope=ssh%3Adev/);
 });
+
+test("远程账号历史走当前连接，保存失败不能误报已记录", async () => {
+  const handlers = {}, calls = [];
+  registerAnalytics({
+    ipcMain: { handle: (name, fn) => { handlers[name] = (...args) => fn(null, ...args); } },
+    resolveTargetAgent: () => ({ base: "remote", historyScope: "ssh:lab" }),
+    backendFetch: () => { throw Error("unexpected local call"); },
+    fetchWithTimeout: async (url) => {
+      calls.push(url);
+      return { ok: true, json: async () => url.endsWith("/record")
+        ? { ok: false, recorded: false, reason: "history_write_failed" }
+        : { ok: true, accounts: [], tokens: 42 } };
+    },
+  });
+  await handlers["get-quota-history-accounts"]("ssh:b");
+  assert.match(calls[0], /^remote\/api\/quota\/history\/accounts\?scope=ssh%3Alab/);
+  const result = await handlers["get-analytics-rolling"]("codex", 100, "ssh:b", { window: 600, pct: 17, account: "work" });
+  assert.equal(result.recorded, false);
+  assert.equal(result.historyError, "history_write_failed");
+  assert.equal(result.tokens, 42);
+});

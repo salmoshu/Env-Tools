@@ -6,7 +6,8 @@ use crate::analytics::Period;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use chrono::{DateTime, Days, Local, NaiveDate, Datelike};
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufWriter, Write};
+mod index;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -110,24 +111,52 @@ impl Observation<'_> {
     }
 }
 
+#[cfg(test)]
 fn read(path: &Path) -> Vec<Row> {
     let Ok(text) = std::fs::read_to_string(path) else { return vec![] };
     text.lines().filter_map(|line| serde_json::from_str(line).ok()).collect()
 }
 
-fn append(path: &Path, row: &Row) {
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
+fn append(path: &Path, row: &Row) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() { std::fs::create_dir_all(dir)?; }
     if std::fs::metadata(path).is_ok_and(|meta| meta.len() > 4 * 1024 * 1024) {
         rotate(path);
     }
-    if let (Ok(mut file), Ok(line)) = (
-        std::fs::OpenOptions::new().create(true).append(true).open(path),
-        serde_json::to_string(row),
-    ) {
-        let _ = writeln!(file, "{line}");
+    let mut file = std::fs::OpenOptions::new().create(true).read(true).append(true).open(path)?;
+    // An interrupted previous append must not swallow the next valid sample.
+    let mut bytes = Vec::new();
+    if file.metadata()?.len() > 0 {
+        use std::io::{Read, Seek, SeekFrom};
+        file.seek(SeekFrom::End(-1))?;
+        let mut end = [0u8; 1];
+        file.read_exact(&mut end)?;
+        if end[0] != b'\n' { bytes.push(b'\n'); }
     }
+    serde_json::to_writer(&mut bytes, row)?;
+    bytes.push(b'\n');
+    file.write_all(&bytes)?;
+    file.sync_data()
+}
+
+fn failure(reason: &str, error: std::io::Error) -> Value {
+    eprintln!("[quota] {reason}: {error}");
+    json!({ "ok": false, "recorded": false, "usable": false, "history": [],
+        "error": reason, "reason": reason })
+}
+
+pub fn history_accounts(path: &Path, scope: &str) -> Value {
+    let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut accounts = std::collections::BTreeSet::new();
+    for file in [path.to_owned(), path.with_extension("archive.jsonl")] {
+        match index::accounts(&file, scope) {
+            Ok(rows) => accounts.extend(rows),
+            Err(err) => return failure("history_read_failed", err),
+        }
+    }
+    for id in crate::quota::spend_accounts() { accounts.insert(("deepseek".into(), id)); }
+    let rows = accounts.into_iter().filter(|(_, id)| crate::accounts::valid_account_id(id))
+        .map(|(provider, id)| json!({"key":provider, "account_id":id})).collect::<Vec<_>>();
+    json!({ "ok": true, "accounts": rows })
 }
 
 fn rotate(path: &Path) {
@@ -474,7 +503,12 @@ fn evaluate_rows(current: &Row, history: &[Row]) -> (Value, String) {
 }
 
 pub fn evaluate(path: &Path, observation: &Observation<'_>) -> Value {
-    evaluate_rows(&observation.row(), &read(path)).0
+    let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let row = observation.row();
+    match index::rows(path, &row.p, &row.a, &row.scope) {
+        Ok(history) => evaluate_rows(&row, &history).0,
+        Err(err) => failure("history_read_failed", err),
+    }
 }
 
 pub(crate) fn calendar_week_start(date: NaiveDate, sunday: bool) -> NaiveDate {
@@ -594,33 +628,38 @@ fn historical_references(history: &[Row], provider: &str, account: &str, scope: 
 pub fn weekly(
     path: &Path, provider: &str, account: &str, scope: &str, week_start: &str, now: DateTime<Local>, period: Period,
 ) -> Value {
-    // Only weekly charts read archived samples. Live estimates keep the small
-    // working set. Take a consistent snapshot even if a rotation is in progress.
-    let (mut history, archive) = {
+    // Keep file access under the rotation lock and calculate outside it.
+    let (recent, archive) = {
         let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        (read(path), std::fs::File::open(path.with_extension("archive.jsonl")).ok())
+        let recent = index::rows(path, provider, account, scope);
+        let archive = index::rows(&path.with_extension("archive.jsonl"), provider, account, scope);
+        match (recent, archive) {
+            (Ok(recent), Ok(archive)) => (recent, archive),
+            (Err(err), _) | (_, Err(err)) => return failure("history_read_failed", err),
+        }
     };
-    let relevant = |row: &Row| {
-        row.p == provider && row.a == account && row.scope == scope && row.ts <= now.timestamp()
-            && DateTime::from_timestamp(row.ts, 0).is_some_and(|ts| ts.with_timezone(&Local).date_naive() <= period.end)
-    };
-    history.retain(&relevant);
-    if let Some(file) = archive {
-        history.extend(BufReader::new(file).lines().map_while(Result::ok)
-            .filter_map(|line| serde_json::from_str(&line).ok()).filter(relevant));
-    }
+    let query = format!("{provider}|{account}|{scope}|{week_start}|{period:?}|{}", now.date_naive());
+    let memo = index::WeeklyMemo::new(query, &recent, &archive, now.timestamp());
+    if let Some(result) = memo.lookup() { return result; }
+    let mut history = archive.iter().chain(recent.iter()).filter(|row| {
+        row.ts <= now.timestamp() && DateTime::from_timestamp(row.ts, 0)
+            .is_some_and(|ts| ts.with_timezone(&Local).date_naive() <= period.end)
+    }).cloned().collect::<Vec<_>>();
     history.sort_by_key(|row| row.ts);
-    json!({
+    memo.store(json!({
         "ok": true,
         "weeks": weekly_estimates(&history, provider, account, scope, week_start == "sunday", now, period),
         "references": historical_references(&history, provider, account, scope, now.timestamp()),
-    })
+    }))
 }
 
 pub fn record(path: &Path, observation: &Observation<'_>) -> Value {
     let _guard = WRITE_LOCK.lock().unwrap_or_else(|err| err.into_inner());
     let mut row = observation.row();
-    let history = read(path);
+    let history = match index::rows(path, &row.p, &row.a, &row.scope) {
+        Ok(history) => history,
+        Err(err) => return failure("history_read_failed", err),
+    };
     let (mut result, change) = evaluate_rows(&row, &history);
     row.change = change;
     // Retain zero and 100% observations as anchors/censoring information.
@@ -632,7 +671,9 @@ pub fn record(path: &Path, observation: &Observation<'_>) -> Value {
     });
     let recorded = row.valid() && row.complete && meaningful;
     if recorded {
-        append(path, &row);
+        if let Err(err) = append(path, &row) {
+            return failure("history_write_failed", err);
+        }
     }
     result["recorded"] = Value::Bool(recorded);
     result
@@ -922,6 +963,25 @@ mod tests {
     }
 
     #[test]
+    fn unreadable_history_and_failed_writes_never_report_success() {
+        let path = std::env::temp_dir().join(format!("quota-failure-{}", std::process::id()));
+        std::fs::create_dir_all(&path).unwrap();
+        let observation = observation(EPOCH, 100, 0.0, 0.0);
+        assert!(append(&path, &observation.row()).is_err());
+        let failed = record(&path, &observation);
+        assert_eq!(failed["ok"], false);
+        assert_eq!(failed["recorded"], false);
+        let file = path.join("record.jsonl");
+        std::fs::write(&file, "{truncated").unwrap();
+        assert_eq!(record(&file, &observation)["recorded"], true);
+        assert_eq!(read(&file).len(), 1);
+        assert!(history_accounts(&file, "aggregate")["accounts"].as_array().unwrap()
+            .iter().any(|a| a["key"] == "codex" && a["account_id"] == "work"));
+        assert!(!history_accounts(&file, "local")["accounts"].as_array().unwrap()
+            .iter().any(|a| a["key"] == "codex" && a["account_id"] == "work"));
+    }
+
+    #[test]
     fn incomplete_points_are_not_written_and_legacy_plan_remains_isolated() {
         let file = std::env::temp_dir().join(format!("envtools-quota-v3-{}.jsonl", std::process::id()));
         let _ = std::fs::remove_file(&file);
@@ -934,7 +994,7 @@ mod tests {
         let mut legacy = row(500, 15.0, 1500.0);
         legacy.v = 2;
         legacy.cohort.clear();
-        append(&file, &legacy);
+        append(&file, &legacy).unwrap();
         let accepted = evaluate(&file, &observation(EPOCH, 1000, 20.0, 2000.0));
         assert_total(&accepted, 10_000.0);
         let mut switched = observation(EPOCH, 1000, 1.0, 0.0);

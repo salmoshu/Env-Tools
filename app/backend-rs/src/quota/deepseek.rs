@@ -337,8 +337,8 @@ fn weekly_spend_at(path: &Path, account: &str, week_start: &str, today: NaiveDat
         let mut start = first;
         while start <= last {
             weeks.push(json!({
-                "start": start.to_string(),
-                "end": (start + Days::new(6)).to_string(),
+                "start": start.max(period.start.unwrap_or(start)).to_string(),
+                "end": (start + Days::new(6)).min(period.end).to_string(),
                 "current": start == current,
                 "spent": totals.get(&start),
             }));
@@ -346,6 +346,10 @@ fn weekly_spend_at(path: &Path, account: &str, week_start: &str, today: NaiveDat
         }
     }
     json!({ "ok": true, "weeks": weeks, "currency": currency })
+}
+
+pub(crate) fn spend_accounts() -> Vec<String> {
+    read_spend_state(&spend_state_path()).as_object().into_iter().flat_map(|m| m.keys().cloned()).collect()
 }
 
 pub(crate) fn weekly_spend(account: &str, week_start: &str, today: NaiveDate, period: Period) -> Value {
@@ -496,7 +500,10 @@ mod tests {
         assert_eq!(sunday["weeks"][0]["spent"], 5.5);
         assert_eq!(weekly_spend_at(&state, "other", "monday", today, period)["weeks"], json!([]));
         let period = Period { start: Some(local(7, 0).date_naive()), end: local(7, 0).date_naive() };
-        assert_eq!(weekly_spend_at(&state, "default", "monday", today, period)["weeks"][0]["spent"], 2.5);
+        let result = weekly_spend_at(&state, "default", "monday", today, period);
+        assert_eq!(result["weeks"][0]["spent"], 2.5);
+        assert_eq!(result["weeks"][0]["start"], period.end.to_string());
+        assert_eq!(result["weeks"][0]["end"], period.end.to_string());
         std::fs::remove_dir_all(dir).ok();
     }
 }

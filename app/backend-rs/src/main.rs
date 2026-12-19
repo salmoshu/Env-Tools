@@ -851,6 +851,14 @@ fn record_quota_snapshots(accounts: &[Value], engine: &mut AnalyticsScope, scope
     }
 }
 
+async fn quota_history_accounts(Query(params): Query<HashMap<String, String>>) -> Json<Value> {
+    let scope = params.get("scope").cloned().unwrap_or_else(|| "local".into());
+    if scope.is_empty() || scope.len() > 128 { return Json(error_payload("Invalid history scope".into())); }
+    Json(tokio::task::spawn_blocking(move || {
+        quota_history::history_accounts(&settings::quota_history_path(), &scope)
+    }).await.unwrap_or_else(|e| error_payload(e.to_string())))
+}
+
 /// 按自然周回放已记录的额度校准样本，不重新扫描会话日志。
 async fn quota_history_weekly(Query(params): Query<HashMap<String, String>>) -> Json<Value> {
     let result = tokio::task::spawn_blocking(move || {
@@ -895,6 +903,7 @@ async fn quota_history_record(axum::extract::Json(body): axum::extract::Json<Val
         let tokens = body.get("tokens").and_then(Value::as_f64).unwrap_or(-1.0);
         let complete = body.get("complete").and_then(Value::as_bool).unwrap_or(false);
         if !["kimi", "codex", "glm"].contains(&provider.as_str())
+            || !accounts::valid_account_id(&account) || scope.is_empty() || scope.len() > 128 || plan.len() > 256
             || window <= 0 || window > 32 * 86400 || at <= 0 || !(0..=window).contains(&elapsed)
             || !(0.0..=100.0).contains(&pct) || tokens < 0.0 || cohort.len() > 256
         {
@@ -1207,6 +1216,7 @@ async fn main() {
         .route("/api/disk/events", get(disk_events))
         .route("/api/disk/scan", get(disk_scan))
         .route("/api/usage", get(usage))
+        .route("/api/quota/history/accounts", get(quota_history_accounts))
         .route("/api/quota/history/weekly", get(quota_history_weekly))
         .route("/api/quota/history/record", post(quota_history_record))
         .route("/api/backend-status", get(backend_status))

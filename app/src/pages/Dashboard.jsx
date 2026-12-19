@@ -30,7 +30,7 @@ import { agentProviderKey, matchesViewedAccount, useAgentAccountStates } from ".
 import {
   compactQuotaEstimateCache, mergeQuotaEstimate, quotaAmountText, quotaEstimateRequest, quotaEstimateResult, quotaEstimateView,
 } from "../quotaEstimate.js";
-import { quotaWeeklyChoices, quotaWeeklySnapshot } from "../quotaProviders.js";
+import { quotaWeeklyChoices, quotaWeeklySnapshot, updateWeeklySnapshot } from "../quotaProviders.js";
 import { t, useLang } from "../i18n.js";
 import { useInstallState, setInstallResult, upgradingTargets as getUpgradingTargets } from "../installState.js";
 
@@ -245,7 +245,33 @@ function QuotaWeeklyCard({ target, weekStart, accounts, selected, visible, perio
   const [preferred, setPreferred] = useState(() => {
     try { return localStorage.getItem(QUOTA_WEEKLY_PROVIDER_KEY) || ""; } catch { return ""; }
   });
-  const { options, provider, account } = quotaWeeklyChoices(accounts, selected, preferred);
+  const [inventory, setInventory] = useState(null);
+  const [picks, setPicks] = useState({});
+  const snapshots = useRef(new Map());
+  useEffect(() => {
+    if (!visible || !window.api.getQuotaHistoryAccounts) return;
+    let disposed = false;
+    let pending = false;
+    const refresh = async () => {
+      if (disposed || pending) return;
+      pending = true;
+      try {
+        const result = await window.api.getQuotaHistoryAccounts(target);
+        if (!disposed && result?.ok && Array.isArray(result.accounts)) {
+          setInventory({ target, rows: result.accounts });
+        }
+      } catch { /* Older agents can still use live and failed account identities. */ }
+      finally { pending = false; }
+    };
+    refresh();
+    const off = window.api.onAnalyticsInvalidated(refresh);
+    return () => { disposed = true; off?.(); };
+  }, [target, visible]);
+  const history = inventory?.target === target ? inventory.rows : [];
+  const { options, provider, accounts: available, account: fallback } =
+    quotaWeeklyChoices(accounts, selected, preferred, history);
+  const pickKey = JSON.stringify([target, provider]);
+  const account = available.find(a => agentAccountId(a) === picks[pickKey]) || fallback;
   const showSpend = provider === "deepseek";
   const accountId = account ? agentAccountId(account) : null;
   const queryKey = accountId ? JSON.stringify([target, provider, accountId, weekStart, period]) : null;
@@ -270,14 +296,7 @@ function QuotaWeeklyCard({ target, weekStart, accounts, selected, visible, perio
         if (!cancelled) setRefreshing(false);
       }
       if (cancelled) return;
-      if (result?.ok && Array.isArray(result.weeks)) {
-        setSnapshot({ key: queryKey, weeks: result.weeks, references: result.references, currency: result.currency });
-      } else if (result?.unsupported) {
-        setSnapshot({ key: queryKey, unsupported: true });
-      } else {
-        setSnapshot((previous) =>
-          previous?.key === queryKey && previous.weeks ? previous : { key: queryKey, failed: true });
-      }
+      setSnapshot(updateWeeklySnapshot(snapshots.current, queryKey, result));
     };
     refresh();
     const timer = setInterval(refresh, ANALYTICS_REFRESH_MS);
@@ -327,7 +346,11 @@ function QuotaWeeklyCard({ target, weekStart, accounts, selected, visible, perio
             role={refreshing ? "status" : undefined}
             aria-label={refreshing ? t("state.loading") : undefined}
           ><RefreshIcon spinning={refreshing} /></span>
-          {accountName ? <span className="quota-weeks-account" title={accountName}>{accountName}</span> : null}
+          {available.length > 1 ? (
+            <Select value={accountId} ariaLabel={t("dash.quotaWeeklyAccount")} align="right"
+              options={available.map(a => [agentAccountId(a), a.account_label || a.label || agentAccountId(a)])}
+              onChange={id => setPicks(prev => ({ ...prev, [pickKey]: id }))} />
+          ) : accountName ? <span className="quota-weeks-account" title={accountName}>{accountName}</span> : null}
           <Select
             value={provider}
             ariaLabel={t("dash.quotaWeeklyProvider")}
@@ -340,6 +363,9 @@ function QuotaWeeklyCard({ target, weekStart, accounts, selected, visible, perio
           />
         </div>
       </div>
+      {currentSnapshot?.stale && <div className="table-hint" role="status">
+        {t("dash.quotaWeeklyStale").replace("{time}", new Date(currentSnapshot.updatedAt).toLocaleString())}
+      </div>}
       {series.length || refLines.length ? <GroupedBars
         className="tall"
         zoomable
@@ -483,6 +509,10 @@ function QuotaCard({ target, readOnly, account, versions, onUpgrade, upgrading, 
               }
             }
             if (!estimate.pending && !estimate.coverageComplete) tips.push(t("dash.quotaEstimateIncomplete"));
+            if (!estimate.pending && estimate.unassignedTokens > 0) {
+              tips.push(t("dash.quotaUnassigned").replace("{n}", estimate.unassignedTokens.toLocaleString()));
+            }
+            if (!estimate.pending && estimate.historyError) tips.push(t("dash.quotaHistoryError"));
             else if (estimate.externalActivity) tips.push(t("dash.quotaEstimateExternal"));
             else if (["early_reset", "meter_decreased", "observed_usage_decreased"].includes(estimate.reason)) {
               tips.push(t("dash.quotaEstimateDiscontinuity"));
@@ -1517,7 +1547,8 @@ export default function Dashboard({ lastPayload, refreshing, onRefresh, visible 
         )}
       </section>
 
-      <QuotaWeeklyCard target={target} period={period} weekStart={weekStart} accounts={calibrationAccounts}
+      <QuotaWeeklyCard target={target} period={period} weekStart={weekStart}
+        accounts={[...calibrationAccounts, ...allAccounts, ...errors]}
         selected={displaySel} visible={visible && view === "overview"} />
       </div>
 

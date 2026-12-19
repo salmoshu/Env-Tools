@@ -77,6 +77,8 @@ export function quotaEstimateResult(query, result) {
     sourceCount,
     externalActivity: Boolean(result.externalActivity),
     reason: result.reason || "",
+    historyError: Boolean(result.historyError),
+    unassignedTokens: Math.max(0, Number(result.unassignedTokens) || 0),
   };
 }
 

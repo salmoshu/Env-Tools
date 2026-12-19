@@ -47,6 +47,10 @@ function registerAnalytics({ ipcMain, resolveTargetAgent, backendFetch, fetchWit
 
   // 归档保存在远端各自的用户目录中，沿用旧版 scope 才能读取原有样本。
   const scopeOf = target => resolveTargetAgent(target)?.historyScope || target;
+  register("get-quota-history-accounts", (target = "local") => {
+    const params = new URLSearchParams({ scope: scopeOf(target) });
+    return query(target, `/api/quota/history/accounts?${params}`, settingsTimeout);
+  });
   register("get-quota-weekly", (target = "local", provider, account, weekStart, period) => {
     const params = paramsFor(target, period);
     params.set("agent", provider);
@@ -77,7 +81,8 @@ function registerAnalytics({ ipcMain, resolveTargetAgent, backendFetch, fetchWit
     const assessment = await query(target, "/api/quota/history/record", settingsTimeout, payload).catch(() => null);
     return assessment?.ok && Array.isArray(assessment.history)
       ? { ...result, ...assessment, coverageComplete: complete }
-      : { ...result, recorded: false, coverageComplete: complete };
+      : { ...result, recorded: false, coverageComplete: complete,
+          historyError: assessment?.reason || assessment?.error || "history_unavailable" };
   });
 }
 

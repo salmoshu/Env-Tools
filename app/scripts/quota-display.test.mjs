@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { DISPLAY_SELECTION_KEY, readDisplaySelection, writeDisplaySelection } from "../src/utils.js";
-import { quotaWeeklyChoices, quotaWeeklySnapshot } from "../src/quotaProviders.js";
+import { quotaWeeklyChoices, quotaWeeklySnapshot, updateWeeklySnapshot } from "../src/quotaProviders.js";
 
 test("首次启动、无效配置和显式清空都保持无卡片，已有选择继续生效", (ctx) => {
   const original = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
@@ -58,4 +58,36 @@ test("切换账号或供应商时只渲染当前查询的周额度快照", () =>
   assert.equal(quotaWeeklySnapshot(codex, "codex"), codex);
   assert.equal(quotaWeeklySnapshot({ key: "kimi", failed: true }, "codex"), null);
   assert.equal(quotaWeeklySnapshot(kimi, ""), null);
+});
+
+test("实时服务离线时仍可选择历史账号，账号不重复且不跨厂商", () => {
+  const history = [
+    { key: "codex", account_id: "work" },
+    { key: "codex", account_id: "personal" },
+    { key: "kimi", account_id: "other" },
+  ];
+  const selected = new Set(["OpenAI Codex"]);
+  const offline = quotaWeeklyChoices([], selected, "codex", history, "personal");
+  assert.deepEqual(offline.accounts.map(a => a.account_id), ["work", "personal"]);
+  assert.equal(offline.account.account_id, "personal");
+  const online = quotaWeeklyChoices([{ provider: "OpenAI Codex", account_id: "work", label: "Work" }],
+    selected, "codex", history);
+  assert.equal(online.accounts.length, 2);
+  assert.equal(online.account.label, "Work");
+});
+
+test("周图失败时标明上次成功时间，查询之间不互相覆盖", () => {
+  const cache = new Map();
+  const a = JSON.stringify(["local", "codex", "work", "monday", "30"]);
+  const b = JSON.stringify(["ssh:lab", "codex", "work", "monday", "30"]);
+  const sample = { ok: true, weeks: [{ total: 123 }] };
+  updateWeeklySnapshot(cache, a, sample, 200);
+  assert.equal(updateWeeklySnapshot(cache, b, { ok: false }, 300).weeks, undefined);
+  const stale = updateWeeklySnapshot(cache, a, undefined, 400);
+  assert.equal(stale.stale, true);
+  assert.equal(stale.updatedAt, 200);
+  assert.equal(stale.weeks[0].total, 123);
+  assert.equal(updateWeeklySnapshot(cache, a, sample, 500).stale, undefined);
+  for (let i = 0; i < 20; i++) updateWeeklySnapshot(cache, String(i), sample);
+  assert.equal(cache.size, 16);
 });
