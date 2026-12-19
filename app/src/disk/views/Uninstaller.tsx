@@ -55,7 +55,11 @@ export default function Uninstaller({ onRecovered }: { onRecovered: (bytes: numb
     }
     const removed = new Set<string>();
     removalsDuringScan.current = removed;
-    const show = (rows: AppInfo[]) => setApps(() => rows.filter(app => !removed.has(appKey(app))));
+    const show = (rows: AppInfo[]) => {
+      const visible = rows.filter(app => !removed.has(appKey(app)));
+      setApps(visible);
+      setSelected(current => current ? visible.find(app => appKey(app) === appKey(current)) ?? null : null);
+    };
     try {
       show(await invokeWithPreview("list_apps", "app-list-preview", show));
     } finally {
@@ -63,13 +67,16 @@ export default function Uninstaller({ onRecovered }: { onRecovered: (bytes: numb
     }
   });
   const busy = working || scanning || uninstallMode === "searching";
+  const detailLocked = working || confirming != null || uninstallMode === "searching";
+  const awaitingUninstall = Object.values(operations).some(active);
 
   useEffect(() => {
     scan();
   }, []);
 
   useEffect(() => {
-    if (!isWindows) return;
+    if (!isWindows || !awaitingUninstall) return;
+    let disposed = false;
     let unlisten: UnlistenFn | undefined;
     listen("app-uninstall-finished", event => {
       const result = event.payload as FinishedPayload;
@@ -95,12 +102,12 @@ export default function Uninstaller({ onRecovered }: { onRecovered: (bytes: numb
         : dt("Uninstall finished; the app is still installed.");
       setOperations(prev => ({ ...prev, [key]: { phase: "error", message } }));
       setError(`${result.name} · ${message}`);
-    }).then(off => { unlisten = off; });
-    return () => { unlisten?.(); };
-  }, []);
+    }).then(off => { if (disposed) off(); else unlisten = off; });
+    return () => { disposed = true; unlisten?.(); };
+  }, [awaitingUninstall]);
 
   const select = async (app: AppInfo) => {
-    if (busy) return;
+    if (detailLocked) return;
     const token = ++selection.current;
     setSelected(app);
     setUninstallMode(app.uninstall_via_settings || !app.uninstall_command ? "settings" : "direct");
@@ -160,6 +167,7 @@ export default function Uninstaller({ onRecovered }: { onRecovered: (bytes: numb
   };
 
   const startUninstall = async (targets: AppInfo[]) => {
+    if (busy) return;
     const eligible = targets.filter(app => app.uninstall_command && !active(operations[appKey(app)]));
     if (!eligible.length) return;
     const keys = new Set(eligible.map(appKey));
@@ -353,7 +361,7 @@ export default function Uninstaller({ onRecovered }: { onRecovered: (bytes: numb
                     onChange={() => toggleApp(app)}
                   />
                 )}
-                <button className="app-row-main" disabled={busy} onClick={() => select(app)}>
+                <button className="app-row-main" disabled={detailLocked} onClick={() => select(app)}>
                   <span className="finding-name">{app.name}</span>
                   {app.version && <span className="badge stale">{dt("v")}{app.version}</span>}
                   {app.last_used_days != null && app.last_used_days > 90 && (

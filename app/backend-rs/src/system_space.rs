@@ -246,6 +246,21 @@ fn unregister_cancel(token: &str) {
 
 // ---------------------------------------------------------------- running programs
 
+/// Bounded, no-console queries used by the read-only startup inventory.
+#[cfg(windows)]
+pub(crate) fn query_windows(script: &str, timeout: Duration) -> Option<String> {
+    let out = win::run_ps(script, Some(timeout), None).ok()?;
+    out.success().then_some(out.stdout)
+}
+
+#[cfg(windows)]
+pub(crate) fn query_windows_csv(timeout: Duration) -> Option<String> {
+    let mut cmd = command(Path::new("schtasks.exe"));
+    cmd.args(["/query", "/fo", "csv", "/v"]);
+    let out = run_cmd(cmd, Some(timeout), None).ok()?;
+    out.success().then_some(out.stdout)
+}
+
 struct CmdOut {
     code: Option<i32>,
     stdout: String,

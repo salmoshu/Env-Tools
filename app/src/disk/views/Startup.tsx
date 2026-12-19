@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke, invokeWithPreview } from "../adapter";
 import { formatBytes, isWindows } from "../format";
 import type { Reason, Safety } from "../types";
@@ -79,17 +79,17 @@ export default function Startup() {
   const [busy, setBusy] = useState<string | null>(null);
   const [outcome, setOutcome] = useState<{ enable: boolean; result: StartupOutcome } | null>(null);
 
+  const edited = useRef(false);
   const { scanning, error, setError, scan, refreshAfter } = useDiskScan(async () => {
-    const r: StartupReport = await invokeWithPreview("startup_scan", "startup-scan-preview", setReport);
-    setReport(r);
-    // Only entries whose program is gone are preselected.
-    setSelected(
-      new Set(
-        r.entries
-          .filter((e) => e.can_toggle && e.enabled !== false && e.safety === "safe")
-          .map((e) => e.id)
-      )
-    );
+    edited.current = false;
+    const show = (r: StartupReport) => {
+      setReport(r);
+      // A slower task inventory must not overwrite choices made in the preview.
+      const preserve = edited.current;
+      setSelected(prev => new Set(r.entries.filter(e => e.can_toggle && e.enabled !== false
+        && (preserve ? prev.has(e.id) && e.safety !== "risky" : e.safety === "safe")).map(e => e.id)));
+    };
+    show(await invokeWithPreview("startup_scan", "startup-scan-preview", show));
   });
   const working = scanning || busy != null;
 
@@ -127,13 +127,15 @@ export default function Startup() {
     }
   };
 
-  const toggle = (id: string) =>
+  const toggle = (id: string) => {
+    edited.current = true;
     setSelected((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
       else next.add(id);
       return next;
     });
+  };
 
   const shown = entries.filter((e) => {
     switch (filter) {
@@ -346,7 +348,7 @@ export default function Startup() {
                     <input
                       type="checkbox"
                       checked={selected.has(e.id) && canOff}
-                      disabled={!canOff || working}
+                      disabled={!canOff || busy != null || confirming}
                       onChange={() => toggle(e.id)}
                       title={
                         canOff

@@ -1,7 +1,40 @@
 const listeners = new Map();
+const requests = new Map();
+const sharedReads = new Set(["overview_quick", "overview_cleanable", "overview_map", "overview_load",
+  "reclaimable_details", "scan_system", "process_list"]);
 let cursor = 0;
 let timer = 0;
 let polling = false;
+let activeCalls = 0;
+let historyVisible = false;
+
+// Progress events accompany a request. Only an external uninstaller or a
+// background history snapshot can emit relevant events after it returns.
+function schedulePoll(delay = 0) {
+  clearTimeout(timer);
+  if (polling || !listeners.size) return;
+  if (activeCalls || listeners.has("app-uninstall-finished")) {
+    timer = window.setTimeout(pollEvents, delay);
+  } else if (historyVisible && listeners.has("history-snapshot")) {
+    timer = window.setTimeout(pollEvents, delay ? 3000 : 0);
+  }
+}
+
+export function setHistoryVisible(visible) {
+  historyVisible = visible;
+  schedulePoll();
+}
+
+async function request(command, args) {
+  activeCalls++;
+  schedulePoll();
+  try {
+    return await window.api.diskInvoke(command, args);
+  } finally {
+    activeCalls--;
+    schedulePoll(180);
+  }
+}
 
 function argumentName(key) {
   return key.replace(/[A-Z]/g, letter => `_${letter.toLowerCase()}`);
@@ -26,7 +59,7 @@ async function pollEvents() {
     await new Promise(resolve => setTimeout(resolve, 800));
   } finally {
     polling = false;
-    if (listeners.size) timer = window.setTimeout(pollEvents, 180);
+    schedulePoll(180);
   }
 }
 
@@ -37,12 +70,11 @@ export async function listen(name, callback) {
     listeners.set(name, callbacks);
   }
   callbacks.add(callback);
-  clearTimeout(timer);
-  timer = window.setTimeout(pollEvents, 0);
+  schedulePoll();
   return () => {
     callbacks.delete(callback);
     if (!callbacks.size) listeners.delete(name);
-    if (!listeners.size) clearTimeout(timer);
+    schedulePoll(180);
   };
 }
 
@@ -64,8 +96,16 @@ export async function invoke(command, args = {}) {
       return window.api.diskGadgetFit(args.width, args.height);
     case "gadget_open_main":
       return window.api.diskGadgetOpenMain();
-    default:
-      return window.api.diskInvoke(command, normalizeArgs(args));
+    default: {
+      const normalized = normalizeArgs(args);
+      if (!sharedReads.has(command)) return request(command, normalized);
+      const key = JSON.stringify([command, normalized]);
+      if (!requests.has(key)) {
+        const pending = request(command, normalized).finally(() => requests.delete(key));
+        requests.set(key, pending);
+      }
+      return requests.get(key);
+    }
   }
 }
 

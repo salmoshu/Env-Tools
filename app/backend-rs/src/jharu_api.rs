@@ -655,6 +655,7 @@ pub async fn execute(command: &str, args: Value) -> Result<Value, String> {
         "gadget_get" => response(crate::gadget::gadget_get()),
         "gadget_set" => response(crate::gadget::gadget_set(arg(&args, "enabled")?, arg(&args, "mode")?)),
         "gadget_position" => response(crate::gadget::gadget_position(optional(&args, "right")?, optional(&args, "y")?)),
+        "overview_load" => crate::gadget::overview_load().await,
         "gadget_snapshot" => response(crate::gadget::gadget_snapshot().await),
         _ => Err(format!("unknown disk command: {command}")),
     }

@@ -148,6 +148,22 @@ fn drive(dir: Option<&Path>) -> Option<Drive> {
     })
 }
 
+/// The overview graph needs neither process enumeration nor a disk history refresh.
+pub async fn overview_load() -> Result<serde_json::Value, String> {
+    tokio::task::spawn_blocking(|| {
+        static LOAD: std::sync::OnceLock<Mutex<sysinfo::System>> = std::sync::OnceLock::new();
+        let mut sys = LOAD.get_or_init(|| Mutex::new(sysinfo::System::new()))
+            .lock().unwrap_or_else(|e| e.into_inner());
+        sys.refresh_cpu_usage();
+        sys.refresh_memory();
+        serde_json::json!({
+            "cpu": sys.global_cpu_usage(),
+            "memory_used": sys.used_memory(),
+            "memory_total": sys.total_memory(),
+        })
+    }).await.map_err(|e| e.to_string())
+}
+
 fn snapshot_impl(dir: Option<&Path>) -> Snapshot {
     let mut sys = system().lock().unwrap_or_else(|e| e.into_inner());
     sys.refresh_cpu_usage();

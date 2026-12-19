@@ -1,3 +1,4 @@
+import { setHistoryVisible } from "./adapter";
 import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
 import SectionSidebar from "../components/SectionSidebar";
 import { diskNavigation, filterTools } from "./navigation";
@@ -22,10 +23,10 @@ import Python from "./views/Python";
 import Sandboxes from "./views/Sandboxes";
 import Speed from "./views/Speed";
 import Worktrees from "./views/Worktrees";
-import { formatBytes, isWindows } from "./format";
+import { formatBytes, isWindows, isMac } from "./format";
 import { dt, useLang } from "./i18n";
 
-const { main, cleanup, system, groups } = diskNavigation(isWindows);
+const { main, cleanup, system, groups } = diskNavigation(isWindows, isMac);
 const NAV = [{ group: "", items: main }];
 const moreTools = new Set(groups.flatMap(group => group.items.map(item => item.id)));
 
@@ -67,18 +68,23 @@ function WorkspaceTabs({
   );
 }
 
-export default function DiskApp() {
+export default function DiskApp({ active }: { active: boolean }) {
   useLang();
   const [view, setView] = useState("overview");
   const [query, setQuery] = useState("");
   const [cleanupTab, setCleanupTab] = useState("dev");
-  const [appsTab, setAppsTab] = useState("uninstall");
+  const [appsTab, setAppsTab] = useState(system[0].id);
   const [focusDrive, setFocusDrive] = useState<string | undefined>(undefined);
   const scroll = useRef<HTMLDivElement>(null);
   const [moved, setMoved] = useState(0);
   const [released, setReleased] = useState(0);
   const [opened, setOpened] = useState<Set<string>>(() => new Set());
   const activeKey = view === "cleanup" ? `cleanup:${cleanupTab}` : view === "apps" ? `apps:${appsTab}` : view;
+
+  useEffect(() => {
+    setHistoryVisible(active && view === "history");
+    return () => setHistoryVisible(false);
+  }, [active, view]);
 
   const navigate = (next: string, drive?: string) => {
     let destination = next;
@@ -150,7 +156,7 @@ export default function DiskApp() {
             <button className="btn-ghost" onClick={() => setQuery("")}>{dt("Clear search")}</button>
           </div>}
         </div>}
-        {view === "overview" && <Overview onNavigate={navigate} />}
+        {active && view === "overview" && <Overview onNavigate={navigate} />}
         {showCleanup && <section style={{ display: view === "cleanup" ? undefined : "none" }}>
           <WorkspaceTabs label="Cleanup sections" items={cleanup} value={cleanupTab} onChange={setCleanupTab} />
           {kept("cleanup:dev", <DevClean onRecovered={addMoved} />)}
@@ -159,9 +165,9 @@ export default function DiskApp() {
           {kept("cleanup:browsers", <Browsers onRecovered={addMoved} />)}
           {kept("cleanup:junk", <Junk onRecovered={addMoved} />)}
         </section>}
-        {view === "deep" && <DeepClean onRecovered={addMoved} initialDrive={focusDrive} />}
+        {active && view === "deep" && <DeepClean onRecovered={addMoved} initialDrive={focusDrive} />}
         {showApps && <section style={{ display: view === "apps" ? undefined : "none" }}>
-          <WorkspaceTabs label="System sections" items={system} value={appsTab} onChange={setAppsTab} />
+          {system.length > 1 && <WorkspaceTabs label="System sections" items={system} value={appsTab} onChange={setAppsTab} />}
           {kept("apps:uninstall", <Uninstaller onRecovered={addMoved} />)}
           {kept("apps:startup", <Startup />)}
           {kept("apps:system", <SystemSpace onRecovered={addReleased} />)}
@@ -170,7 +176,7 @@ export default function DiskApp() {
         {kept("dupes", <Duplicates onRecovered={addMoved} />)}
         {kept("desktop", <Desktop onRecovered={addMoved} />)}
         {kept("sandboxes", <Sandboxes onRecovered={addMoved} />)}
-        {kept("speed", <Speed />)}
+        {active && view === "speed" && <Speed />}
         {kept("health", <DriveHealth />)}
         {kept("history", <History onRecovered={addReleased} />)}
         {kept("models", <Models onRecovered={addMoved} />)}

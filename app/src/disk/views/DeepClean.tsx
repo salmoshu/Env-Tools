@@ -385,7 +385,7 @@ export default function DeepClean({
                 <button className="btn-ghost sm" onClick={() => reveal(e.path)}>{dt("Show")}</button>
               )}
               {!e.protected && !e.is_virtual && (e.verdict?.clean_here ?? true) && (
-                <button className="btn-clean sm" disabled={scanning || cleaning} onClick={() => setConfirming(e)}>{dt("Clean")}</button>
+                <button className="btn-clean sm" disabled={scanning || cleaning || !e.stamp} onClick={() => setConfirming(e)}>{dt("Clean")}</button>
               )}
             </div>
           </div>

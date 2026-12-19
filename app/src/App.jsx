@@ -2,14 +2,13 @@
 // 其余为全量窗口的分析页）。主窗口左侧边栏导航：Analytics / Tools；悬浮看板
 // 入口为 header 图标按钮（设置齿轮左侧），header 右侧其余为窗口按钮。
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import Titlebar, {
   AnalyticsIcon, BoardIcon, GearIcon, ToolsIcon, useEnvBadge,
 } from "./components/Titlebar.jsx";
 import Dashboard from "./pages/Dashboard.jsx";
 import Board from "./pages/Board.jsx";
 import Tools from "./pages/Tools.jsx";
-import DiskPage, { DiskIcon, DiskGadget } from "./pages/DiskPage.jsx";
 import SettingsPage from "./pages/SettingsPage.jsx";
 import { t, useLang } from "./i18n.js";
 import { showToast, ToastStack } from "./toast.jsx";
@@ -18,6 +17,13 @@ import { dismissInstallResult, useInstallState } from "./installState.js";
 import {
   activateOnKeys, applyTheme, readDisplaySelection, readThemePreference, resolvedTheme, watchExternalTheme,
 } from "./utils.js";
+
+function DiskIcon() {
+  return <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4"><circle cx="8" cy="8" r="6.5" /><circle cx="8" cy="8" r="1.5" fill="currentColor" stroke="none" /></svg>;
+}
+
+const DiskPage = lazy(() => import("./pages/DiskPage.jsx"));
+const DiskGadget = lazy(() => import("./pages/DiskPage.jsx").then(m => ({ default: m.DiskGadget })));
 
 function currentRoute() {
   const hash = window.location.hash.replace(/^#\/?/, "");
@@ -31,6 +37,8 @@ function currentRoute() {
 
 export default function App() {
   const [route, setRoute] = useState(currentRoute);
+  const [diskOpened, setDiskOpened] = useState(false);
+  useEffect(() => { if (route === "disk") setDiskOpened(true); }, [route]);
   const [lastPayload, setLastPayload] = useState(null);
   const [refreshing, setRefreshing] = useState(false);
   const [maximized, setMaximized] = useState(false);
@@ -167,7 +175,7 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKey, true);
   }, [triggerRefresh]);
 
-  if (route === "disk-gadget") return <DiskGadget />;
+  if (route === "disk-gadget") return <Suspense fallback={null}><DiskGadget /></Suspense>;
   if (route === "board") return <Board lastPayload={lastPayload} refreshing={refreshing} onRefresh={triggerRefresh} />;
 
   return (
@@ -217,7 +225,11 @@ export default function App() {
             />
           </div>
           <div className="page-scroll disk-page-scroll" style={{ display: route === "disk" ? undefined : "none" }}>
-            <DiskPage />
+            {(diskOpened || route === "disk") && (
+              <Suspense fallback={<div className="status">{t("state.loading")}</div>}>
+                <DiskPage active={route === "disk"} />
+              </Suspense>
+            )}
           </div>
           </div>
         </div>

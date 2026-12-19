@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { invoke } from "../adapter";
-import { formatBytes, isWindows } from "../format";
+import { formatBytes, isWindows, isMac } from "../format";
 import { squarify } from "../components/squarify";
 import { dt, useLang } from "../i18n";
 
@@ -44,6 +44,7 @@ interface Quick {
 }
 
 interface Source {
+  approximate: boolean;
   id: string;
   label: string;
   tab: string;
@@ -196,7 +197,7 @@ export default function Overview({ onNavigate }: { onNavigate: (view: string, dr
 
   useEffect(() => {
     invoke<Quick>("overview_quick").then(setQuick).catch((e) => setError(String(e)));
-    invoke<Source[]>("overview_cleanable").then(setSources).catch(() => setSources([]));
+    invoke<Source[]>("overview_cleanable").then(setSources).catch((e) => setError(String(e)));
   }, []);
 
   useEffect(() => {
@@ -209,6 +210,10 @@ export default function Overview({ onNavigate }: { onNavigate: (view: string, dr
 
   useEffect(() => {
     if (!drive) return;
+    if (quick?.drives.some(d => d.system && d.mount === drive)) {
+      setMaps(prev => ({ ...prev, [drive]: quick.system_map }));
+      return;
+    }
     let cancelled = false;
     invoke<Quick["system_map"]>("overview_map", { root: drive })
       .then((map) => {
@@ -220,15 +225,18 @@ export default function Overview({ onNavigate }: { onNavigate: (view: string, dr
     return () => {
       cancelled = true;
     };
-  }, [drive]);
+  }, [drive, quick]);
 
   useEffect(() => {
     let alive = true;
+    let pending = false;
     const tick = () => {
-      if (document.hidden) return;
-      invoke<Live>("gadget_snapshot")
+      if (document.hidden || pending) return;
+      pending = true;
+      invoke<Live>("overview_load")
         .then((s) => alive && setLive((l) => [...l.slice(-29), s]))
-        .catch(() => {});
+        .catch(() => {})
+        .finally(() => { pending = false; });
     };
     tick();
     const id = window.setInterval(tick, 2000);
@@ -247,6 +255,7 @@ export default function Overview({ onNavigate }: { onNavigate: (view: string, dr
   const selectedMap = selectedDrive ? maps[selectedDrive.mount] : null;
   const firstFull = [...fixed].filter((d) => d.days_until_full !== null).sort((a, b) => a.days_until_full! - b.days_until_full!)[0];
   const fullest = firstFull ?? [...fixed].sort((a, b) => pct(b.used, b.total) - pct(a.used, a.total))[0];
+  const approximate = sources?.some(s => s.approximate && s.safe > 0);
   const safeNow = (sources ?? []).filter((s) => ["dev", "models", "appdata"].includes(s.id)).reduce((n, s) => n + s.safe, 0);
   const safeItems = (sources ?? []).filter((s) => ["dev", "models", "appdata"].includes(s.id) && s.safe > 0).length;
   const now = live[live.length - 1];
@@ -276,7 +285,7 @@ export default function Overview({ onNavigate }: { onNavigate: (view: string, dr
         </div>
         <div className="ov-card ov-rise">
           <span className="ov-k">{dt("Safe to clean now")}</span>
-          <span className="ov-big ov-mono t-safe-text">{sources ? formatBytes(safeNow) : dt("…")}</span>
+          <span className="ov-big ov-mono t-safe-text">{sources ? (approximate ? "≈ " : "") + formatBytes(safeNow) : dt("…")}</span>
           <span className="ov-k">{sources ? (safeNow > 0 ? dt("in {n} places, comes back by itself", { n: safeItems }) : dt("nothing right now")) : dt("checking your caches…")}</span>
         </div>
         <div className="ov-card ov-rise">
@@ -368,9 +377,9 @@ export default function Overview({ onNavigate }: { onNavigate: (view: string, dr
         <div className="ov-card">
           <div className="ov-card-head">
             <span className="ov-k">{dt("Recently cleaned")}</span>
-            <button className="btn-ghost sm" onClick={() => onNavigate("bin")}>
+            {(isWindows || isMac) && <button className="btn-ghost sm" onClick={() => onNavigate("bin")}>
               {dt("Restore from the {bin}", { bin: dt(BIN) })}
-            </button>
+            </button>}
           </div>
           {quick && quick.recent.length === 0 && <span className="ov-k">{dt("Nothing yet. What Env-Tools moves to the {bin} is listed here.", { bin: dt(BIN) })}</span>}
           <ul className="ov-recent">
@@ -389,10 +398,10 @@ export default function Overview({ onNavigate }: { onNavigate: (view: string, dr
 
       <div className="ov-actions">
         <button className="ov-primary" onClick={() => onNavigate("dev")}>
-          {safeNow > 0 ? dt("Clean {size} safely", { size: formatBytes(safeNow) }) : dt("Open Dev clean")}
+          {safeNow > 0 ? dt("Clean {size} safely", { size: (approximate ? "≈ " : "") + formatBytes(safeNow) }) : dt("Open Dev clean")}
         </button>
         <button onClick={() => onNavigate("history")}>{dt("See what grew")}</button>
-        <button onClick={() => onNavigate("bin")}>{dt(BIN)}</button>
+        {(isWindows || isMac) && <button onClick={() => onNavigate("bin")}>{dt(BIN)}</button>}
         <button onClick={() => onNavigate("deep", selectedDrive?.mount)}>{dt("Space analysis")}</button>
       </div>
     </>

@@ -21,7 +21,7 @@ function Check() {
   );
 }
 
-export default function Select({ value, onChange, options, className = "", ariaLabel, align = "left", disabled = false, onOpenChange }) {
+export default function Select({ value, onChange, options, className = "", ariaLabel, align = "left", disabled = false, onOpenChange = undefined }) {
   const entries = (options || []).map((option) =>
     Array.isArray(option) ? { value: option[0], label: option[1] } : option);
   const selected = entries.find((entry) => entry.value === value) || entries[0];

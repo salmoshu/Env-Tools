@@ -595,7 +595,7 @@ pub fn parse_csv(text: &str) -> Vec<Vec<String>> {
     rows
 }
 
-#[derive(Debug, PartialEq, Eq, Clone)]
+#[derive(Debug, PartialEq, Eq, Clone, Deserialize)]
 pub struct TaskRow {
     /// Full path, `\Folder\Name`.
     pub path: String,
@@ -1568,25 +1568,44 @@ mod win {
     }
 
     pub(super) fn scheduled_tasks(notes: &mut Vec<String>, hidden: &mut usize) -> Vec<Raw> {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let output = std::process::Command::new("schtasks")
-            .args(["/query", "/fo", "csv", "/v"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
-        let text = match output {
-            Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
-            Ok(_) | Err(_) => {
-                notes.push("Scheduled tasks could not be listed (schtasks failed), so tasks that start at sign-in are not shown.".into());
-                return vec![];
+        use std::time::Duration;
+        // Query trigger classes rather than localized display strings. Keep a
+        // bounded CSV fallback for older hosts without the ScheduledTasks module.
+        let script = r#"
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$rows = @(foreach ($task in (Get-ScheduledTask)) {
+    if (!($task.Triggers | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_TaskLogonTrigger' -and $_.Enabled -ne $false })) { continue }
+    $action = $task.Actions | Where-Object Execute | Select-Object -First 1
+    $cmd = if ($action) { ('"' + $action.Execute.Trim('"') + '" ' + $action.Arguments).Trim() } else { '' }
+    [pscustomobject]@{
+        path = $task.TaskPath + $task.TaskName
+        command = $cmd
+        enabled = [bool]$task.Settings.Enabled
+        run_as = [string]$task.Principal.UserId
+    }
+})
+ConvertTo-Json -InputObject $rows -Compress
+"#;
+        let rows = crate::system_space::query_windows(script, Duration::from_secs(12))
+            .and_then(|text| serde_json::from_str::<Vec<TaskRow>>(&text).ok());
+        let legacy = rows.is_none();
+        let tasks = match rows {
+            Some(tasks) => tasks,
+            None => {
+                let Some(text) = crate::system_space::query_windows_csv(Duration::from_secs(5)) else {
+                    notes.push("Scheduled tasks could not be listed in time. Sign-in tasks may be missing.".into());
+                    return vec![];
+                };
+                let parsed = parse_schtasks(&text);
+                if !parsed.english && text.lines().count() > 3 {
+                    notes.push("Windows did not return structured task data. Some sign-in tasks may be missing.".into());
+                }
+                parsed.tasks
             }
         };
-        let parsed = parse_schtasks(&text);
-        if !parsed.english && text.lines().count() > 3 {
-            notes.push("Scheduled tasks are recognised by their English schedule names, so tasks that start at sign-in may be missing on a Windows set to another language.".into());
-        }
         let mut raws = vec![];
-        for t in parsed.tasks {
+        for t in tasks {
             if is_windows_system_task(&t.path) {
                 *hidden += 1;
                 continue;
@@ -1597,7 +1616,7 @@ mod win {
             // look like a missing program, so those are left unknown.
             let (target, exists) = if t.command.is_empty() || t.command.eq_ignore_ascii_case("com handler") || t.command == "N/A" {
                 (None, None)
-            } else if !t.command.is_ascii() {
+            } else if legacy && !t.command.is_ascii() {
                 (resolve_on_disk(&t.command).0, None)
             } else {
                 resolve_on_disk(&t.command)
@@ -2009,6 +2028,16 @@ Second line of the comment.","Enabled","Disabled","Stop On Battery Mode","me","D
         assert_eq!(parsed.tasks[1].run_as, "SYSTEM");
         assert!(is_windows_system_task(&parsed.tasks[1].path));
         assert!(!is_windows_system_task(&parsed.tasks[0].path));
+    }
+
+    #[test]
+    fn structured_logon_tasks_preserve_localized_paths_and_disabled_state() {
+        let tasks: Vec<TaskRow> = serde_json::from_str(
+            r#"[{"path":"\\常用\\同步","command":"\"C:\\程序 目录\\同步.exe\"","enabled":false,"run_as":"用户"}]"#
+        ).unwrap();
+        assert_eq!(tasks[0].path, r"\常用\同步");
+        assert!(!tasks[0].enabled);
+        assert_eq!(tasks[0].command, r#""C:\程序 目录\同步.exe""#);
     }
 
     #[test]

@@ -219,6 +219,7 @@ fn quick_impl(dir: Option<&Path>, now: u64) -> Quick {
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct Source {
+    pub approximate: bool,
     pub id: String,
     pub label: String,
     /// The tab that cleans it.
@@ -239,7 +240,7 @@ fn add(s: &mut Source, safety: Safety, bytes: u64) {
 }
 
 fn source(id: &str, label: &str, tab: &str) -> Source {
-    Source { id: id.into(), label: label.into(), tab: tab.into(), safe: 0, caution: 0, risky: 0, items: 0 }
+    Source { approximate: false, id: id.into(), label: label.into(), tab: tab.into(), safe: 0, caution: 0, risky: 0, items: 0 }
 }
 
 fn cleanable_impl() -> Vec<Source> {
@@ -252,6 +253,7 @@ fn cleanable_impl() -> Vec<Source> {
             Category::MlModels => &mut models,
             Category::AppData => &mut app,
         };
+        target.approximate |= !f.reclaimable_exact;
         add(target, f.safety, f.reclaimable_bytes);
     }
     let mut out = vec![dev, models, app];
@@ -268,6 +270,7 @@ fn cleanable_impl() -> Vec<Source> {
         }
     }
 
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     if let Ok(bin) = crate::bin::list_report() {
         let mut s = source("bin", bin.bin_name.as_str(), "bin");
         for i in &bin.items {

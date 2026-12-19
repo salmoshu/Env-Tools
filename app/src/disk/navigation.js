@@ -1,4 +1,4 @@
-export function diskNavigation(windows) {
+export function diskNavigation(windows, mac = false) {
   const main = [
     { id: "overview", label: "Overview", icon: "◎" },
     { id: "cleanup", label: "Cleanup center", icon: "✦" },
@@ -37,7 +37,14 @@ export function diskNavigation(windows) {
       { id: "worktrees", label: "Git worktrees", icon: "⑂", sub: "Merged spare checkouts" },
     ] },
   ];
-  return { main, cleanup, system, groups };
+  if (windows || mac) return { main, cleanup, system, groups };
+  // The Linux backend supports moving to Trash, but cannot list/restore it or manage app registrations.
+  return {
+    main: main.filter(item => item.id !== "bin").map(item =>
+      item.id === "apps" ? { ...item, label: "System space" } : item),
+    cleanup, system: system.filter(item => item.id === "system"),
+    groups: groups.map(group => ({ ...group, items: group.items.filter(item => item.id !== "sandboxes") })),
+  };
 }
 
 export function filterTools(groups, query, translate) {
