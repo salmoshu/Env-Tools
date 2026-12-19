@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { invoke } from "../adapter";
+import { invoke, invokeWithPreview } from "../adapter";
 import { formatBytes, isWindows } from "../format";
 import type { Reason, Safety } from "../types";
 import { dt, useLang } from "../i18n";
@@ -80,7 +80,7 @@ export default function Startup() {
   const [outcome, setOutcome] = useState<{ enable: boolean; result: StartupOutcome } | null>(null);
 
   const { scanning, error, setError, scan, refreshAfter } = useDiskScan(async () => {
-    const r = await invoke<StartupReport>("startup_scan");
+    const r: StartupReport = await invokeWithPreview("startup_scan", "startup-scan-preview", setReport);
     setReport(r);
     // Only entries whose program is gone are preselected.
     setSelected(
@@ -262,6 +262,7 @@ export default function Startup() {
           <p>{dt("Reading startup entries, shortcuts and scheduled tasks…")}</p>
         </div>
       )}
+      {scanning && report?.supported && <div className="banner-info" role="status">{dt("Finishing the startup scan…")}</div>}
 
       {report && !report.supported && (
         <div className="banner-info">{dt("Startup apps are only listed on Windows and macOS.")}</div>

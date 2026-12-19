@@ -306,11 +306,12 @@ export default function Overview({ onNavigate }: { onNavigate: (view: string, dr
               <button
                 key={d.mount}
                 type="button"
-                className={`ov-drive${selectedDrive?.mount === d.mount ? " is-active" : ""}`}
+                className="ov-drive"
                 title={dt(d.forecast)}
                 aria-pressed={selectedDrive?.mount === d.mount}
                 onClick={() => setDrive(d.mount)}
               >
+                <span className="ov-drive-check" aria-hidden="true" />
                 <Ring value={pct(d.used, d.total)} tone={driveTone(d)} label={`${pct(d.used, d.total)}%`} />
                 <strong>{d.mount}</strong>
                 <span className="ov-k">{dt("{size} free", { size: formatBytes(d.free) })}</span>

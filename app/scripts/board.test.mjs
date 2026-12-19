@@ -31,12 +31,12 @@ test("悬浮窗可单独筛选 Agent，切换不会写回设置页的勾选", ()
   assert.deepEqual(fallback.visible, [codex, kimi]);
 });
 
-test("暂时取数失败时保留显示设置，已移除的 Agent 不会让看板一直空白", () => {
+test("已选账号暂时缺失时也不回退显示未勾选的 Agent", () => {
   const prefs = { ...display, enabled: new Set([glm.provider]) };
   const errors = [{ provider: glm.provider, error: "timeout" }];
   assert.deepEqual(boardQuotaView([kimi], "", prefs, errors).visible, []);
   assert.deepEqual(boardQuotaView([kimi, glm], "", prefs).visible, [glm]);
-  assert.deepEqual(boardQuotaView([kimi], "", prefs).visible, [kimi]);
+  assert.deepEqual(boardQuotaView([kimi], "", prefs).visible, []);
 });
 
 test("看板的缺失读数不冒充 0%，显示值与进度条宽度都限制在 0–100", () => {

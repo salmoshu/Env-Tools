@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { invoke, listen, type UnlistenFn } from "../adapter";
+import { invoke, invokeWithPreview, listen, type UnlistenFn } from "../adapter";
 import { formatBytes, isWindows } from "../format";
 import ConfirmClean from "../components/ConfirmClean";
 import type { AppInfo, CleanOutcome, LeftoverEntry } from "../types";
@@ -35,6 +35,7 @@ export default function Uninstaller({ onRecovered }: { onRecovered: (bytes: numb
   const [uninstallMode, setUninstallMode] = useState<"direct" | "settings" | "searching" | "manual">("direct");
   const selection = useRef(0);
   const selectedRef = useRef<AppInfo | null>(null);
+  const removalsDuringScan = useRef<Set<string> | null>(null);
   selectedRef.current = selected;
 
   const closePanel = () => {
@@ -47,7 +48,18 @@ export default function Uninstaller({ onRecovered }: { onRecovered: (bytes: numb
 
   const { scanning, error, setError, scan, refreshAfter } = useDiskScan(async () => {
     closePanel();
-    setApps(await invoke<AppInfo[]>("list_apps"));
+    if (!isWindows) {
+      setApps(await invoke<AppInfo[]>("list_apps"));
+      return;
+    }
+    const removed = new Set<string>();
+    removalsDuringScan.current = removed;
+    const show = (rows: AppInfo[]) => setApps(() => rows.filter(app => !removed.has(appKey(app))));
+    try {
+      show(await invokeWithPreview("list_apps", "app-list-preview", show));
+    } finally {
+      removalsDuringScan.current = null;
+    }
   });
   const busy = working || scanning || uninstallMode === "searching";
 
@@ -67,6 +79,7 @@ export default function Uninstaller({ onRecovered }: { onRecovered: (bytes: numb
         return next;
       });
       if (result.removed) {
+        removalsDuringScan.current?.add(key);
         setApps(prev => prev?.filter(app => appKey(app) !== key) ?? null);
         setOperations(prev => {
           const next = { ...prev };
@@ -276,7 +289,7 @@ export default function Uninstaller({ onRecovered }: { onRecovered: (bytes: numb
           <h2 className="view-title">{dt("Uninstall apps")}</h2>
           <p className="view-sub">{dt(isWindows ? "Uninstall apps or review related data separately." : "Remove an app together with everything it left behind")}</p>
         </div>
-        <button className="btn" onClick={scan} disabled={working || uninstallMode === "searching" || confirming != null}>
+        <button className="btn" onClick={scan} disabled={busy || confirming != null}>
           {dt(scanning ? "Scanning…" : "Rescan")}
         </button>
       </div>
@@ -300,6 +313,7 @@ export default function Uninstaller({ onRecovered }: { onRecovered: (bytes: numb
           <p>{dt("Listing installed apps and their sizes…")}</p>
         </div>
       )}
+      {scanning && apps && <div className="banner-info" role="status">{dt("Measuring app and data sizes…")}</div>}
 
       {isWindows && uninstallable.length > 0 && (
         <div className="uninstall-batch">
@@ -313,7 +327,7 @@ export default function Uninstaller({ onRecovered }: { onRecovered: (bytes: numb
             />
             <span>{markedApps.length ? dt("{n} selected", { n: markedApps.length }) : dt("Select apps to uninstall together")}</span>
           </label>
-          <button className="btn-danger" disabled={!markedApps.length || confirming != null} onClick={() => setConfirming("batch")}>
+          <button className="btn-danger" disabled={busy || !markedApps.length || confirming != null} onClick={() => setConfirming("batch")}>
             {dt("Uninstall selected ({n})", { n: markedApps.length })}
           </button>
         </div>
@@ -338,7 +352,7 @@ export default function Uninstaller({ onRecovered }: { onRecovered: (bytes: numb
                     onChange={() => toggleApp(app)}
                   />
                 )}
-                <button className="app-row-main" disabled={working} onClick={() => select(app)}>
+                <button className="app-row-main" disabled={busy} onClick={() => select(app)}>
                   <span className="finding-name">{app.name}</span>
                   {app.version && <span className="badge stale">{dt("v")}{app.version}</span>}
                   {app.last_used_days != null && app.last_used_days > 90 && (
@@ -350,7 +364,7 @@ export default function Uninstaller({ onRecovered }: { onRecovered: (bytes: numb
                     </span>
                   )}
                   <span className="app-size">
-                    {formatBytes(app.size_bytes)}
+                    {scanning && app.size_bytes === 0 ? "—" : formatBytes(app.size_bytes)}
                     {app.data_bytes > 0 && (
                       <span className="app-data">{dt(" + {size} data", { size: formatBytes(app.data_bytes) })}</span>
                     )}

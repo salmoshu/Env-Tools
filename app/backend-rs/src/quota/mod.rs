@@ -49,6 +49,7 @@ pub use codex::normalize_codex;
 pub use codex_appserver::to_wham_shape;
 #[cfg(test)]
 pub use deepseek::normalize_deepseek;
+pub(crate) use deepseek::weekly_spend;
 #[cfg(test)]
 pub use glm::{normalize_glm, normalize_glm_subscription};
 #[cfg(test)]

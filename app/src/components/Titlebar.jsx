@@ -107,10 +107,14 @@ export function ToolsIcon() {
   );
 }
 
-export default function Titlebar({ title, version, envBadge, maximized, onToggleMaximize, children }) {
+export default function Titlebar({ title, version, envBadge, maximized, onToggleMaximize, onLogoClick, children }) {
   return (
     <div className="titlebar">
-      <span className="logo"><BrandMark size={18} /></span>
+      {onLogoClick ? (
+        <button type="button" className="logo logo-button" title={t("tip.backMain")} aria-label={t("tip.backMain")} onClick={onLogoClick}>
+          <BrandMark size={18} />
+        </button>
+      ) : <span className="logo"><BrandMark size={18} /></span>}
       {title ? <span className="title">{title}</span> : null}
       {version ? <span className="title-version">v{version}</span> : null}
       {envBadge ? <span className="env-badge">{envBadge}</span> : null}

@@ -210,6 +210,15 @@ v0.8.8 起支持 DeepSeek Harness（dsh）：自动扫描 `$DSH_HOME`（未设�
 用量，并以独立 `DeepSeek Harness` agent 展示。旧格式或未压缩的 `.jsonl`
 同样支持；WSL 目标会读取对应用户主目录下的 `.dsh`。
 
+v0.8.9 起支持 Pi Coding Agent。Env-Tools
+从 `~/.pi/agent/sessions` 读取会话头和用量记录，将 Pi 单独列入 Agent 筛选、会话历史和
+Token 速率。Windows 本机和 Linux 后端也可通过 `PI_CODING_AGENT_SESSION_DIR`
+或 `PI_CODING_AGENT_DIR` 指向自定义目录。Windows 下选择 WSL 目标时读取对应用户的默认目录。
+[Pi 会话格式](https://docs.pi.dev/latest/session-format)
+
+- 周窗口额度按所选账号、周起始日和日期范围绘制本地历史。选择 DeepSeek 时，显示
+  按余额净减少估算的金额及原币种。周金额从 v0.8.9 的采样开始累积，每笔余额变化计入
+  观察当天。已有累计金额接续显示。
 - KPI 卡片包括近 7 天 token、今日 token、今日缓存命中率和 Token 速率。
   速率卡约每 5 秒独立读取活跃日志，用最近 30 秒内已完成请求的输出 token 与
   生成时长之和计算短窗平均速率，避免单次请求让数字频繁跳动，同时及时跟随
@@ -218,6 +227,8 @@ v0.8.8 起支持 DeepSeek Harness（dsh）：自动扫描 `$DSH_HOME`（未设�
   卡片足够宽时显示项目、`Agent/模型` 与速率，窄窗口只显示项目和速率。
   同名项目以 #1/#2 区分，悬浮可查看完整会话 ID。Agent 取实际产生会话的 CLI
   （如 `Kimi Code/k3.1-pro`），不取自定义模型名里的计费前缀。
+  会话工作目录缺失时补查 Mira、T3 Code 和 Orca 的本地会话元数据。Mira 会话优先
+  显示项目名，其次显示 Bot 名称，最后回退到 Mira。
 - 图表：每日 token 趋势（input/output/cacheRead/cacheCreation 堆叠）、今日按
   小时趋势、模型占比（Top 8 + 其他）、每日 × 模型堆叠、缓存命中率折线、项目
   排行 Top 15（按会话工作目录聚合）、GitHub 风格近一年活动日历。每日 Token

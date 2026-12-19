@@ -1925,17 +1925,16 @@ html[data-theme="dark"] .jharu-root{
   margin-bottom: 12px;
 }
 .jharu-root .ov-drives{
-  display: flex;
-  justify-content: space-around;
-  flex-wrap: wrap;
-  gap: 10px;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 104px), 1fr));
+  gap: 8px;
 }
 .jharu-root .ov-drive{
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 1px;
-  min-width: 90px;
+  gap: 2px;
+  min-width: 0;
 }
 .jharu-root .ov-ring-track, .jharu-root .ov-ring-fill{
   fill: none;
@@ -3263,21 +3262,46 @@ body.disk-gadget-window { background: transparent !important; }
 
 /* Clickable drive cards in Overview */
 .jharu-root .ov-drive {
-  border: 0;
-  border-radius: 10px;
-  padding: 8px 10px;
-  background: transparent;
+  position: relative;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 12px 7px 9px;
+  background: var(--surface);
   color: inherit;
   font: inherit;
   cursor: pointer;
-  transition: background 0.15s ease, box-shadow 0.15s ease;
+  transition: background 0.15s ease, border-color 0.15s ease;
 }
 .jharu-root .ov-drive:hover {
   background: var(--surface-2);
 }
-.jharu-root .ov-drive.is-active {
-  background: var(--accent-bg);
-  box-shadow: inset 0 0 0 1px var(--accent);
+.jharu-root .ov-drive[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--accent) 9%, var(--surface));
+  border-color: color-mix(in srgb, var(--accent) 52%, var(--border));
+}
+.jharu-root .ov-drive-check {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  display: grid;
+  place-items: center;
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  background: var(--accent);
+  color: var(--sidebar-bg);
+  visibility: hidden;
+}
+.jharu-root .ov-drive[aria-pressed="true"] .ov-drive-check {
+  visibility: visible;
+}
+.jharu-root .ov-drive-check::after {
+  content: "";
+  width: 4px;
+  height: 7px;
+  border: solid currentColor;
+  border-width: 0 1.5px 1.5px 0;
+  transform: translateY(-1px) rotate(45deg);
 }
 .jharu-root .ov-drive:focus-visible,
 .jharu-root .deep-drive:focus-visible {
@@ -3329,3 +3353,47 @@ body.disk-gadget-window { background: transparent !important; }
   opacity: 0.55;
   cursor: default;
 }
+
+.jharu-root .disk-workspace-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  overflow-x: auto;
+  margin: 0 0 20px;
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  background: var(--surface-2);
+  width: fit-content;
+  max-width: 100%;
+}
+.jharu-root .disk-workspace-tabs button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  flex: none;
+  min-height: 32px;
+  padding: 5px 12px;
+  border-color: transparent;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+.jharu-root .disk-workspace-tabs button:hover:not(:disabled) {
+  background: var(--surface);
+  color: var(--text);
+}
+.jharu-root .disk-workspace-tabs button.active {
+  background: var(--surface);
+  border-color: var(--border);
+  color: var(--accent);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
+  font-weight: 600;
+}
+.jharu-root .disk-workspace-tabs button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.jharu-root .disk-workspace-panel { min-width: 0; }

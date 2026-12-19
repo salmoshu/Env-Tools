@@ -29,6 +29,7 @@ import { agentProviderKey, matchesViewedAccount, useAgentAccountStates } from ".
 import {
   compactQuotaEstimateCache, mergeQuotaEstimate, quotaAmountText, quotaEstimateRequest, quotaEstimateResult, quotaEstimateView,
 } from "../quotaEstimate.js";
+import { quotaWeeklyChoices, quotaWeeklySnapshot } from "../quotaProviders.js";
 import { t, useLang } from "../i18n.js";
 import { useInstallState, setInstallResult, upgradingTargets as getUpgradingTargets } from "../installState.js";
 
@@ -69,14 +70,14 @@ const ANALYTICS_VIEW_KEY = "ai-usage-monitor.analytics-view";
 const ANALYTICS_VIEWS = ["overview", "trends", "projects", "sessions"];
 const ANALYTICS_NAV = [
   { group: "", items: [
-    { id: "overview", icon: "◎", label: "dash.navOverview", sub: "dash.navOverviewSub" },
+    { id: "overview", icon: "◎", label: "dash.navOverview" },
   ] },
   { group: "dash.navGroupUsage", items: [
-    { id: "trends", icon: "↗", label: "dash.navTrends", sub: "dash.navTrendsSub" },
-    { id: "projects", icon: "▥", label: "dash.navProjects", sub: "dash.navProjectsSub" },
+    { id: "trends", icon: "↗", label: "dash.navTrends" },
+    { id: "projects", icon: "▥", label: "dash.navProjects" },
   ] },
   { group: "dash.navGroupDetail", items: [
-    { id: "sessions", icon: "≣", label: "dash.navSessions", sub: "dash.navSessionsSub" },
+    { id: "sessions", icon: "≣", label: "dash.navSessions" },
   ] },
 ];
 const SESSION_GROUP_OPTIONS = ["none", "project", "agent"];
@@ -237,38 +238,42 @@ const QUOTA_WEEKLY_WINDOWS = [
   { field: "five_hour", label: "5h", color: "var(--c-output)", dash: "2 4" },
 ];
 
-function QuotaWeeklyCard({ target, weekStart, accounts, visible, period }) {
+function QuotaWeeklyCard({ target, weekStart, accounts, selected, visible, period }) {
   const [snapshot, setSnapshot] = useState(null);
-  const [provider, setProvider] = useState(() => {
-    try {
-      const saved = localStorage.getItem(QUOTA_WEEKLY_PROVIDER_KEY);
-      return ["kimi", "codex", "glm"].includes(saved) ? saved : "kimi";
-    } catch { return "kimi"; }
+  const [refreshing, setRefreshing] = useState(false);
+  const [preferred, setPreferred] = useState(() => {
+    try { return localStorage.getItem(QUOTA_WEEKLY_PROVIDER_KEY) || ""; } catch { return ""; }
   });
-  const providerName = { kimi: "Kimi Code", codex: "OpenAI Codex", glm: "GLM" }[provider];
-  const account = accounts.find((item) => item.provider === providerName);
+  const { options, provider, account } = quotaWeeklyChoices(accounts, selected, preferred);
+  const showSpend = provider === "deepseek";
   const accountId = account ? agentAccountId(account) : null;
   const queryKey = accountId ? JSON.stringify([target, provider, accountId, weekStart, period]) : null;
   useEffect(() => {
-    if (!visible || !queryKey) return;
+    if (!visible || !queryKey) {
+      setRefreshing(false);
+      return;
+    }
     let cancelled = false;
     let pending = false;
     const refresh = async () => {
       if (pending || cancelled) return;
       pending = true;
+      setRefreshing(true);
       let result;
       try {
         result = window.api.getQuotaWeekly
           ? await window.api.getQuotaWeekly(target, provider, accountId, weekStart, period)
           : { ok: false, unsupported: true };
-      } catch {} finally { pending = false; }
+      } catch {} finally {
+        pending = false;
+        if (!cancelled) setRefreshing(false);
+      }
       if (cancelled) return;
       if (result?.ok && Array.isArray(result.weeks)) {
-        setSnapshot({ key: queryKey, weeks: result.weeks, references: result.references });
+        setSnapshot({ key: queryKey, weeks: result.weeks, references: result.references, currency: result.currency });
       } else if (result?.unsupported) {
         setSnapshot({ key: queryKey, unsupported: true });
       } else {
-        // Keep the last good history only for this exact account and source.
         setSnapshot((previous) =>
           previous?.key === queryKey && previous.weeks ? previous : { key: queryKey, failed: true });
       }
@@ -278,9 +283,14 @@ function QuotaWeeklyCard({ target, weekStart, accounts, visible, period }) {
     const off = window.api.onAnalyticsInvalidated(refresh);
     return () => { cancelled = true; clearInterval(timer); off?.(); };
   }, [target, provider, accountId, weekStart, queryKey, visible, period]);
-  const currentSnapshot = snapshot?.key === queryKey ? snapshot : null;
+  const currentSnapshot = quotaWeeklySnapshot(snapshot, queryKey);
   const weeks = currentSnapshot?.weeks || [];
-  const series = QUOTA_WEEKLY_WINDOWS.map(({ field, label, color }) => ({
+  const currency = currentSnapshot?.currency === "USD" ? "USD" : "CNY";
+  const money = useMemo(() => new Intl.NumberFormat(undefined, { style: "currency", currency }).format, [currency]);
+  const series = showSpend ? [{
+    label: t("dash.quotaWeeklySpend"), color: "var(--c-input)",
+    data: weeks.map((week) => Number.isFinite(week.spent) ? week.spent : null),
+  }].filter((item) => item.data.some((value) => value !== null)) : QUOTA_WEEKLY_WINDOWS.map(({ field, label, color }) => ({
     label, color, data: weeks.map((week) => {
       const total = week[field]?.total;
       return Number.isFinite(total) && total > 0 ? total : null;
@@ -293,7 +303,8 @@ function QuotaWeeklyCard({ target, weekStart, accounts, visible, period }) {
     const count = reference.rejected > 0 ? `${reference.windows}/${reference.windows + reference.rejected}` : reference.windows;
     return [{
       label, color, dash, value: reference.total,
-      summary: t("dash.quotaWeeklyReference").replace("{window}", label),
+      summary: t("dash.quotaWeeklyReference").replace("{window}", label) +
+        (field === "seven_day" ? t("dash.quotaWeeklyEstimateNote") : ""),
       hint: [references.plan, t("dash.quotaWeeklyReferenceWindows").replace("{n}", count)].filter(Boolean).join(" · "),
     }];
   });
@@ -301,43 +312,53 @@ function QuotaWeeklyCard({ target, weekStart, accounts, visible, period }) {
   const emptyMessage = !account ? "dash.quotaWeeklyNoAccount"
     : !currentSnapshot ? "state.loading"
       : currentSnapshot.unsupported ? "dash.quotaWeeklyUnsupported"
-        : currentSnapshot.failed ? "dash.quotaWeeklyFailed" : "dash.quotaWeeklyNoEstimate";
+        : currentSnapshot.failed ? "dash.quotaWeeklyFailed"
+          : showSpend ? "dash.quotaWeeklyNoSpend" : "dash.quotaWeeklyNoEstimate";
   const crossesYears = weeks[0]?.start.slice(0, 4) !== weeks.at(-1)?.end.slice(0, 4);
+  if (!options.length) return null;
   return (
-    <section className="card quota-weeks">
+    <section className="card quota-weeks" aria-busy={refreshing}>
       <div className="card-head-row">
         <h2>{t("dash.quotaWeekly")}</h2>
         <div className="card-head-actions">
+          <span
+            className={`quota-weeks-refresh${refreshing ? " active" : ""}`}
+            role={refreshing ? "status" : undefined}
+            aria-label={refreshing ? t("state.loading") : undefined}
+          ><RefreshIcon spinning={refreshing} /></span>
           {accountName ? <span className="quota-weeks-account" title={accountName}>{accountName}</span> : null}
           <Select
             value={provider}
             ariaLabel={t("dash.quotaWeeklyProvider")}
             align="right"
             onChange={(value) => {
-              setProvider(value);
+              setPreferred(value);
               try { localStorage.setItem(QUOTA_WEEKLY_PROVIDER_KEY, value); } catch {}
             }}
-            options={[["kimi", "Kimi"], ["codex", "Codex"], ["glm", "GLM"]]}
+            options={options.map((item) => [item.key, item.label])}
           />
         </div>
       </div>
       {series.length || refLines.length ? <GroupedBars
-        key={queryKey}
         className="tall"
         zoomable
         labels={weeks.map((w) => crossesYears ? w.start : w.start.slice(5))}
         series={series}
         refLines={refLines}
+        formatValue={showSpend ? money : undefined}
         columnTip={(i) => {
           const week = weeks[i];
           const range = `${week.start} – ${week.end}`;
           const current = week.current ? ` · ${t("dash.quotaWeekCurrent")}` : "";
           const details = series.map(({ label, color, data }) => data[i] == null
-            ? "" : tipRow(label, `≈ ${fmtTokens(data[i])}`, color)).join("");
+            ? "" : tipRow(label, `≈ ${showSpend ? money(data[i]) : fmtTokens(data[i])}`, color)).join("");
           return tipTitle(range + current) +
             (week.plan ? tipRow(t("dash.quotaWeeklyPlan"), week.plan) : "") + details;
         }}
-      /> : <div className="table-hint">{t(emptyMessage)}</div>}
+      /> : <div className={`table-hint${snapshot?.weeks?.length && !currentSnapshot && account ? " quota-weeks-pending" : ""}`}>
+        {t(emptyMessage)}
+      </div>}
+      {showSpend && series.length > 0 && <div className="table-hint">{t("dash.quotaWeeklySpendHint")}</div>}
     </section>
   );
 }
@@ -885,15 +906,15 @@ export default function Dashboard({ lastPayload, refreshing, onRefresh, visible 
   const versions = (data && data.versions) || {};
   const allAccounts = (data && data.accounts) || [];
   const accountStates = useAgentAccountStates(allAccounts, target === "local" || target === "aggregate");
+  const [displaySel, setDisplaySel] = useState(readDisplaySelection);
+  const [editingQuotas, setEditingQuotas] = useState(false);
   const isViewed = (item) => matchesViewedAccount(item, allAccounts, accountStates);
-  const calibrationAccounts = allAccounts.filter(isViewed);
+  const calibrationAccounts = allAccounts.filter((item) => displaySel.has(item.provider) && isViewed(item));
   // agent 筛选联动配额：只看 kimi 时配额区只显示 Kimi
   const agentAccounts = filterByAgent(allAccounts, agent);
   // Kimi 网页会话问题已在卡片内联引导，不再重复生成错误卡（兼容旧后端载荷）
   const agentErrors = filterByAgent(errors, agent)
     .filter((err) => !String((err && err.error) || "").includes("kimi_web_"));
-  const [displaySel, setDisplaySel] = useState(readDisplaySelection);
-  const [editingQuotas, setEditingQuotas] = useState(false);
   const updateSelection = (next) => {
     setDisplaySel(next);
     writeDisplaySelection(next);
@@ -1329,9 +1350,8 @@ export default function Dashboard({ lastPayload, refreshing, onRefresh, visible 
             {analytics
               ? t("dash.meta")
                 .replace("{from}", analytics.date_range[0])
-                .replace("{to}", analytics.date_range[1])
                 .replace("{days}", analytics.days)
-                .replace("{at}", analytics.generated_at)
+                .replace("{at}", String(analytics.generated_at || "").match(/\d{2}:\d{2}(?::\d{2})?/)?.[0] || "—")
               : t("state.loading")}
           </div>
         </div>
@@ -1495,7 +1515,7 @@ export default function Dashboard({ lastPayload, refreshing, onRefresh, visible 
       </section>
 
       <QuotaWeeklyCard target={target} period={period} weekStart={weekStart} accounts={calibrationAccounts}
-        visible={visible && view === "overview"} />
+        selected={displaySel} visible={visible && view === "overview"} />
       </div>
 
       <div className="dashboard-cards">

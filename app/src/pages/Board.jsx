@@ -56,7 +56,7 @@ export default function Board({ lastPayload, refreshing, onRefresh }) {
   const errors = lastPayload?.data?.errors || [];
   const states = useAgentAccountStates(accounts);
   const { providers, provider, visible } = boardQuotaView(
-    accounts.filter((account) => matchesViewedAccount(account, accounts, states)), preferred, display, errors,
+    accounts.filter((account) => matchesViewedAccount(account, accounts, states)), preferred, display,
   );
   useEffect(() => {
     window.api.getPinState().then(setPinned);
@@ -102,7 +102,7 @@ export default function Board({ lastPayload, refreshing, onRefresh }) {
   };
   return (
     <div className="board-frame" ref={frame}>
-      <Titlebar>
+      <Titlebar onLogoClick={() => window.api.openMainFromBoard()}>
         <Select
           className="board-filter"
           ariaLabel={t("board.filter")}

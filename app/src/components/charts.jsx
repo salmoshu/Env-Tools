@@ -216,10 +216,10 @@ export function StackedBars({ labels, series, columnTip, className = "", zoomabl
 /** 分组并排柱状图：与 StackedBars 同风格（坐标轴/网格/x 标签/悬浮提示/
  *  滚轮缩放一致），每列内多序列并排——周额度预估（7d vs 5h 上限）
  *  等非可加场景。可见柱与参考线共用同一条 Y 轴。 */
-export function GroupedBars({ labels, series, columnTip, className = "", zoomable = false, refLines = [] }) {
+export function GroupedBars({ labels, series, columnTip, className = "", zoomable = false, refLines = [], formatValue = abbrev }) {
   const ref = useRef(null);
   const total = labels ? labels.length : 0;
-  const hasBars = total > 0 && series.some((item) => item.data.some((value) => value > 0));
+  const hasBars = total > 0 && series.some((item) => item.data.some(Number.isFinite));
   const validLines = refLines.filter((line) => Number.isFinite(line.value) && line.value > 0);
   const hasData = hasBars || validLines.length > 0;
   const zoomCount = useXAxisZoom(ref, zoomable && hasBars, total);
@@ -231,8 +231,8 @@ export function GroupedBars({ labels, series, columnTip, className = "", zoomabl
   const { maxVal } = groupedBarsScale(vSeries, validLines);
   const dataKey = JSON.stringify([vLabels, vSeries.map((item) => [item.label, item.color, item.data]), vTips, validLines]);
   useChartBuild(ref, (container) => {
-    if (hasData) buildGroupedBars(container, vLabels, vSeries, vTips, maxVal, validLines);
-  }, [hasData, dataKey]);
+    if (hasData) buildGroupedBars(container, vLabels, vSeries, vTips, maxVal, validLines, formatValue);
+  }, [hasData, dataKey, formatValue]);
   useEffect(() => bindChartClickTooltip(ref), [hasData]);
   return <>
     <div className="legend">
@@ -251,7 +251,7 @@ export function GroupedBars({ labels, series, columnTip, className = "", zoomabl
   </>;
 }
 
-function buildGroupedBars(container, labels, series, columnTips, maxVal, refLines) {
+function buildGroupedBars(container, labels, series, columnTips, maxVal, refLines, formatValue) {
   container.textContent = "";
   const width = Math.max(container.clientWidth || 0, 240);
   const height = Math.max(container.clientHeight || 0, 160);
@@ -267,7 +267,8 @@ function buildGroupedBars(container, labels, series, columnTips, maxVal, refLine
   // font loads or while its tab is hidden.
   const labelWidth = Math.max(0, ...referenceLabels.map(({ text }) =>
     Math.max(text.getComputedTextLength(), text.textContent.length * 7)));
-  const margin = { top: 10, right: labelWidth ? Math.ceil(labelWidth) + labelInset + 8 : 10, bottom: 20, left: 52 };
+  const axisWidth = formatValue === abbrev ? 52 : Math.max(52, formatValue(maxVal).length * 7 + 12);
+  const margin = { top: 10, right: labelWidth ? Math.ceil(labelWidth) + labelInset + 8 : 10, bottom: 20, left: axisWidth };
   const innerW = width - margin.left - margin.right;
   const innerH = height - margin.top - margin.bottom;
   const plotRight = width - margin.right;
@@ -284,7 +285,7 @@ function buildGroupedBars(container, labels, series, columnTips, maxVal, refLine
         x: margin.left - 8, y: y + 3, "text-anchor": "end",
         "font-size": 10.5, fill: "var(--faint)",
       }, svg);
-      text.textContent = abbrev((maxVal * tick) / ticks);
+      text.textContent = formatValue((maxVal * tick) / ticks);
     }
   }
 

@@ -1,7 +1,7 @@
 //! A per-scope, per-log daily index. The bounded request cache is still used
 //! for live rates, reset windows and today's KPIs. Only the index is needed to
 //! answer historical queries. No prompts, responses or credentials are stored.
-use super::{agent_of, cli_of, normalize_ts, normalize_work_dir, project_name, FileState, Source};
+use super::{agent_of, cli_of, is_generic_work_dir, normalize_ts, normalize_work_dir, session_project_name, session_work_dir, FileState, Source};
 use chrono::{Days, Local, NaiveDate, TimeZone};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -25,6 +25,8 @@ struct Row {
     day: String,
     sid: String,
     cwd: String,
+    #[serde(default)]
+    label: String,
     model: String,
     #[serde(flatten)]
     usage: Usage,
@@ -94,6 +96,7 @@ impl History {
         key: &str,
         state: &FileState,
         dirs: &HashMap<String, String>,
+        labels: &HashMap<String, String>,
         cutoff: i64,
     ) -> bool {
         use std::io::{BufRead, BufReader, Read};
@@ -103,7 +106,7 @@ impl History {
         let start = std::fs::File::open(key).ok().and_then(|file| {
             let line = BufReader::new(file.take(16 * 1024)).lines().next()?.ok()?;
             match state.source {
-                Source::Codex | Source::Omp => super::codex_timestamp(&line),
+                Source::Codex | Source::Omp | Source::Pi => super::codex_timestamp(&line),
                 Source::Kimi | Source::KimiWork => {
                     let row: Value = serde_json::from_str(&line).ok()?;
                     normalize_ts(row.get("time")?.as_f64()? as i64)
@@ -112,7 +115,7 @@ impl History {
             }
         });
         if start.is_some_and(|ts| ts >= cutoff) {
-            self.update(key, state, dirs, 0, true);
+            self.update(key, state, dirs, labels, 0, true);
             return true;
         }
         false
@@ -123,11 +126,16 @@ impl History {
         self.files.get(key).is_some_and(|entry| entry.offset == offset)
     }
 
-    pub(super) fn seed_missing(&mut self, files: &HashMap<String, FileState>, dirs: &HashMap<String, String>) -> bool {
+    pub(super) fn seed_missing(
+        &mut self,
+        files: &HashMap<String, FileState>,
+        dirs: &HashMap<String, String>,
+        labels: &HashMap<String, String>,
+    ) -> bool {
         let mut changed = false;
         for (key, state) in files {
             if !state.records.is_empty() && !self.files.contains_key(key) {
-                self.update(key, state, dirs, 0, true);
+                self.update(key, state, dirs, labels, 0, true);
                 changed = true;
             }
         }
@@ -139,6 +147,7 @@ impl History {
         key: &str,
         state: &FileState,
         dirs: &HashMap<String, String>,
+        labels: &HashMap<String, String>,
         from: usize,
         replace: bool,
     ) {
@@ -175,8 +184,12 @@ impl History {
                 file.rows.len() - 1
             });
             let row = &mut file.rows[index];
-            if let Some(cwd) = state.cwds.get(&record.sid).or_else(|| dirs.get(&record.sid)) {
-                row.cwd.clone_from(cwd);
+            let cwd = session_work_dir(state.cwds.get(&record.sid), dirs.get(&record.sid));
+            if cwd != "(unknown)" {
+                row.cwd = cwd.to_string();
+            }
+            if let Some(label) = labels.get(&record.sid) {
+                row.label.clone_from(label);
             }
             row.usage.add(&Usage {
                 input: record.input,
@@ -190,6 +203,29 @@ impl History {
                 timed: if record.gen_seconds > 0. { record.output } else { 0 },
             });
         }
+    }
+
+    pub(super) fn resolve_metadata(
+        &mut self,
+        dirs: &HashMap<String, String>,
+        labels: &HashMap<String, String>,
+    ) -> bool {
+        let mut changed = false;
+        for row in self.files.values_mut().flat_map(|file| &mut file.rows) {
+            if let Some(cwd) = dirs.get(&row.sid) {
+                if is_generic_work_dir(&row.cwd) && !is_generic_work_dir(cwd) {
+                    row.cwd.clone_from(cwd);
+                    changed = true;
+                }
+            }
+            if let Some(label) = labels.get(&row.sid) {
+                if row.label != *label {
+                    row.label.clone_from(label);
+                    changed = true;
+                }
+            }
+        }
+        changed
     }
 }
 
@@ -326,7 +362,7 @@ impl History {
             if s.usage.requests == 0 || (row.usage.last, &*row.cwd) > (s.usage.last, s.cwd) {
                 s.sid = &row.sid;
                 s.cwd = if row.cwd.is_empty() { "(unknown)" } else { &row.cwd };
-                s.project = project_name(s.cwd);
+                s.project = session_project_name(s.cwd, Some(row.label.as_str()));
                 s.cli = cli_of(source);
             }
             s.usage.add(&row.usage);
@@ -392,8 +428,9 @@ impl History {
             *by_model.entry(&row.day).or_default().entry(&row.model).or_default() += tokens;
             *models.entry(&row.model).or_default() += tokens;
             let cwd = if row.cwd.is_empty() { "(unknown)" } else { &row.cwd };
+            let project = session_project_name(cwd, Some(row.label.as_str()));
             *projects
-                .entry(project_name(cwd))
+                .entry(project)
                 .or_default()
                 .entry(normalize_work_dir(cwd))
                 .or_default() += tokens;
@@ -482,6 +519,7 @@ mod tests {
                 sid: format!("s{i}"),
                 day: "2026-02-15".into(),
                 cwd: "/test/project".into(),
+                label: String::new(),
                 model: "gpt".into(),
                 usage: Usage {
                     output: i,

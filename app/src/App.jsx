@@ -16,7 +16,7 @@ import { showToast, ToastStack } from "./toast.jsx";
 import { ResetConfirmation } from "./components/ResetButton.jsx";
 import { dismissInstallResult, useInstallState } from "./installState.js";
 import {
-  activateOnKeys, applyTheme, readThemePreference, resolvedTheme, watchExternalTheme,
+  activateOnKeys, applyTheme, readDisplaySelection, readThemePreference, resolvedTheme, watchExternalTheme,
 } from "./utils.js";
 
 function currentRoute() {
@@ -70,8 +70,9 @@ export default function App() {
 
   useEffect(() => {
     if (wasRefreshing.current && !refreshing && lastPayload) {
+      const selected = readDisplaySelection();
       const codexStale = (((lastPayload.data || {}).accounts) || [])
-        .some((a) => a.provider === "OpenAI Codex" && a.stale);
+        .some((a) => a.provider === "OpenAI Codex" && a.stale && selected.has(a.provider));
       if (codexStale) showToast(t("dash.quotaStaleToast"), "info");
     }
     wasRefreshing.current = refreshing;

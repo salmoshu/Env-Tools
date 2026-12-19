@@ -1211,7 +1211,7 @@ fn dsh_sessions_ingest_usage_cwd_model_and_smoothed_rate() {
 
     let now_ts = now.timestamp() + 10;
     let mut state = AnalyticsState::default();
-    assert!(state.scan_all_full(&[], &[], &[], &[], &[], std::slice::from_ref(&dsh_home), now_ts));
+    assert!(state.scan_all_full(&[], &[], &[], &[], &[], std::slice::from_ref(&dsh_home), &[], now_ts));
     let all = state.aggregate(7, "all", chrono::Local.timestamp_opt(now_ts, 0).unwrap());
     let sessions = all["sessions"].as_array().unwrap();
     assert_eq!(sessions.len(), 1, "one compressed DSH session produces one row");
@@ -1242,5 +1242,196 @@ fn dsh_sessions_ingest_usage_cwd_model_and_smoothed_rate() {
     assert_eq!(deepseek_only["sessions"].as_array().unwrap().len(), 0);
 
     // Recompressed file is re-read, but an unchanged one is not counted twice.
-    assert!(!state.scan_all_full(&[], &[], &[], &[], &[], std::slice::from_ref(&dsh_home), now_ts));
+    assert!(!state.scan_all_full(&[], &[], &[], &[], &[], std::slice::from_ref(&dsh_home), &[], now_ts));
+}
+
+
+#[test]
+fn launcher_metadata_reads_mira_t3code_and_orca() {
+    let dir = tempfile_dir();
+    let home = dir.join("home");
+    let roaming = dir.join("roaming");
+
+    write_file(&home.join(".mirasim/chat/assistants.json"), &[
+        r#"{"assistants":[{"id":"bot-a","name":"工具助手"}]}"#.to_string(),
+    ]);
+    write_file(&home.join(".mirasim/chat/assistants/sessions.json"), &[
+        r#"{"sessions":{"kimi:mira-b":{"assistantId":"bot-a"}}}"#.to_string(),
+    ]);
+    let mira_record = home.join(".mirasim/sessions/kimi/mira-a/record.json");
+    std::fs::create_dir_all(mira_record.parent().unwrap()).unwrap();
+    std::fs::write(
+        &mira_record,
+        r#"{"nativeSessionId":"session_mira","workspacePath":"E:/Projects/MiraProject","workdir":"C:/Users/test/.mirasim/default-workspace"}"#,
+    )
+    .unwrap();
+    let mira_bot = home.join(".mirasim/sessions/kimi/mira-b/record.json");
+    std::fs::create_dir_all(mira_bot.parent().unwrap()).unwrap();
+    std::fs::write(
+        &mira_bot,
+        r#"{"sessionId":"mira-b","nativeSessionId":"session_mira_bot","workdir":"C:/Users/test/.mirasim/assistants"}"#,
+    )
+    .unwrap();
+    let agent_index = home.join(".mirasim/agent-homes/profile/session_index.jsonl");
+    std::fs::create_dir_all(agent_index.parent().unwrap()).unwrap();
+    std::fs::write(
+        &agent_index,
+        "{\"sessionId\":\"session_mira_live\",\"workDir\":\"E:/Projects/Env-Tools\"}\n",
+    )
+    .unwrap();
+
+    let t3_path = home.join(".t3/userdata/statev2.sqlite");
+    std::fs::create_dir_all(t3_path.parent().unwrap()).unwrap();
+    let t3 = rusqlite::Connection::open(&t3_path).unwrap();
+    t3.execute_batch(
+        "CREATE TABLE orchestration_v2_projection_provider_threads (thread_id TEXT, payload_json TEXT);
+         CREATE TABLE orchestration_v2_projection_provider_sessions (provider_session_id TEXT, payload_json TEXT);
+         CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT, project_id TEXT, title TEXT);
+         CREATE TABLE projection_threads (thread_id TEXT, project_id TEXT, title TEXT, worktree_path TEXT);
+         CREATE TABLE projection_thread_sessions (thread_id TEXT, provider_session_id TEXT, provider_thread_id TEXT);
+         CREATE TABLE projection_projects (project_id TEXT, title TEXT, workspace_root TEXT);",
+    )
+    .unwrap();
+    t3.execute(
+        "INSERT INTO projection_projects VALUES ('p1', 'T3Project', 'E:/Projects/T3Project')",
+        [],
+    )
+    .unwrap();
+    t3.execute(
+        "INSERT INTO orchestration_v2_projection_threads VALUES ('t3-1', 'p1', 'Session title'), ('t3-2', NULL, 'T3 Named')",
+        [],
+    )
+    .unwrap();
+    t3.execute(
+        "INSERT INTO orchestration_v2_projection_provider_sessions VALUES ('ps1', '{\"cwd\":\"E:/Projects/T3Project\"}')",
+        [],
+    )
+    .unwrap();
+    t3.execute_batch(
+        "INSERT INTO projection_threads VALUES ('t3-legacy', NULL, 'T3 Legacy', NULL);
+         INSERT INTO projection_thread_sessions VALUES ('t3-legacy', 'resume-id', 'native-t3-id');",
+    ).unwrap();
+    t3.execute(
+        "INSERT INTO orchestration_v2_projection_provider_threads VALUES
+         ('t3-1', '{\"nativeThreadRef\":{\"nativeId\":\"session_t3\"},\"providerSessionId\":\"ps1\"}'),
+         ('t3-2', '{\"nativeThreadRef\":{\"nativeId\":\"session_t3_named\"},\"providerSessionId\":\"missing\"}')",
+        [],
+    )
+    .unwrap();
+
+    let orca_path = roaming.join("orca/agent-session-domain.db");
+    std::fs::create_dir_all(orca_path.parent().unwrap()).unwrap();
+    let orca = rusqlite::Connection::open(&orca_path).unwrap();
+    orca.execute_batch(
+        "CREATE TABLE agent_session_records (session_id TEXT PRIMARY KEY, record_json TEXT NOT NULL);",
+    )
+    .unwrap();
+    orca.execute(
+        "INSERT INTO agent_session_records VALUES
+         ('a', '{\"conversationName\":\"Tidy-up\",\"location\":{\"workspaceId\":\"workspace::E:/Projects/OrcaProject\"},\"providerHandleChain\":[{\"handle\":{\"nativeId\":\"session_orca\"}}]}'),
+         ('b', '{\"conversationName\":\"Home\",\"location\":{\"workspaceId\":\"folder:home\"},\"providerHandleChain\":[{\"handle\":{\"nativeId\":\"session_orca_home\"}}]}')",
+        [],
+    )
+    .unwrap();
+
+    let sessions = crate::analytics::launchers::load_from_roots(&home, &roaming);
+    assert_eq!(sessions.dirs["session_mira"], "E:/Projects/MiraProject");
+    assert_eq!(sessions.dirs["session_mira_live"], "E:/Projects/Env-Tools");
+    assert!(!sessions.dirs.contains_key("session_mira_bot"));
+    assert_eq!(sessions.labels["session_mira_bot"], "工具助手");
+    assert_eq!(sessions.dirs["session_t3"], "E:/Projects/T3Project");
+    assert_eq!(sessions.labels["session_t3_named"], "T3 Named");
+    assert_eq!(sessions.labels["native-t3-id"], "T3 Legacy");
+    assert_eq!(sessions.dirs["session_orca"], "E:/Projects/OrcaProject");
+    assert_eq!(sessions.labels["session_orca_home"], "Home");
+}
+
+#[test]
+fn launcher_metadata_names_live_rates_and_backfills_history() {
+    let dir = tempfile_dir();
+    let kimi_home = dir.join("kimi");
+    let now = chrono::Local.with_ymd_and_hms(2026, 12, 16, 12, 0, 0).unwrap();
+    for (sid, offset) in [("session_project", 120), ("session_bot", 60), ("session_assistants", 30)] {
+        let wire = kimi_home.join("sessions").join(sid).join("agents/main/wire.jsonl");
+        write_file(&wire, &[kimi_line(now.timestamp() - offset, "kimi-code/k3", 100, 20, 0, 0)]);
+    }
+    std::fs::write(
+        kimi_home.join("session_index.jsonl"),
+        "{\"sessionId\":\"session_assistants\",\"workDir\":\"C:/Users/test/.mirasim/assistants\"}\n",
+    )
+    .unwrap();
+
+    let mut state = AnalyticsState::default();
+    state.scan(&[kimi_home.clone()], &[], &[], now.timestamp());
+    let before = state.aggregate(1, "all", now);
+    assert!(before["kpi"]["rate"]["latest_sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["session_id"] != "session_assistants")
+        .all(|row| row["project"] == "(unknown)"));
+
+    state.set_launcher_sessions(crate::analytics::LauncherSessions {
+        dirs: std::collections::HashMap::from([
+            ("session_project".into(), "E:/Projects/Env-Tools".into()),
+        ]),
+        labels: std::collections::HashMap::from([
+            ("session_project".into(), "Mira".into()),
+            ("session_bot".into(), "Mira".into()),
+        ]),
+    });
+    state.scan(&[kimi_home], &[], &[], now.timestamp());
+
+    let after = state.aggregate(1, "all", now);
+    let latest = after["kpi"]["rate"]["latest_sessions"].as_array().unwrap();
+    let project = latest.iter().find(|row| row["session_id"] == "session_project").unwrap();
+    let bot = latest.iter().find(|row| row["session_id"] == "session_bot").unwrap();
+    assert_eq!(project["project"], "Env-Tools");
+    let session_rows = after["sessions"].as_array().unwrap();
+    assert_eq!(session_rows.iter().find(|row| row["session_id"] == "session_project").unwrap()["work_dir"], "E:/Projects/Env-Tools");
+    assert_eq!(bot["project"], "Mira");
+    let assistants = latest.iter().find(|row| row["session_id"] == "session_assistants").unwrap();
+    assert_eq!(assistants["project"], "Mira");
+
+    let period = crate::analytics::Period { start: None, end: now.date_naive() };
+    let params = std::collections::HashMap::from([("page".into(), "1".into())]);
+    let page = crate::analytics::Page::parse(&params).unwrap();
+    let history = state.history_report(period, Some(&page), "all", now, "monday");
+    let rows = history["sessions"].as_array().unwrap();
+    assert_eq!(rows.iter().find(|row| row["session_id"] == "session_project").unwrap()["project"], "Env-Tools");
+    assert_eq!(rows.iter().find(|row| row["session_id"] == "session_bot").unwrap()["project"], "Mira");
+    assert_eq!(rows.iter().find(|row| row["session_id"] == "session_assistants").unwrap()["project"], "Mira");
+}
+
+#[test]
+fn pi_sessions_keep_native_id_project_and_tokens_in_both_scans() {
+    let dir = tempfile_dir();
+    let root = dir.join("pi-sessions");
+    let now = chrono::Local.with_ymd_and_hms(2026, 12, 16, 12, 0, 0).unwrap();
+    let when = (now - chrono::TimeDelta::seconds(10)).to_rfc3339();
+    let header = serde_json::json!({"type":"session","version":3,"id":"my-pi-session","cwd":"E:/Projects/PiProject","timestamp":when});
+    let request = serde_json::json!({
+        "type":"message","timestamp":when,
+        "message":{"role":"assistant","provider":"anthropic","model":"claude-sonnet",
+            "usage":{"input":100,"output":25,"cacheRead":15,"cacheWrite":5,"reasoning":9}}
+    });
+    let failed = serde_json::json!({
+        "type":"message","timestamp":when,"message":{"role":"assistant","stopReason":"error","usage":{"input":0,"output":0}}
+    });
+    write_file(&root.join("--project--/custom-filename.jsonl"), &[header.to_string(), request.to_string(), failed.to_string()]);
+    let mut history = AnalyticsState::default();
+    history.scan_all_full(&[], &[], &[], &[], &[], &[], std::slice::from_ref(&root), now.timestamp());
+    let mut live = AnalyticsState::default();
+    live.scan_live_full(&[], &[], &[], &[], &[], &[], std::slice::from_ref(&root), now.timestamp());
+    for engine in [&history, &live] {
+        let report = engine.aggregate(1, "pi", now);
+        let sessions = report["sessions"].as_array().unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0]["agent"], "pi");
+        assert_eq!(sessions[0]["session_id"], "my-pi-session");
+        assert_eq!(sessions[0]["project"], "PiProject");
+        assert_eq!(sessions[0]["requests"], 1);
+        assert_eq!(sessions[0]["output"], 25);
+        assert_eq!(report["kpi"]["rate"]["latest_sessions"][0]["cli"], "pi");
+    }
 }

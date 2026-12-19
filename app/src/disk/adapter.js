@@ -69,6 +69,18 @@ export async function invoke(command, args = {}) {
   }
 }
 
+export async function invokeWithPreview(command, eventName, onPreview) {
+  const token = crypto.randomUUID();
+  const unlisten = await listen(eventName, ({ payload }) => {
+    if (payload[0] === token) onPreview(payload[1]);
+  });
+  try {
+    return await invoke(command, { token });
+  } finally {
+    unlisten();
+  }
+}
+
 export function getCurrentWindow() {
   return {
     startDragging: async () => window.api.diskGadgetStartDrag?.(),

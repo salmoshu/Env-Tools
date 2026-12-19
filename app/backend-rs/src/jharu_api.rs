@@ -455,7 +455,7 @@ pub async fn execute(command: &str, args: Value) -> Result<Value, String> {
             .await,
         ),
         "browser_scan" => response(crate::browsers::browser_scan().await),
-        "list_apps" => response(crate::apps::list_apps().await),
+        "list_apps" => response(crate::apps::list_apps(app, optional(&args, "token")?).await),
         "app_leftovers" => response(
             crate::apps::app_leftovers(optional(&args, "bundle_id")?, arg(&args, "name")?).await,
         ),
@@ -566,7 +566,7 @@ pub async fn execute(command: &str, args: Value) -> Result<Value, String> {
             crate::ai_tools::cancel_ai_removal(arg(&args, "token")?);
             value(())
         }
-        "startup_scan" => response(crate::startup::startup_scan().await),
+        "startup_scan" => response(crate::startup::startup_scan(app, optional(&args, "token")?).await),
         "set_startup_enabled" => response(
             crate::startup::set_startup_enabled(arg(&args, "ids")?, arg(&args, "enable")?).await,
         ),

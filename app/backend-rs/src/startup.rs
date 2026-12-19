@@ -1090,26 +1090,45 @@ fn impact_rank(l: ImpactLevel) -> u8 {
     }
 }
 
-pub fn scan() -> StartupReport {
-    let procs = Procs::gather();
-    let elevated = elevation::is_elevated();
-    let mut notes = vec![];
-    let mut hidden = 0usize;
-    let raws = collect(true, &mut notes, &mut hidden);
-    let mut entries: Vec<StartupEntry> = raws.into_iter().map(|r| finish(r, &procs, elevated)).collect();
-    // Heaviest first, then by name.
+fn sort_entries(entries: &mut [StartupEntry]) {
     entries.sort_by(|a, b| {
         impact_rank(b.impact.level)
             .cmp(&impact_rank(a.impact.level))
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
-    StartupReport {
-        supported: cfg!(any(target_os = "windows", target_os = "macos")),
-        elevated,
-        entries,
-        hidden_system_tasks: hidden,
-        notes,
-    }
+}
+
+fn scan_with_preview(preview: impl FnOnce(&StartupReport)) -> StartupReport {
+    std::thread::scope(|scope| {
+        let procs = scope.spawn(Procs::gather);
+        #[cfg(windows)]
+        let tasks = scope.spawn(|| {
+            let (mut notes, mut hidden) = (vec![], 0);
+            let tasks = win::scheduled_tasks(&mut notes, &mut hidden);
+            (tasks, notes, hidden)
+        });
+        let elevated = elevation::is_elevated();
+        let (mut notes, mut hidden) = (vec![], 0);
+        let raws = collect(false, &mut notes, &mut hidden);
+        let procs = procs.join().expect("startup process scan panicked");
+        let mut report = StartupReport {
+            supported: cfg!(any(target_os = "windows", target_os = "macos")),
+            elevated,
+            entries: raws.into_iter().map(|raw| finish(raw, &procs, elevated)).collect(),
+            hidden_system_tasks: hidden,
+            notes,
+        };
+        sort_entries(&mut report.entries);
+        preview(&report);
+        #[cfg(windows)]
+        if let Ok((tasks, notes, hidden)) = tasks.join() {
+            report.entries.extend(tasks.into_iter().map(|raw| finish(raw, &procs, elevated)));
+            report.notes.extend(notes);
+            report.hidden_system_tasks = hidden;
+            sort_entries(&mut report.entries);
+        }
+        report
+    })
 }
 
 /// Every entry a switch could apply to, found again from scratch. No
@@ -1282,8 +1301,15 @@ fn override_for_user(op: &Op) {
     let _ = op;
 }
 
-pub async fn startup_scan() -> Result<StartupReport, String> {
-    tokio::task::spawn_blocking(scan).await.map_err(|e| e.to_string())
+pub async fn startup_scan(app: crate::jharu_host::AppHandle, token: Option<String>) -> Result<StartupReport, String> {
+    use crate::jharu_host::Emitter;
+    tokio::task::spawn_blocking(move || {
+        scan_with_preview(|report| {
+            if let Some(token) = token {
+                let _ = app.emit("startup-scan-preview", (token, report));
+            }
+        })
+    }).await.map_err(|e| e.to_string())
 }
 
 pub async fn set_startup_enabled(ids: Vec<String>, enable: bool) -> Result<StartupOutcome, String> {
@@ -1541,7 +1567,7 @@ mod win {
         raws
     }
 
-    fn scheduled_tasks(notes: &mut Vec<String>, hidden: &mut usize) -> Vec<Raw> {
+    pub(super) fn scheduled_tasks(notes: &mut Vec<String>, hidden: &mut usize) -> Vec<Raw> {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let output = std::process::Command::new("schtasks")
@@ -2393,7 +2419,7 @@ Second line of the comment.","Enabled","Disabled","Stop On Battery Mode","me","D
     #[test]
     #[ignore]
     fn smoke_startup() {
-        let report = scan();
+        let report = scan_with_preview(|_| {});
         println!("elevated={} hidden system tasks={} notes={:?}", report.elevated, report.hidden_system_tasks, report.notes);
         for e in &report.entries {
             println!(

@@ -2,6 +2,12 @@ import { getLang, useLang } from "../i18n.js";
 
 export const DISK_ZH = {
   "Overview": "概览",
+  "Cleanup center": "清理中心",
+  "Cleanup sections": "清理分类",
+  "Apps & system": "应用与系统",
+  "Measuring app and data sizes…": "正在计算应用和数据占用…",
+  "Finishing the startup scan…": "正在补齐启动项扫描结果…",
+  "System sections": "系统分类",
   "Drives, savings, forecast": "驱动器、可释放空间与容量预测",
   "Drives": "驱动器",
   "Developer": "开发工具",

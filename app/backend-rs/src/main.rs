@@ -312,6 +312,16 @@ fn dsh_home() -> PathBuf {
     default_home(".dsh")
 }
 
+fn pi_sessions_dir() -> PathBuf {
+    for (var, subdir) in [("PI_CODING_AGENT_SESSION_DIR", None), ("PI_CODING_AGENT_DIR", Some("sessions"))] {
+        if let Some(value) = std::env::var_os(var).filter(|value| !value.is_empty()) {
+            let path = PathBuf::from(value);
+            return subdir.map_or_else(|| path.clone(), |name| path.join(name));
+        }
+    }
+    default_home(".pi").join("agent/sessions")
+}
+
 fn default_home(dot_dir: &str) -> PathBuf {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
@@ -326,19 +336,23 @@ struct ScanHomes {
     omp: Vec<PathBuf>,
     kimi_work: Vec<PathBuf>,
     dsh: Vec<PathBuf>,
+    pi: Vec<PathBuf>,
+    launchers: analytics::LauncherSessions,
     wsl_count: usize,
     coverage_key: String,
 }
 
 fn scan_homes(aggregate: bool, wsl_distro: Option<&str>) -> ScanHomes {
-    let (mut kimi, mut codex, mut zcode, mut omp, mut dsh) =
-        (vec![], vec![], vec![], vec![], vec![]);
+    let (mut kimi, mut codex, mut zcode, mut omp, mut dsh, mut pi) =
+        (vec![], vec![], vec![], vec![], vec![], vec![]);
+    let launchers = analytics::launcher_sessions();
     if wsl_distro.is_none() {
         kimi.extend(accounts::profiles(accounts::Provider::Kimi).into_iter().map(|a| a.home));
         codex.extend(settings::codex_accounts().into_iter().map(|a| a.home));
         zcode.push(settings::local_home());
         omp.push(omp_home());
         dsh.push(dsh_home());
+        pi.push(pi_sessions_dir());
     }
     // Each scan enumerates WSL homes once, regardless of the number of agents.
     let wsl_homes = match wsl_distro {
@@ -362,6 +376,7 @@ fn scan_homes(aggregate: bool, wsl_distro: Option<&str>) -> ScanHomes {
         codex.push(home.join(".codex"));
         omp.push(home.join(".omp"));
         dsh.push(home.join(".dsh"));
+        pi.push(home.join(".pi/agent/sessions"));
         zcode.push(home);
     }
     ScanHomes {
@@ -371,6 +386,8 @@ fn scan_homes(aggregate: bool, wsl_distro: Option<&str>) -> ScanHomes {
         omp,
         kimi_work: kimi_work_homes(wsl_distro),
         dsh,
+        pi,
+        launchers,
         wsl_count: wsl_home_count,
         coverage_key,
     }
@@ -383,6 +400,7 @@ fn scan_analytics(
     now: i64,
 ) -> (bool, usize, String) {
     let homes = scan_homes(aggregate, wsl_distro);
+    engine.set_launcher_sessions(homes.launchers.clone());
     (
         engine.scan_all_full(
             &homes.kimi,
@@ -391,6 +409,7 @@ fn scan_analytics(
             &homes.omp,
             &homes.kimi_work,
             &homes.dsh,
+            &homes.pi,
             now,
         ),
         homes.wsl_count,
@@ -563,6 +582,7 @@ async fn analytics_rate(
                     engine.rate_homes = Some((Instant::now(), scan_homes(aggregate, wsl.as_deref())));
                 }
                 let (_, homes) = engine.rate_homes.as_ref().unwrap();
+                engine.state.set_launcher_sessions(homes.launchers.clone());
                 engine.state.scan_live_full(
                     &homes.kimi,
                     &homes.codex,
@@ -570,6 +590,7 @@ async fn analytics_rate(
                     &homes.omp,
                     &homes.kimi_work,
                     &homes.dsh,
+                    &homes.pi,
                     now.timestamp(),
                 );
                 engine.scan_finished = Some(Instant::now());
@@ -817,7 +838,7 @@ async fn quota_history_weekly(Query(params): Query<HashMap<String, String>>) -> 
         let provider = params.get("agent").map(String::as_str).unwrap_or("");
         let account = params.get("account_id").map(String::as_str).unwrap_or("default");
         let scope = params.get("scope").map(String::as_str).unwrap_or("local");
-        if !["kimi", "codex", "glm"].contains(&provider)
+        if !["kimi", "codex", "glm", "deepseek"].contains(&provider)
             || account.is_empty() || account.len() > 128 || scope.is_empty() || scope.len() > 128
         {
             return error_payload("invalid weekly quota query".into());
@@ -832,6 +853,9 @@ async fn quota_history_weekly(Query(params): Query<HashMap<String, String>>) -> 
             Ok(period) => period,
             Err(err) => return error_payload(err.into()),
         };
+        if provider == "deepseek" {
+            return quota::weekly_spend(account, week_start, now.date_naive(), period);
+        }
         quota_history::weekly(&settings::quota_history_path(), provider, account, scope, week_start, now, period)
     }).await.unwrap_or_else(|err| error_payload(format!("weekly quota history worker failed: {err}")));
     Json(result)

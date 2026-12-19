@@ -63,6 +63,7 @@ contextBridge.exposeInMainWorld("api", {
   onBoardCaptionPress: (callback) => subscribe("board-caption-press", callback),
   fitHeight: (height) => ipcRenderer.send("fit-height", height),
   openUsageBoard: () => ipcRenderer.invoke("open-usage-board"),
+  openMainFromBoard: () => ipcRenderer.invoke("board-open-main"),
   openTools: () => ipcRenderer.invoke("open-tools"),
   // 设置
   getSettings: () => ipcRenderer.invoke("get-settings"),

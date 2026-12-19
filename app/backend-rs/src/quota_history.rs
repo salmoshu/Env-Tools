@@ -477,7 +477,7 @@ pub fn evaluate(path: &Path, observation: &Observation<'_>) -> Value {
     evaluate_rows(&observation.row(), &read(path)).0
 }
 
-fn calendar_week_start(date: NaiveDate, sunday: bool) -> NaiveDate {
+pub(crate) fn calendar_week_start(date: NaiveDate, sunday: bool) -> NaiveDate {
     let weekday = date.weekday();
     let offset = if sunday { weekday.num_days_from_sunday() } else { weekday.num_days_from_monday() };
     date - Days::new(u64::from(offset))

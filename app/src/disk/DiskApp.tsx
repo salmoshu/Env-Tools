@@ -6,35 +6,30 @@ import DevClean from "./views/DevClean";
 import DeepClean from "./views/DeepClean";
 import Browsers from "./views/Browsers";
 import Uninstaller from "./views/Uninstaller";
-import DriveHealth from "./views/DriveHealth";
 import Junk from "./views/Junk";
-import Models from "./views/Models";
-import Python from "./views/Python";
-import Desktop from "./views/Desktop";
-import Worktrees from "./views/Worktrees";
 import RecycleBin from "./views/RecycleBin";
 import Projects from "./views/Projects";
 import SystemSpace from "./views/SystemSpace";
-import Duplicates from "./views/Duplicates";
-import History from "./views/History";
-import Sandboxes from "./views/Sandboxes";
 import AiTools from "./views/AiTools";
-import Speed from "./views/Speed";
 import Startup from "./views/Startup";
 import GadgetSettings from "./components/GadgetSettings";
+import Desktop from "./views/Desktop";
+import DriveHealth from "./views/DriveHealth";
+import Duplicates from "./views/Duplicates";
+import History from "./views/History";
+import Models from "./views/Models";
+import Python from "./views/Python";
+import Sandboxes from "./views/Sandboxes";
+import Speed from "./views/Speed";
+import Worktrees from "./views/Worktrees";
 import { formatBytes, isWindows } from "./format";
 import { dt, useLang } from "./i18n";
 
-const { main, groups, tools } = diskNavigation(isWindows);
+const { main, cleanup, system, groups } = diskNavigation(isWindows);
 const NAV = [{ group: "", items: main }];
-const KEPT = [
-  "worktrees", "projects", "system", "dupes", "sandboxes", "ai", "speed", "junk",
-  "dev", "models", "python", "browsers", "desktop", "uninstall", "startup",
-  "health", "history",
-];
+const moreTools = new Set(groups.flatMap(group => group.items.map(item => item.id)));
 
 function About() {
-  useLang();
   return <>
     <div className="view-head">
       <div><h2 className="view-title">{dt("Disk settings")}</h2><p className="view-sub">{dt("Storage monitor and safe cleaning controls")}</p></div>
@@ -44,45 +39,79 @@ function About() {
   </>;
 }
 
+function WorkspaceTabs({
+  label,
+  items,
+  value,
+  onChange,
+}: {
+  label: string;
+  items: { id: string; label: string; icon: string }[];
+  value: string;
+  onChange: (id: string) => void;
+}) {
+  return (
+    <nav className="disk-workspace-tabs" aria-label={dt(label)}>
+      {items.map(item => (
+        <button
+          key={item.id}
+          type="button"
+          className={value === item.id ? "active" : ""}
+          aria-pressed={value === item.id}
+          onClick={() => onChange(item.id)}
+        >
+          <span aria-hidden="true">{item.icon}</span>{dt(item.label)}
+        </button>
+      ))}
+    </nav>
+  );
+}
+
 export default function DiskApp() {
   useLang();
   const [view, setView] = useState("overview");
-  const [focusDrive, setFocusDrive] = useState<string | undefined>(undefined);
   const [query, setQuery] = useState("");
+  const [cleanupTab, setCleanupTab] = useState("dev");
+  const [appsTab, setAppsTab] = useState("uninstall");
+  const [focusDrive, setFocusDrive] = useState<string | undefined>(undefined);
   const scroll = useRef<HTMLDivElement>(null);
-  const returnTo = useRef<string | null>(null);
-  const inTool = tools.has(view);
-  const matches = view === "more" ? filterTools(groups, query, dt) : [];
   const [moved, setMoved] = useState(0);
   const [released, setReleased] = useState(0);
   const [opened, setOpened] = useState<Set<string>>(() => new Set());
+  const activeKey = view === "cleanup" ? `cleanup:${cleanupTab}` : view === "apps" ? `apps:${appsTab}` : view;
 
   const navigate = (next: string, drive?: string) => {
-    if (!tools.has(next) && !main.some(item => item.id === next)) return;
-    if (view !== "more" || next === "more") setQuery("");
+    let destination = next;
+    if (cleanup.some(item => item.id === next)) {
+      setCleanupTab(next);
+      destination = "cleanup";
+    } else if (system.some(item => item.id === next)) {
+      setAppsTab(next);
+      destination = "apps";
+    }
+    if (!main.some(item => item.id === destination) && !moreTools.has(destination)) return;
     setFocusDrive(drive);
-    setView(next);
+    setView(destination);
   };
 
   useLayoutEffect(() => {
-    const container = scroll.current;
-    if (!container) return;
-    container.scrollTop = 0;
-    if (view === "more" && returnTo.current) {
-      container.querySelector<HTMLButtonElement>(`[data-view="${returnTo.current}"]`)?.focus();
-      returnTo.current = null;
-    }
-  }, [view]);
+    if (scroll.current) scroll.current.scrollTop = 0;
+  }, [view, cleanupTab, appsTab]);
 
   useEffect(() => {
-    if (KEPT.includes(view)) setOpened(current => current.has(view) ? current : new Set(current).add(view));
-  }, [view]);
+    if (activeKey === "overview") return;
+    setOpened(current => current.has(activeKey) ? current : new Set(current).add(activeKey));
+  }, [activeKey]);
 
-  const kept = (id: string, element: ReactNode) => (opened.has(id) || view === id) && (
-    <div style={{ display: view === id ? undefined : "none" }}>{element}</div>
+  const kept = (id: string, element: ReactNode) => (opened.has(id) || activeKey === id) && (
+    <div className="disk-workspace-panel" style={{ display: activeKey === id ? undefined : "none" }}>{element}</div>
   );
   const addMoved = (bytes: number) => setMoved(current => current + bytes);
   const addReleased = (bytes: number) => setReleased(current => current + bytes);
+  const showCleanup = view === "cleanup" || cleanup.some(item => opened.has(`cleanup:${item.id}`));
+  const showApps = view === "apps" || system.some(item => opened.has(`apps:${item.id}`));
+  const inTool = moreTools.has(view);
+  const matches = view === "more" ? filterTools(groups, query, dt) : [];
 
   return <div className="disk-shell">
     <SectionSidebar label={dt("Disk")} groups={NAV} view={inTool ? "more" : view} onSelect={navigate} translate={dt}>
@@ -94,17 +123,14 @@ export default function DiskApp() {
     </SectionSidebar>
     <div className="jharu-root disk-content">
       <div className="content-scroll" ref={scroll}><main className="content">
-        {inTool && <button className="disk-tool-back" onClick={() => {
-          returnTo.current = view;
-          setView("more");
-        }}>
+        {inTool && <button className="disk-tool-back" onClick={() => navigate("more")}>
           <span aria-hidden="true">←</span> {dt("More tools")}
         </button>}
         {view === "more" && <div className="disk-toolbox">
           <div className="view-head">
             <h2 className="view-title">{dt("More tools")}</h2>
             <input type="search" aria-label={dt("Search tools")} placeholder={dt("Search tools")}
-              value={query} onChange={e => setQuery(e.target.value)} />
+              value={query} onChange={event => setQuery(event.target.value)} />
           </div>
           {matches.map(({ group, items }) => (
             <section key={group}>
@@ -113,10 +139,7 @@ export default function DiskApp() {
                 {items.map(item => (
                   <button className="disk-tool" key={item.id} data-view={item.id} onClick={() => navigate(item.id)}>
                     <span className="disk-tool-icon" aria-hidden="true">{item.icon}</span>
-                    <span>
-                      <strong>{dt(item.label)}</strong>
-                      <small>{dt(item.sub)}</small>
-                    </span>
+                    <span><strong>{dt(item.label)}</strong><small>{dt(item.sub)}</small></span>
                   </button>
                 ))}
               </div>
@@ -128,25 +151,31 @@ export default function DiskApp() {
           </div>}
         </div>}
         {view === "overview" && <Overview onNavigate={navigate} />}
-        {kept("dev", <DevClean onRecovered={addMoved} />)}
+        {showCleanup && <section style={{ display: view === "cleanup" ? undefined : "none" }}>
+          <WorkspaceTabs label="Cleanup sections" items={cleanup} value={cleanupTab} onChange={setCleanupTab} />
+          {kept("cleanup:dev", <DevClean onRecovered={addMoved} />)}
+          {kept("cleanup:projects", <Projects onRecovered={addMoved} />)}
+          {kept("cleanup:ai", <AiTools onRecovered={addMoved} />)}
+          {kept("cleanup:browsers", <Browsers onRecovered={addMoved} />)}
+          {kept("cleanup:junk", <Junk onRecovered={addMoved} />)}
+        </section>}
+        {view === "deep" && <DeepClean onRecovered={addMoved} initialDrive={focusDrive} />}
+        {showApps && <section style={{ display: view === "apps" ? undefined : "none" }}>
+          <WorkspaceTabs label="System sections" items={system} value={appsTab} onChange={setAppsTab} />
+          {kept("apps:uninstall", <Uninstaller onRecovered={addMoved} />)}
+          {kept("apps:startup", <Startup />)}
+          {kept("apps:system", <SystemSpace onRecovered={addReleased} />)}
+        </section>}
+        {view === "bin" && <RecycleBin onRecovered={addReleased} />}
+        {kept("dupes", <Duplicates onRecovered={addMoved} />)}
+        {kept("desktop", <Desktop onRecovered={addMoved} />)}
+        {kept("sandboxes", <Sandboxes onRecovered={addMoved} />)}
+        {kept("speed", <Speed />)}
+        {kept("health", <DriveHealth />)}
+        {kept("history", <History onRecovered={addReleased} />)}
         {kept("models", <Models onRecovered={addMoved} />)}
         {kept("python", <Python onRecovered={addMoved} />)}
-        {kept("projects", <Projects onRecovered={addMoved} />)}
         {kept("worktrees", <Worktrees onRecovered={addMoved} />)}
-        {kept("ai", <AiTools onRecovered={addMoved} onOpen={navigate} />)}
-        {view === "deep" && <DeepClean onRecovered={addMoved} initialDrive={focusDrive} />}
-        {kept("dupes", <Duplicates onRecovered={addMoved} />)}
-        {kept("sandboxes", <Sandboxes onRecovered={addMoved} />)}
-        {kept("system", <SystemSpace onRecovered={addReleased} />)}
-        {kept("junk", <Junk onRecovered={addMoved} />)}
-        {kept("desktop", <Desktop onRecovered={addMoved} />)}
-        {kept("browsers", <Browsers onRecovered={addMoved} />)}
-        {view === "bin" && <RecycleBin onRecovered={addReleased} />}
-        {kept("uninstall", <Uninstaller onRecovered={addMoved} />)}
-        {kept("speed", <Speed />)}
-        {kept("startup", <Startup />)}
-        {kept("health", <DriveHealth />)}
-        {kept("history", <History onRecovered={addMoved} />)}
         {view === "about" && <About />}
       </main></div>
     </div>

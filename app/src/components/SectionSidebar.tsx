@@ -2,7 +2,7 @@ import type { ReactNode } from "react";
 
 export type SectionGroup<Id extends string> = {
   group: string;
-  items: { id: Id; label: string; sub: string; icon: string }[];
+  items: { id: Id; label: string; icon: string }[];
 };
 
 type Props<Id extends string> = {
@@ -32,10 +32,7 @@ export default function SectionSidebar<Id extends string>({
                 onClick={() => onSelect(item.id)}
               >
                 <span className="disk-nav-icon" aria-hidden="true">{item.icon}</span>
-                <span className="disk-nav-text">
-                  <span className="disk-nav-label">{translate(item.label)}</span>
-                  <span className="disk-nav-sub" title={translate(item.sub)}>{translate(item.sub)}</span>
-                </span>
+                <span className="disk-nav-label">{translate(item.label)}</span>
               </button>
             ))}
           </div>

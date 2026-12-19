@@ -1,7 +1,7 @@
 use serde::Serialize;
 #[cfg(any(windows, target_os = "macos"))]
 use std::collections::HashSet;
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -34,6 +34,36 @@ pub struct LeftoverEntry {
     pub confident: bool,
 }
 
+#[cfg(windows)]
+fn dir_size(path: &Path) -> u64 {
+    if crate::walk::ensure_no_links(path).is_err() {
+        return 0;
+    }
+    if path.is_file() {
+        return path.metadata().map(|meta| meta.len()).unwrap_or(0);
+    }
+    // On Windows, DirEntry already holds file sizes from the directory listing.
+    // Reuse that metadata instead of reopening every file by its full path.
+    let mut dirs = vec![path.to_path_buf()];
+    let mut total = 0;
+    while let Some(dir) = dirs.pop() {
+        let Ok(entries) = std::fs::read_dir(dir) else { continue };
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else { continue };
+            if crate::walk::is_link(&meta) {
+                continue;
+            }
+            if meta.is_dir() {
+                dirs.push(entry.path());
+            } else if meta.is_file() {
+                total += meta.len();
+            }
+        }
+    }
+    total
+}
+
+#[cfg(not(windows))]
 fn dir_size(path: &Path) -> u64 {
     if crate::walk::ensure_no_links(path).is_err() {
         return 0;
@@ -378,17 +408,22 @@ fn windows_data_index(home: &Path, names: &HashSet<String>, installed: &[PathBuf
 }
 
 #[cfg(windows)]
-fn list_windows_apps(home: &Path) -> Vec<AppInfo> {
+fn list_windows_apps(home: &Path, preview: impl FnOnce(&[AppInfo])) -> Vec<AppInfo> {
     let (mut apps, installed) = registered_windows_apps();
-    let names = apps.iter().map(|app| normalize(&app.name)).collect();
-    let index = windows_data_index(home, &names, &installed);
+    apps.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
+    preview(&apps);
+    let names = apps.iter().map(|app| normalize(&app.name)).filter(|name| name.len() >= 5).collect();
+    let mut data_bytes = HashMap::<String, u64>::new();
+    for entry in windows_data_index(home, &names, &installed) {
+        *data_bytes.entry(entry.norm_name).or_default() += dir_size(&entry.path);
+    }
+    let mut sizes = HashMap::new();
     for app in &mut apps {
         let folder = Path::new(&app.path);
         if app.size_bytes == 0 && !app.path.is_empty() && folder.is_dir() && !home.starts_with(folder) {
-            app.size_bytes = dir_size(folder);
+            app.size_bytes = *sizes.entry(folder.to_path_buf()).or_insert_with(|| dir_size(folder));
         }
-        let norm = normalize(&app.name);
-        app.data_bytes = index.iter().filter(|e| matches(e, None, &norm).is_some()).map(|e| dir_size(&e.path)).sum();
+        app.data_bytes = data_bytes.get(&normalize(&app.name)).copied().unwrap_or(0);
     }
     apps.sort_by(|a, b| (b.size_bytes + b.data_bytes).cmp(&(a.size_bytes + a.data_bytes)));
     apps
@@ -516,13 +551,20 @@ pub async fn run_uninstaller(
     }
 }
 
-pub async fn list_apps() -> Result<Vec<AppInfo>, String> {
-    tokio::task::spawn_blocking(|| {
+pub async fn list_apps(app: crate::jharu_host::AppHandle, token: Option<String>) -> Result<Vec<AppInfo>, String> {
+    tokio::task::spawn_blocking(move || {
         #[cfg(target_os = "windows")]
         {
+            use crate::jharu_host::Emitter;
             let home = dirs::home_dir().ok_or("No home directory")?;
-            return Ok(list_windows_apps(&home));
+            return Ok(list_windows_apps(&home, |apps| {
+                if let Some(token) = token {
+                    let _ = app.emit("app-list-preview", (token, apps));
+                }
+            }));
         }
+        #[cfg(not(windows))]
+        let _ = (app, token);
         #[cfg(all(unix, not(target_os = "macos")))]
         {
             return Err("App listing is available on macOS and Windows.".to_string());

@@ -133,6 +133,7 @@ export const AGENT_LABELS = {
   omp: "OMP",
   zcode: "ZCode",
   dsh: "DSH",
+  pi: "Pi",
 };
 
 export const AGENT_COLORS = {
@@ -144,6 +145,7 @@ export const AGENT_COLORS = {
   omp: "#2dd4bf",
   zcode: "#2563eb",
   dsh: "#4f46e5",
+  pi: "#a855f7",
   other: "#94a3b8",
 };
 

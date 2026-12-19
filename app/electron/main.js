@@ -661,6 +661,13 @@ ipcMain.on("refresh", async (event) => {
 ipcMain.handle("open-usage-board", async () => {
   await focusWindow(() => boardWin, createBoardWindow);
 });
+ipcMain.handle("board-open-main", async (event) => {
+  const board = senderWindow(event);
+  if (!board || board !== boardWin) return false;
+  await focusWindow(() => mainWin, createDashboardWindow);
+  if (!board.isDestroyed()) board.close();
+  return true;
+});
 ipcMain.handle("open-tools", async () => {
   const window = await focusWindow(() => mainWin, createDashboardWindow);
   if (window) window.webContents.send("navigate", "tools");

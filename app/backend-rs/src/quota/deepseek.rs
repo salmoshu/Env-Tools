@@ -6,14 +6,18 @@
 //! 官方控制台。累计消费官方也不提供，本地按「相邻两次采集的余额
 //! 净减少量」累计（充值造成的负增量不计），从首次跟踪起算。
 
-use serde_json::Value;
+use chrono::{DateTime, Days, Local, NaiveDate};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use super::http::get_json;
-use super::util::{env_timeout, fetched_now, num};
+use super::util::{env_timeout, fetched_now, num, num_opt};
 use crate::accounts::AccountProfile;
+use crate::analytics::Period;
 use crate::settings::{env_enabled, env_value, read_json};
 
 const DEEPSEEK_BALANCE_URL: &str = "https://api.deepseek.com/user/balance";
@@ -28,7 +32,7 @@ pub fn normalize_deepseek(data: &Value) -> Value {
             .find(|b| b.get("currency").and_then(|v| v.as_str()).unwrap_or("").to_uppercase() == "CNY")
             .unwrap_or(&infos[0]);
         (
-            num(balance.get("total_balance")),
+            balance.get("total_balance").and_then(num_opt),
             num(balance.get("granted_balance")),
             num(balance.get("topped_up_balance")),
             balance
@@ -40,12 +44,13 @@ pub fn normalize_deepseek(data: &Value) -> Value {
     } else {
         // 兼容旧抓包格式（report data 字段）
         (
-            num(data.get("data").and_then(|d| d.get("balance"))),
+            data.pointer("/data/balance").and_then(num_opt),
             num(data.get("data").and_then(|d| d.get("giveAmount"))),
             num(data.get("data").and_then(|d| d.get("rechargeAmount"))),
             "CNY".to_string(),
         )
     };
+    let total_display = total.unwrap_or_default();
     let symbol = if currency == "USD" { "$" } else { "¥" };
     let available = data
         .get("is_available")
@@ -53,7 +58,7 @@ pub fn normalize_deepseek(data: &Value) -> Value {
         .unwrap_or(true);
     let mut extra_lines = vec![
         format!("Topped-up: {symbol}{topped_up:.2}   Granted: {symbol}{granted:.2}"),
-        format!("Total balance: {symbol}{total:.2}"),
+        format!("Total balance: {symbol}{total_display:.2}"),
     ];
     if !available {
         extra_lines.push("Account unavailable".to_string());
@@ -62,7 +67,7 @@ pub fn normalize_deepseek(data: &Value) -> Value {
     let stats = serde_json::json!([
         {"label": "Topped-up", "value": format!("{symbol}{topped_up:.2}")},
         {"label": "Granted", "value": format!("{symbol}{granted:.2}")},
-        {"label": "Total", "value": format!("{symbol}{total:.2}")},
+        {"label": "Total", "value": format!("{symbol}{total_display:.2}")},
     ]);
     serde_json::json!({
         "provider": "DeepSeek",
@@ -144,7 +149,6 @@ fn acquire_lock(path: &Path) -> Option<SpendLock> {
                     continue;
                 }
                 if Instant::now() >= deadline {
-                    // 拿不到锁也继续：宁可冒一次并发写风险，也不让配额采集卡死
                     return None;
                 }
                 std::thread::sleep(Duration::from_millis(25));
@@ -249,46 +253,103 @@ fn ensure_spend_start(state_path: &Path, marker_path: &Path, state: &Value) -> S
     candidate
 }
 
-/// 依据本次余额快照更新累计消费：余额净减少量（>0）计入 spent。
-/// 返回 (spent, since_iso)；since 始终来自起始日标记文件。
-fn track_spend_at(
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default)]
+struct SpendEntry {
+    spent: f64,
+    since: String,
+    last_total: Option<f64>,
+    last_observed_at: Option<i64>,
+    currency: Option<String>,
+    daily_spend: BTreeMap<String, BTreeMap<String, f64>>,
+}
+
+/// 把余额净减少量记入累计值和观察当天。迁移前的累计值没有日明细。
+fn track_spend_at_time(
     state_path: &Path,
     marker_path: &Path,
     account_id: &str,
     snapshot: &Value,
+    now: DateTime<Local>,
 ) -> (f64, String) {
-    let _lock = acquire_lock(&sibling(state_path, ".lock"));
+    let lock = acquire_lock(&sibling(state_path, ".lock"));
     let mut state = read_spend_state(state_path);
+    let mut entry: SpendEntry = state.get(account_id).cloned()
+        .and_then(|value| serde_json::from_value(value).ok()).unwrap_or_default();
+    let Some(_lock) = lock else {
+        let since = read_marker(marker_path).unwrap_or_else(|| now.date_naive().to_string());
+        return (entry.spent, since);
+    };
     let since = ensure_spend_start(state_path, marker_path, &state);
-    let entry = state.get(account_id).cloned().unwrap_or_else(|| {
-        serde_json::json!({ "spent": 0.0, "since": since, "last_total": Value::Null })
-    });
-    let mut spent = entry.get("spent").and_then(|v| v.as_f64()).unwrap_or(0.0);
-    if let Some(last) = entry.get("last_total").and_then(|v| v.as_f64()) {
-        let current = snapshot.get("total").and_then(|v| v.as_f64()).unwrap_or(last);
-        let delta = last - current;
-        // 正增量 = 消费；负增量 = 充值/赠送入账，不冲减累计消费
-        if delta > 0.0 {
-            spent += delta;
+    let Some(current) = snapshot.get("total").and_then(Value::as_f64).filter(|v| v.is_finite()) else {
+        return (entry.spent, since);
+    };
+    let observed_at = now.timestamp_millis();
+    if entry.last_observed_at.is_some_and(|at| at >= observed_at) {
+        return (entry.spent, since);
+    }
+    let currency = snapshot.get("currency").and_then(Value::as_str).unwrap_or("CNY");
+    if entry.currency.as_deref().is_none_or(|previous| previous == currency) {
+        if let Some(last) = entry.last_total {
+            let delta = (last - current).max(0.0);
+            entry.spent += delta;
+            if entry.last_observed_at.is_some() {
+                *entry.daily_spend.entry(currency.into()).or_default().entry(now.date_naive().to_string()).or_default() += delta;
+            }
         }
+    } else {
+        entry.spent = 0.0;
     }
-    let spent = (spent * 100.0).round() / 100.0;
-    let updated = serde_json::json!({
-        "spent": spent,
-        "since": since,
-        "last_total": snapshot.get("total").cloned().unwrap_or(Value::Null),
-    });
-    if let Some(obj) = state.as_object_mut() {
-        obj.insert(account_id.to_string(), updated);
-        let _ = write_state_atomic(state_path, &Value::Object(obj.clone()));
-    }
-    (spent, since)
+    entry.since.clone_from(&since);
+    entry.currency = Some(currency.into());
+    entry.last_total = Some(current);
+    entry.last_observed_at = Some(observed_at);
+    state[account_id] = json!(entry);
+    let _ = write_state_atomic(state_path, &state);
+    (entry.spent, since)
 }
 
-fn track_spend(account_id: &str, snapshot: &Value) -> (f64, String) {
+fn track_spend(account_id: &str, snapshot: &Value, now: DateTime<Local>) -> (f64, String) {
     let state_path = spend_state_path();
     let marker_path = sibling(&state_path, ".started");
-    track_spend_at(&state_path, &marker_path, account_id, snapshot)
+    track_spend_at_time(&state_path, &marker_path, account_id, snapshot, now)
+}
+
+fn weekly_spend_at(path: &Path, account: &str, week_start: &str, today: NaiveDate, period: Period) -> Value {
+    let state = read_spend_state(path);
+    let entry: SpendEntry = state.get(account).cloned()
+        .and_then(|value| serde_json::from_value(value).ok()).unwrap_or_default();
+    let currency = entry.currency.as_deref().unwrap_or("CNY");
+    let week_of = |day| crate::quota_history::calendar_week_start(day, week_start == "sunday");
+    let mut totals: BTreeMap<NaiveDate, f64> = BTreeMap::new();
+    if let Some(days) = entry.daily_spend.get(currency) {
+        for (date, &amount) in days {
+            let Ok(day) = NaiveDate::parse_from_str(date, "%Y-%m-%d") else { continue };
+            if day <= period.end && period.start.is_none_or(|start| day >= start) {
+                *totals.entry(week_of(day)).or_default() += amount;
+            }
+        }
+    }
+    let mut weeks = Vec::new();
+    if let Some((&first, _)) = totals.first_key_value() {
+        let current = week_of(today);
+        let last = week_of(period.end);
+        let mut start = first;
+        while start <= last {
+            weeks.push(json!({
+                "start": start.to_string(),
+                "end": (start + Days::new(6)).to_string(),
+                "current": start == current,
+                "spent": totals.get(&start),
+            }));
+            start = start + Days::new(7);
+        }
+    }
+    json!({ "ok": true, "weeks": weeks, "currency": currency })
+}
+
+pub(crate) fn weekly_spend(account: &str, week_start: &str, today: NaiveDate, period: Period) -> Value {
+    weekly_spend_at(&spend_state_path(), account, week_start, today, period)
 }
 
 pub fn collect(profile: &AccountProfile) -> Result<Value, String> {
@@ -300,6 +361,7 @@ pub fn collect(profile: &AccountProfile) -> Result<Value, String> {
         env_enabled("DEEPSEEK_USE_PROXY", true),
         env_timeout("DEEPSEEK_TIMEOUT", 30),
     )?;
+    let now = Local::now();
     let mut account = normalize_deepseek(&data);
     account["account_id"] = Value::String(profile.id.clone());
     account["account_label"] = Value::String(profile.label.clone());
@@ -308,7 +370,7 @@ pub fn collect(profile: &AccountProfile) -> Result<Value, String> {
         .as_object_mut()
         .and_then(|obj| obj.remove("_balance_snapshot"))
         .unwrap_or_else(|| serde_json::json!({}));
-    let (spent, since) = track_spend(&profile.id, &snapshot);
+    let (spent, since) = track_spend(&profile.id, &snapshot, now);
     let symbol = snapshot
         .get("currency")
         .and_then(|v| v.as_str())
@@ -334,6 +396,10 @@ pub fn collect(profile: &AccountProfile) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn track_spend_at(state: &Path, marker: &Path, account: &str, snapshot: &Value) -> (f64, String) {
+        track_spend_at_time(state, marker, account, snapshot, Local::now())
+    }
 
     fn temp_dir() -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -403,6 +469,34 @@ mod tests {
         assert_eq!(since, "2026-10-24");
         assert!((spent - 2.0).abs() < 1e-9);
         assert_eq!(std::fs::read_to_string(&marker).unwrap().trim(), "2026-10-24");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn weekly_spend_groups_balance_drops_by_date_account_and_currency() {
+        use chrono::TimeZone;
+        let dir = temp_dir();
+        let state = dir.join("deepseek-spend.json");
+        let marker = dir.join("deepseek-spend.json.started");
+        let local = |day, hour| Local.with_ymd_and_hms(2026, 12, day, hour, 0, 0).unwrap();
+        // Sunday, then Monday. Recharge contributes zero, and a late response
+        // from the prior day cannot replace the current baseline.
+        for (day, hour, total) in [(6, 9, 40.0), (6, 10, 37.0), (7, 9, 50.0), (6, 11, 36.0), (7, 10, 47.5)] {
+            track_spend_at_time(&state, &marker, "default", &json!({"total":total,"currency":"USD"}), local(day, hour));
+        }
+        track_spend_at_time(&state, &marker, "other", &json!({"total":100,"currency":"CNY"}), local(7, 10));
+        let today = local(14, 10).date_naive();
+        let period = Period { start: None, end: today };
+        let result = weekly_spend_at(&state, "default", "monday", today, period);
+        assert_eq!(result["currency"], "USD");
+        assert_eq!(result["weeks"][0]["spent"], 3.0);
+        assert_eq!(result["weeks"][1]["spent"], 2.5);
+        assert_eq!(result["weeks"][2]["spent"], Value::Null);
+        let sunday = weekly_spend_at(&state, "default", "sunday", today, period);
+        assert_eq!(sunday["weeks"][0]["spent"], 5.5);
+        assert_eq!(weekly_spend_at(&state, "other", "monday", today, period)["weeks"], json!([]));
+        let period = Period { start: Some(local(7, 0).date_naive()), end: local(7, 0).date_naive() };
+        assert_eq!(weekly_spend_at(&state, "default", "monday", today, period)["weeks"][0]["spent"], 2.5);
         std::fs::remove_dir_all(dir).ok();
     }
 }

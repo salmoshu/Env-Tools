@@ -15,12 +15,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use chrono::{DateTime, Datelike, Local, TimeZone, Timelike};
 
 mod daily;
+pub(crate) mod launchers;
 pub use daily::{Page, Period};
+pub(crate) use launchers::{is_generic_work_dir, launcher_sessions, LauncherSessions};
 
 pub const RECORD_RETENTION_DAYS: i64 = 400;
 pub const SESSION_CAP: usize = 500;
-pub const AGENTS: [&str; 9] = [
-    "all", "kimi", "kimi-work", "codex", "glm", "deepseek", "omp", "zcode", "dsh",
+pub const AGENTS: [&str; 10] = [
+    "all", "kimi", "kimi-work", "codex", "glm", "deepseek", "omp", "zcode", "dsh", "pi",
 ];
 /// 速率卡全屏"活跃明细"窗口：近 1 天（15m/60m 速率 KPI 仍按各自短窗计算）
 pub const ACTIVE_WINDOW_SECS: i64 = 86_400;
@@ -42,6 +44,8 @@ pub enum Source {
     /// DeepSeek Harness（$DSH_HOME 或 ~/.dsh 下 sessions/**/session.v*.jsonl[.zstd]
     /// 的 assistant/message usage 记录；底层模型任意，统一归 dsh agent）
     Dsh,
+    /// Pi Coding Agent JSONL sessions.
+    Pi,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -109,6 +113,8 @@ pub struct AnalyticsState {
     pub files: HashMap<String, FileState>,
     /// kimi session_index.jsonl：session_id → 工作目录（每次扫描重新读取）
     pub session_index: HashMap<String, String>,
+    session_labels: HashMap<String, String>,
+    launchers: LauncherSessions,
     scanned: bool,
     /// 上次扫描的秒级时间戳：节流窗内跳过重扫（WSL/聚合走 9P，全量 stat 20s+）；
     /// /api/cache-clear 置 0 以强制重扫
@@ -143,6 +149,10 @@ struct ScanCache {
 const SCAN_CACHE_VERSION: u32 = 6;
 
 impl AnalyticsState {
+    pub fn set_launcher_sessions(&mut self, sessions: LauncherSessions) {
+        self.launchers = sessions;
+    }
+
     /// Quota engines use a separate scan cache for recent reset windows.
     /// Do not rebuild or persist duplicate daily indexes for these scopes.
     pub fn hydrate_quota_once(&mut self, path: &Path) {
@@ -474,20 +484,47 @@ pub(crate) fn parse_omp_session_cwd(line: &str) -> Option<String> {
     Some(cwd.to_string())
 }
 
-/// assistant message 行 → 用量记录。模型名取 provider/model 合成
-/// （如 kimi-code/k3-256k，与 kimi 源的命名口径一致便于图表归组）
+fn pi_header(line: &str) -> Option<(String, String)> {
+    if !line.contains("\"session\"") {
+        return None;
+    }
+    let entry: serde_json::Value = serde_json::from_str(line).ok()?;
+    if entry.get("type")?.as_str()? != "session" {
+        return None;
+    }
+    let sid = entry.get("id")?.as_str()?.trim();
+    if sid.is_empty() {
+        return None;
+    }
+    let cwd = entry.get("cwd").and_then(|v| v.as_str()).unwrap_or_default();
+    Some((sid.to_string(), cwd.to_string()))
+}
+
+/// OMP 与 Pi 的 assistant 消息共享 provider/model 与用量字段。
 pub(crate) fn parse_omp_line(line: &str, sid: &str) -> Option<TurnRecord> {
+    parse_agent_message(line, sid, Source::Omp)
+}
+
+fn parse_agent_message(line: &str, sid: &str, source: Source) -> Option<TurnRecord> {
     if !line.contains("\"usage\"") {
         return None;
     }
     let rec: serde_json::Value = serde_json::from_str(line).ok()?;
-    if rec.get("type")?.as_str()? != "message" {
-        return None;
-    }
-    let message = rec.get("message")?;
-    if message.get("role")?.as_str()? != "assistant" {
-        return None;
-    }
+    let message = match rec.get("type")?.as_str()? {
+        "message" => {
+            let message = rec.get("message")?;
+            let role = message.get("role")?.as_str()?;
+            if role != "assistant" && !(source == Source::Pi && role == "toolResult") {
+                return None;
+            }
+            if message.get("stopReason").and_then(|v| v.as_str()) == Some("pending") {
+                return None;
+            }
+            message
+        }
+        "usage" if source == Source::Pi => &rec,
+        _ => return None,
+    };
     let usage = message.get("usage")?;
     if !usage.is_object() {
         return None;
@@ -501,6 +538,7 @@ pub(crate) fn parse_omp_line(line: &str, sid: &str) -> Option<TurnRecord> {
         .or_else(|| {
             message
                 .get("completedAt")
+                .or_else(|| message.get("timestamp"))
                 .and_then(|v| v.as_i64())
                 .and_then(normalize_ts)
         })?;
@@ -522,7 +560,7 @@ pub(crate) fn parse_omp_line(line: &str, sid: &str) -> Option<TurnRecord> {
     if !(0.0..=CODEX_SPAN_MAX_SECS).contains(&gen_seconds) {
         gen_seconds = 0.0;
     }
-    Some(TurnRecord {
+    let record = TurnRecord {
         ts,
         model,
         input: count_field(usage, "input"),
@@ -532,7 +570,11 @@ pub(crate) fn parse_omp_line(line: &str, sid: &str) -> Option<TurnRecord> {
         sid: sid.to_string(),
         quota_account: None,
         gen_seconds,
-    })
+    };
+    if source == Source::Pi && record.input + record.output + record.cache_read + record.cache_creation == 0 {
+        return None;
+    }
+    Some(record)
 }
 
 // --- DeepSeek Harness（$DSH_HOME 或 ~/.dsh）---------------------------------
@@ -788,15 +830,19 @@ fn live_initial_offset(path: &Path) -> i64 {
     (start + count as u64) as i64
 }
 
-fn live_log_context(path: &Path, source: Source) -> Option<(Option<String>, String)> {
+fn live_log_context(path: &Path, source: Source) -> Option<(Option<String>, Option<String>, String)> {
     use std::io::{BufRead, BufReader, Read};
-    if !matches!(source, Source::Codex | Source::Omp) {
+    if !matches!(source, Source::Codex | Source::Omp | Source::Pi) {
         return None;
     }
     let header = BufReader::new(std::fs::File::open(path).ok()?.take(128 * 1024));
     let mut cwd = None;
     let mut model = String::new();
     for line in header.lines().map_while(Result::ok) {
+        if source == Source::Pi {
+            let (id, cwd) = pi_header(&line)?;
+            return Some((Some(id), Some(cwd), model));
+        }
         if source == Source::Omp {
             cwd = parse_omp_session_cwd(&line);
             break;
@@ -808,7 +854,7 @@ fn live_log_context(path: &Path, source: Source) -> Option<(Option<String>, Stri
             model = next_model;
         }
     }
-    Some((cwd, model))
+    Some((None, cwd, model))
 }
 
 /// 读取自 offset 起新增的完整行文本（末尾未换行的半截行留待下次）。
@@ -857,7 +903,9 @@ fn load_session_index(kimi_home: &Path) -> HashMap<String, String> {
                     rec.get("sessionId").and_then(|v| v.as_str()),
                     rec.get("workDir").and_then(|v| v.as_str()),
                 ) {
-                    index.insert(sid.to_string(), wd.to_string());
+                    if !wd.trim().is_empty() && wd != "(unknown)" {
+                        index.insert(sid.to_string(), wd.to_string());
+                    }
                 }
             }
         }
@@ -1033,6 +1081,26 @@ fn project_name(work_dir: &str) -> String {
         .to_string()
 }
 
+fn session_project_name(work_dir: &str, label: Option<&str>) -> String {
+    if !is_generic_work_dir(work_dir) {
+        return project_name(work_dir);
+    }
+    if let Some(label) = label.filter(|label| !label.is_empty()) {
+        return label.to_string();
+    }
+    launchers::launcher_for_dir(work_dir).unwrap_or("(unknown)").into()
+}
+
+fn session_work_dir<'a>(log_dir: Option<&'a String>, indexed_dir: Option<&'a String>) -> &'a str {
+    let log_dir = log_dir.map(String::as_str);
+    let indexed_dir = indexed_dir.map(String::as_str);
+    log_dir.filter(|dir| !is_generic_work_dir(dir))
+        .or(indexed_dir)
+        .or(log_dir)
+        .filter(|dir| !dir.trim().is_empty())
+        .unwrap_or("(unknown)")
+}
+
 /// 会话所属的 CLI 身份（区别于按模型名的计费归因）：速率卡与会话列表的
 /// "agent/model" 标签以它为准。自定义模型名可能带 deepseek/ 等前缀，
 /// 按模型归因子会把 Kimi Code 的会话显示成别家 agent。
@@ -1044,6 +1112,7 @@ pub fn cli_of(source: Source) -> &'static str {
         Source::ZCode => "zcode",
         Source::Omp => "omp",
         Source::Dsh => "dsh",
+        Source::Pi => "pi",
     }
 }
 
@@ -1134,17 +1203,8 @@ pub(crate) fn build_weekly_quota<'a>(
 pub fn agent_of(source: Source, model: &str) -> &'static str {
     // omp/zcode/kimi-work 源整体归各自 agent：底层模型可任意，
     // 按模型归并会把这些客户端的用量混进别家统计，且筛选/图标都以客户端身份为准
-    if source == Source::Omp {
-        return "omp";
-    }
-    if source == Source::ZCode {
-        return "zcode";
-    }
-    if source == Source::KimiWork {
-        return "kimi-work";
-    }
-    if source == Source::Dsh {
-        return "dsh";
+    if matches!(source, Source::Omp | Source::ZCode | Source::KimiWork | Source::Dsh | Source::Pi) {
+        return cli_of(source);
     }
     let lowered = model.to_lowercase();
     if lowered.contains("glm") || lowered.contains("zhipu") || lowered.starts_with("zai/") {
@@ -1167,6 +1227,11 @@ pub fn quota_provider_of(source: Source, model: &str) -> Option<&'static str> {
         Source::Kimi | Source::KimiWork => Some("kimi"),
         Source::Codex => Some("codex"),
         Source::ZCode => Some("glm"),
+        Source::Pi => match model.split_once('/').map(|(provider, _)| provider) {
+            Some("openai-codex") => Some("codex"),
+            Some("kimi-code") => Some("kimi"),
+            _ => None,
+        },
         Source::Omp | Source::Dsh => {
             let lowered = model.to_lowercase();
             if lowered.contains("kimi") {
@@ -1195,7 +1260,7 @@ fn quota_account_for_home(source: Source, home: &Path) -> String {
         Source::Kimi | Source::KimiWork => crate::accounts::Provider::Kimi,
         Source::Codex => crate::accounts::Provider::Codex,
         Source::ZCode => crate::accounts::Provider::Glm,
-        Source::Omp | Source::Dsh => return "unknown".to_string(),
+        Source::Omp | Source::Dsh | Source::Pi => return "unknown".to_string(),
     };
     crate::accounts::profiles(provider)
         .into_iter()
@@ -1375,11 +1440,12 @@ impl AnalyticsState {
             omp_homes,
             kimi_work_homes,
             &[],
+            &[],
             now,
         )
     }
 
-    /// scan_all 的 DeepSeek Harness 扩展版：dsh_homes 为 $DSH_HOME / ~/.dsh 根。
+    /// dsh_homes 为 $DSH_HOME / ~/.dsh，pi_sessions 为 Pi 的会话目录。
     #[allow(clippy::too_many_arguments)]
     pub fn scan_all_full(
         &mut self,
@@ -1389,6 +1455,7 @@ impl AnalyticsState {
         omp_homes: &[PathBuf],
         kimi_work_homes: &[PathBuf],
         dsh_homes: &[PathBuf],
+        pi_sessions: &[PathBuf],
         now: i64,
     ) -> bool {
         self.scan_impl(
@@ -1398,6 +1465,7 @@ impl AnalyticsState {
             omp_homes,
             kimi_work_homes,
             dsh_homes,
+            pi_sessions,
             now,
             false,
         )
@@ -1420,6 +1488,7 @@ impl AnalyticsState {
             omp_homes,
             kimi_work_homes,
             &[],
+            &[],
             now,
         );
     }
@@ -1433,6 +1502,7 @@ impl AnalyticsState {
         omp_homes: &[PathBuf],
         kimi_work_homes: &[PathBuf],
         dsh_homes: &[PathBuf],
+        pi_sessions: &[PathBuf],
         now: i64,
     ) {
         self.scan_impl(
@@ -1442,6 +1512,7 @@ impl AnalyticsState {
             omp_homes,
             kimi_work_homes,
             dsh_homes,
+            pi_sessions,
             now,
             true,
         );
@@ -1456,6 +1527,7 @@ impl AnalyticsState {
         omp_homes: &[PathBuf],
         kimi_work_homes: &[PathBuf],
         dsh_homes: &[PathBuf],
+        pi_sessions: &[PathBuf],
         now: i64,
         live: bool,
     ) -> bool {
@@ -1469,6 +1541,14 @@ impl AnalyticsState {
             for home in kimi_homes.iter().chain(kimi_work_homes.iter()) {
                 self.session_index.extend(load_session_index(home));
             }
+            for (sid, dir) in &self.launchers.dirs {
+                self.session_index.entry(sid.clone()).and_modify(|current| {
+                    if is_generic_work_dir(current) {
+                        current.clone_from(dir);
+                    }
+                }).or_insert_with(|| dir.clone());
+            }
+            self.session_labels.clone_from(&self.launchers.labels);
         }
 
         let mut sources: Vec<(Source, PathBuf, String, fn(&Path) -> String, fn(&str) -> bool)> = Vec::new();
@@ -1509,6 +1589,15 @@ impl AnalyticsState {
                 (|name: &str| name.ends_with(".jsonl")) as fn(&str) -> bool,
             ));
         }
+        for root in pi_sessions {
+            sources.push((
+                Source::Pi,
+                root.clone(),
+                "unknown".into(),
+                omp_session_id,
+                |name| name.ends_with(".jsonl"),
+            ));
+        }
 
         let mut seen = HashSet::new();
         for (source, root, quota_account, session_id_of, selector) in sources {
@@ -1527,14 +1616,14 @@ impl AnalyticsState {
                 if !seen.insert(key.clone()) {
                     continue;
                 }
-                let session_id = session_id_of(&wire);
+                let mut session_id = session_id_of(&wire);
                 if !self.files.contains_key(&key) {
                     let offset = if live { live_initial_offset(&wire) } else { 0 };
                     let mut cwds = HashMap::new();
-                    let (cwd, model) = (offset > 0).then(|| live_log_context(&wire, source))
+                    let (header_id, cwd, model) = (offset > 0).then(|| live_log_context(&wire, source))
                         .flatten().unwrap_or_default();
                     if let Some(cwd) = cwd {
-                        cwds.insert(session_id.clone(), cwd);
+                        cwds.insert(header_id.unwrap_or_else(|| session_id.clone()), cwd);
                     }
                     self.files.insert(
                         key.clone(),
@@ -1559,7 +1648,7 @@ impl AnalyticsState {
                     dirty = true;
                 }
                 let replay = state.offset < 0 || (index_history && state.offset > 0
-                    && !self.history.prepare_log(&key, state, &self.session_index, cutoff));
+                    && !self.history.prepare_log(&key, state, &self.session_index, &self.session_labels, cutoff));
                 let old_offset = if replay { 0 } else { state.offset };
                 let (text, new_offset, restarted) = read_new_lines(&wire, old_offset);
                 if (replay || old_offset > 0) && new_offset == 0 && !restarted {
@@ -1581,6 +1670,11 @@ impl AnalyticsState {
                     state.pending_span_secs = 0.0;
                     state.live_usage = None;
                     dirty = true;
+                }
+                if source == Source::Pi {
+                    if let Some(id) = state.cwds.keys().next() {
+                        session_id.clone_from(id);
+                    }
                 }
                 let from = state.records.len();
                 for line in text.split('\n') {
@@ -1624,14 +1718,23 @@ impl AnalyticsState {
                         }
                         continue;
                     }
-                    if source == Source::Omp {
-                        // session 行 → cwd（按文件级会话 ID 登记，与 codex 同法）；
-                        // assistant 消息自带模型与 usage，无需 current_model 推进
-                        if let Some(cwd) = parse_omp_session_cwd(line) {
+                    if matches!(source, Source::Omp | Source::Pi) {
+                        if source == Source::Pi {
+                            if let Some((id, cwd)) = pi_header(line) {
+                                state.cwds.insert(id.clone(), cwd);
+                                session_id = id;
+                                dirty = true;
+                            }
+                        } else if let Some(cwd) = parse_omp_session_cwd(line) {
                             state.cwds.insert(session_id.clone(), cwd);
                             dirty = true;
                         }
-                        if let Some(mut record) = parse_omp_line(line, &session_id) {
+                        let record = if source == Source::Omp {
+                            parse_omp_line(line, &session_id)
+                        } else {
+                            parse_agent_message(line, &session_id, source)
+                        };
+                        if let Some(mut record) = record {
                             if let Some(provider) = quota_provider_of(source, &record.model) {
                                 record.quota_account = Some(quota_active_account(provider));
                             }
@@ -1687,7 +1790,7 @@ impl AnalyticsState {
                     }
                 }
                 if index_history && (replace || old_offset != new_offset) {
-                    self.history.update(&key, state, &self.session_index, from, replace);
+                    self.history.update(&key, state, &self.session_index, &self.session_labels, from, replace);
                 }
                 let before = state.records.len();
                 state
@@ -1791,7 +1894,7 @@ impl AnalyticsState {
                 }
                 state.offset = size;
                 if index_history {
-                    self.history.update(&key, state, &self.session_index, 0, true);
+                    self.history.update(&key, state, &self.session_index, &self.session_labels, 0, true);
                 }
                 state.records.retain(|record| normalize_ts(record.ts).is_some_and(|ts| ts >= cutoff));
                 dirty = true;
@@ -1879,7 +1982,7 @@ impl AnalyticsState {
                         state.offset = new_watermark;
                     }
                     if index_history && (replay || previous != state.offset) {
-                        self.history.update(&key, state, &self.session_index, from, replay);
+                        self.history.update(&key, state, &self.session_index, &self.session_labels, from, replay);
                     }
                     let before = state.records.len();
                     state
@@ -1905,7 +2008,8 @@ impl AnalyticsState {
         }
         if index_history {
             // Migrate records for missing logs from older cache versions too.
-            dirty |= self.history.seed_missing(&self.files, &self.session_index);
+            dirty |= self.history.seed_missing(&self.files, &self.session_index, &self.session_labels);
+            dirty |= self.history.resolve_metadata(&self.session_index, &self.session_labels);
         }
         dirty
     }
@@ -2007,21 +2111,13 @@ impl AnalyticsState {
                 if agent != "all" && record_agent != agent {
                     continue;
                 }
-                let work_dir = if matches!(
-                    state.source,
-                    Source::Codex | Source::ZCode | Source::Omp | Source::Dsh
-                ) {
-                    state
-                        .cwds
-                        .get(&record.sid)
-                        .cloned()
-                        .unwrap_or_else(|| "(unknown)".into())
-                } else {
-                    self.session_index
-                        .get(&record.sid)
-                        .cloned()
-                        .unwrap_or_else(|| "(unknown)".into())
-                };
+                let work_dir = session_work_dir(
+                    state.cwds.get(&record.sid), self.session_index.get(&record.sid),
+                ).to_string();
+                let project = session_project_name(
+                    &work_dir,
+                    self.session_labels.get(&record.sid).map(String::as_str),
+                );
                 let local = Local
                     .timestamp_opt(record.ts, 0)
                     .single()
@@ -2034,7 +2130,7 @@ impl AnalyticsState {
                     record.input + record.output + record.cache_read + record.cache_creation;
                 if record.ts >= now_sec - ACTIVE_WINDOW_SECS {
                     active_day_tokens += total;
-                    let pname = project_name(&work_dir).to_string();
+                    let pname = project.clone();
                     if record.ts >= now_sec - 3600 {
                         recent60_tokens += total;
                         *recent60_by_project.entry(pname.clone()).or_default() += total;
@@ -2113,7 +2209,6 @@ impl AnalyticsState {
                 model_agent
                     .entry(record.model.clone())
                     .or_insert(record_agent);
-                let project = project_name(&work_dir);
                 let normalized = normalize_work_dir(&work_dir);
                 *project_total
                     .entry((project.clone(), normalized.clone()))
