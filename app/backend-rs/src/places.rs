@@ -197,8 +197,12 @@ fn places() -> Vec<Place> {
 
 /// Locations outside the home folder, by absolute path.
 fn system_places() -> Vec<(std::path::PathBuf, &'static str, Kind)> {
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     use Kind::*;
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     let mut v = vec![];
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let v = vec![];
     #[cfg(target_os = "windows")]
     {
         let drive = std::path::PathBuf::from(format!("{}\\", std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into())));

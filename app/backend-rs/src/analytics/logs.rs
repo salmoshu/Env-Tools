@@ -43,9 +43,10 @@ impl Stamp {
         if !m.is_file() {
             return Err(io::Error::other("not a regular log"));
         }
-        let mut stamp = Self::cheap(&m);
+        let stamp = Self::cheap(&m);
         #[cfg(windows)]
-        {
+        let stamp = {
+            let mut stamp = stamp;
             // Most WSL logs are unchanged. Avoid an extra handle on every poll.
             stamp.id = match previous {
                 Some(old)
@@ -57,7 +58,8 @@ impl Stamp {
                 }
                 _ => crate::usage::file_info(path, &m).id,
             };
-        }
+            stamp
+        };
         #[cfg(not(windows))]
         let _ = previous;
         Ok(stamp)

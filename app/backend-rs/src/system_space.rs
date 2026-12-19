@@ -1586,7 +1586,10 @@ mod mac {
 /// The Docker command line client, wherever this platform keeps it. A
 /// Finder-launched app gets a minimal PATH, so the usual places are tried.
 fn docker_binary() -> Option<PathBuf> {
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     let mut explicit: Vec<PathBuf> = vec![];
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let explicit: Vec<PathBuf> = vec![];
     #[cfg(target_os = "windows")]
     {
         for var in ["ProgramFiles", "ProgramW6432"] {
