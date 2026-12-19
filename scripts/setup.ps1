@@ -31,12 +31,7 @@ param(
 )
 
 # --- OS detection -----------------------------------------------------------
-$isWindows = $false
-if ($env:OS -eq 'Windows_NT') { $isWindows = $true }
-if (Get-Variable -Name IsWindows -ErrorAction SilentlyContinue) {
-    if ($IsWindows) { $isWindows = $true }
-}
-if (-not $isWindows) {
+if ($env:OS -ne 'Windows_NT') {
     Write-Host '当前不是 Windows 系统，请改用根目录的 setup.sh。' -ForegroundColor Yellow
     exit 1
 }
@@ -52,7 +47,7 @@ if (-not $PSBoundParameters.ContainsKey('Component')) {
         '5' = 'codex'
         '6' = 'entire'
         '7' = 'zcode'
-        '7' = 'openssh'
+        '8' = 'openssh'
     }
     Write-Host '可部署组件:' -ForegroundColor Cyan
     Write-Host '  [1] all (全部)  [2] kdesk  [3] nodejs  [4] kimi  [5] codex  [6] entire  [7] zcode  [8] openssh'
@@ -94,8 +89,13 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltinRole]::Administra
     $argList = @('-NoProfile','-ExecutionPolicy','Bypass','-File',"`"$PSCommandPath`"") + $Component
     if ($ToolArgs) { $argList += $ToolArgs }
     if ($Interactive) { $argList += '-Interactive' }
-    Start-Process powershell -Verb RunAs -ArgumentList $argList
-    exit
+    try {
+        $child = Start-Process powershell -Verb RunAs -ArgumentList $argList -PassThru -Wait -ErrorAction Stop
+        exit $child.ExitCode
+    } catch {
+        Write-Host "无法启动管理员部署进程: $($_.Exception.Message)" -ForegroundColor Red
+        exit 1
+    }
 }
 
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
