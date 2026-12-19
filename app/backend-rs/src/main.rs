@@ -59,6 +59,7 @@ mod jharu_migration;
 mod junk;
 mod models;
 mod overview;
+mod paths;
 mod places;
 mod processes;
 mod projects;

@@ -1,4 +1,5 @@
 use crate::rules::Safety;
+use crate::paths::comparison_key as path_key;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -275,18 +276,6 @@ fn os_path(s: &str) -> PathBuf {
     return PathBuf::from(s.replace('/', "\\"));
     #[cfg(not(target_os = "windows"))]
     return PathBuf::from(s);
-}
-
-/// Comparable form of a path: separators unified, no trailing slash, and
-/// case-folded where the file system ignores case.
-fn path_key(p: &Path) -> String {
-    let s = p.to_string_lossy().replace('\\', "/");
-    let s = s.trim_end_matches('/').to_string();
-    if cfg!(any(target_os = "windows", target_os = "macos")) {
-        s.to_lowercase()
-    } else {
-        s
-    }
 }
 
 fn is_inside(child: &Path, parent: &Path) -> bool {

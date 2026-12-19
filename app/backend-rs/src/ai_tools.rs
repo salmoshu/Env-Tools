@@ -30,6 +30,7 @@
 use crate::rules::Safety;
 use crate::safety::{Facts, Level, Reason};
 use crate::usage::{reclaimable, Seen, Usage};
+use crate::paths::comparison_key as path_key;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -282,16 +283,6 @@ impl Dirs {
             cache: dirs::cache_dir().unwrap_or_else(|| home.join(".cache")),
             home,
         })
-    }
-}
-
-fn path_key(p: &Path) -> String {
-    let s = p.to_string_lossy().replace('\\', "/");
-    let s = s.trim_end_matches('/').to_string();
-    if cfg!(any(target_os = "windows", target_os = "macos")) {
-        s.to_lowercase()
-    } else {
-        s
     }
 }
 

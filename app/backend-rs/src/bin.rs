@@ -22,6 +22,7 @@
 use crate::rules::Safety;
 use crate::safety::{Level, Reason};
 use crate::trashlog::{self, Entry};
+use crate::paths::comparison_key as key;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -173,18 +174,6 @@ pub struct RestoreOutcome {
 
 fn now_secs() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
-}
-
-/// Comparable form of a path: separators unified, no trailing slash, and
-/// case-folded where the file system ignores case.
-fn key(p: &Path) -> String {
-    let s = p.to_string_lossy().replace('\\', "/");
-    let s = s.trim_end_matches('/').to_string();
-    if cfg!(any(target_os = "windows", target_os = "macos")) {
-        s.to_lowercase()
-    } else {
-        s
-    }
 }
 
 fn file_name_of(path: &str) -> String {
@@ -1243,7 +1232,7 @@ mod tests {
             // extension guess alone; it also holds each item's size.
             for n in &ours {
                 let info = plat::read_info(Path::new(&n.raw.id)).unwrap_or_else(|| panic!("no $I record for {}", n.raw.name));
-                assert_eq!(info.original, fix.dir.join(&n.raw.name), "record names the original path");
+                assert_eq!(key(&info.original), key(&fix.dir.join(&n.raw.name)), "record names the original path");
                 println!("{:<22} listed {:>3} B, record says {:>3} B, dir={}", n.raw.name, n.raw.size, info.size, n.raw.is_dir);
             }
             let folder_item = ours.iter().find(|n| n.raw.name == "my.folder").unwrap();

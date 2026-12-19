@@ -714,11 +714,13 @@ mod tests {
         // Put the moved entries back so the user's bin is left as found.
         #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"))))]
         {
-            let key = root.to_string_lossy().to_lowercase();
+            use crate::paths::comparison_key;
+
+            let key = comparison_key(&root);
             let ours: Vec<_> = trash::os_limited::list()
                 .unwrap()
                 .into_iter()
-                .filter(|t| t.original_parent.to_string_lossy().to_lowercase() == key)
+                .filter(|t| comparison_key(&t.original_parent) == key)
                 .collect();
             assert_eq!(ours.len() as u64, out.moved);
             trash::os_limited::restore_all(ours).unwrap();
