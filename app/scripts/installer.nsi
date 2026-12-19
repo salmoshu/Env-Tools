@@ -13,7 +13,7 @@ ManifestDPIAware true
 
 Name "${APPNAME}"
 OutFile "${SETUP_OUT}"
-InstallDir "$LOCALAPPDATA\${APPNAME}"
+InstallDir "$LOCALAPPDATA\Programs\${APPNAME}"
 InstallDirRegKey HKCU "${REGKEY}" "InstallDir"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
@@ -46,134 +46,96 @@ ${un}probe_done:
 FunctionEnd
 !macroend
 
-; 强杀仍在运行的 Env-Tools 主程序与 Rust 后端进程
-!macro KILL_RUNNING un
-Function ${un}KillRunning
-  nsExec::Exec 'taskkill /F /IM ${APPNAME}.exe'
-  Pop $0
-  nsExec::Exec 'taskkill /F /IM ${BACKEND_EXE}'
-  Pop $0
-FunctionEnd
-!macroend
-
 !insertmacro PROBE_LOCKS ""
 !insertmacro PROBE_LOCKS "un."
-!insertmacro KILL_RUNNING ""
-!insertmacro KILL_RUNNING "un."
+Var Previous
+Var ClearHistory
 
-; 安装/升级前确保旧进程已退出，否则 File /r 会静默写失败产出残缺安装。
-; 流程：先等最多 10s（自升级场景应用正在自退出）→ 仍锁定则
-;   静默模式：taskkill 强杀后再等最多 15s，仍锁 → Abort（不产出残缺包）
-;   交互模式：提示后点“重试”即 taskkill 强杀（后台引擎 env-tools-api 无窗口，
-;   用户无法手动关闭，必须代杀）→ 等最多 15s，仍锁 → 再次询问
+; 等待自动更新发起者主动退出。超时不按镜像名强制结束另一套安装。
+!macro WAIT_FOR_EXIT prefix
+Function ${prefix}WaitForExit
+  StrCpy $R0 0
+wait_again:
+  Call ${prefix}ProbeLocks
+  IntCmp $R9 0 unlocked
+  Sleep 1000
+  IntOp $R0 $R0 + 1
+  IntCmp $R0 25 timed_out wait_again timed_out
+timed_out:
+  IfSilent cancel
+  MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "请先退出当前目录的 Env-Tools 和后台数据引擎，再重试。" IDRETRY wait_again
+cancel:
+  SetErrorLevel 2
+  Abort
+unlocked:
+FunctionEnd
+!macroend
+!insertmacro WAIT_FOR_EXIT ""
+!insertmacro WAIT_FOR_EXIT "un."
+
 Function .onInit
-  IfFileExists "$INSTDIR\${APPNAME}.exe" 0 init_done
-  StrCpy $R0 0
-init_wait:
-  Call ProbeLocks
-  IntCmp $R9 0 init_done
-  IntOp $R0 $R0 + 1
-  IntCmp $R0 10 0 init_sleep init_still_locked
-init_sleep:
-  Sleep 1000
-  Goto init_wait
-init_still_locked:
-  IfSilent init_kill init_ask
-init_ask:
-  MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "检测到 Env-Tools 正在运行（含后台数据引擎）。$\r$\n点击“重试”将自动结束这些进程并继续，或点击“取消”中止安装。" IDRETRY init_retry IDCANCEL init_abort
-init_retry:
-  Call KillRunning
-  StrCpy $R0 0
-init_retry_wait:
-  Call ProbeLocks
-  IntCmp $R9 0 init_done
-  IntOp $R0 $R0 + 1
-  IntCmp $R0 15 0 init_retry_sleep init_ask
-init_retry_sleep:
-  Sleep 1000
-  Goto init_retry_wait
-init_abort:
-  Abort
-init_kill:
-  Call KillRunning
-  StrCpy $R0 0
-init_kill_wait:
-  Call ProbeLocks
-  IntCmp $R9 0 init_done
-  IntOp $R0 $R0 + 1
-  IntCmp $R0 15 0 init_kill_sleep init_abort
-init_kill_sleep:
-  Sleep 1000
-  Goto init_kill_wait
-init_done:
+  ReadRegStr $Previous HKCU "${REGKEY}" "InstallDir"
+  StrCmp $INSTDIR "$LOCALAPPDATA\${APPNAME}" 0 +2
+  StrCpy $INSTDIR "$LOCALAPPDATA\Programs\${APPNAME}"
+  StrCmp $Previous "$LOCALAPPDATA\${APPNAME}" 0 check_new
+  Push $INSTDIR
+  StrCpy $INSTDIR $Previous
+  Call WaitForExit
+  Pop $INSTDIR
+check_new:
+  Call WaitForExit
 FunctionEnd
 
-; 卸载前同样的进程守卫：Env-Tools 运行中卸载会删不干净。
-; 静默卸载直接 taskkill 强杀；交互模式点“重试”同样代杀（同 .onInit）。
 Function un.onInit
-  IfFileExists "$INSTDIR\${APPNAME}.exe" 0 uninit_done
-  StrCpy $R0 0
-uninit_wait:
-  Call un.ProbeLocks
-  IntCmp $R9 0 uninit_done
-  IntOp $R0 $R0 + 1
-  IntCmp $R0 10 0 uninit_sleep uninit_still_locked
-uninit_sleep:
-  Sleep 1000
-  Goto uninit_wait
-uninit_still_locked:
-  IfSilent uninit_kill uninit_ask
-uninit_ask:
-  MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "检测到 Env-Tools 正在运行（含后台数据引擎）。$\r$\n点击“重试”将自动结束这些进程并继续，或点击“取消”中止卸载。" IDRETRY uninit_retry IDCANCEL uninit_abort
-uninit_retry:
-  Call un.KillRunning
-  StrCpy $R0 0
-uninit_retry_wait:
-  Call un.ProbeLocks
-  IntCmp $R9 0 uninit_done
-  IntOp $R0 $R0 + 1
-  IntCmp $R0 15 0 uninit_retry_sleep uninit_ask
-uninit_retry_sleep:
-  Sleep 1000
-  Goto uninit_retry_wait
-uninit_abort:
-  Abort
-uninit_kill:
-  Call un.KillRunning
-  StrCpy $R0 0
-uninit_kill_wait:
-  Call un.ProbeLocks
-  IntCmp $R9 0 uninit_done
-  IntOp $R0 $R0 + 1
-  IntCmp $R0 15 0 uninit_kill_sleep uninit_abort
-uninit_kill_sleep:
-  Sleep 1000
-  Goto uninit_kill_wait
-uninit_done:
+  Call un.WaitForExit
+  StrCpy $ClearHistory ""
+  IfSilent keep_data
+  MessageBox MB_YESNO|MB_DEFBUTTON2|MB_ICONQUESTION "同时清除本机磁盘用量历史和清理记录？$\r$\n默认保留这些记录。账号、会话、额度和其他设置会保留。" IDNO keep_data
+  StrCpy $ClearHistory "-ClearHistory"
+keep_data:
 FunctionEnd
+
+!macro CHECK_RESULT
+  Pop $0
+  Pop $1
+  StrCmp $0 "0" +5
+  DetailPrint "Env-Tools ($0) $1"
+  MessageBox MB_OK|MB_ICONSTOP "Env-Tools ($0)$\r$\n$1" /SD IDOK
+  SetErrorLevel 1
+  Abort
+!macroend
 
 Section "Install"
-  SetOutPath "$INSTDIR"
+  InitPluginsDir
+  SetOutPath "$PLUGINSDIR"
+  File /oname=install-files.ps1 "${__FILEDIR__}\install-files.ps1"
+  SetOutPath "$PLUGINSDIR\payload"
   File /r "${APP_DIR}\*.*"
-  WriteUninstaller "$INSTDIR\Uninstall.exe"
-
+  WriteUninstaller "$PLUGINSDIR\payload\Uninstall.exe"
+  SetOutPath "$PLUGINSDIR"
+  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\install-files.ps1" -Action Install -Source "$PLUGINSDIR\payload" -Destination "$INSTDIR" -Previous "$Previous"'
+  !insertmacro CHECK_RESULT
+  SetOutPath "$INSTDIR"
   WriteRegStr HKCU "${REGKEY}" "InstallDir" "$INSTDIR"
   WriteRegStr HKCU "${UNINST_KEY}" "DisplayName" "${APPNAME}"
   WriteRegStr HKCU "${UNINST_KEY}" "DisplayVersion" "${VERSION}"
-  WriteRegStr HKCU "${UNINST_KEY}" "UninstallString" "$INSTDIR\Uninstall.exe"
-  WriteRegStr HKCU "${UNINST_KEY}" "QuietUninstallString" "$INSTDIR\Uninstall.exe /S"
+  WriteRegStr HKCU "${UNINST_KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
+  WriteRegStr HKCU "${UNINST_KEY}" "QuietUninstallString" '"$INSTDIR\Uninstall.exe" /S'
   WriteRegStr HKCU "${UNINST_KEY}" "Publisher" "Env-Tools"
 
   CreateDirectory "$SMPROGRAMS\${APPNAME}"
   CreateShortcut "$SMPROGRAMS\${APPNAME}\${APPNAME}.lnk" "$INSTDIR\${APPNAME}.exe"
   CreateShortcut "$DESKTOP\${APPNAME}.lnk" "$INSTDIR\${APPNAME}.exe"
-
-  ; 安装/升级完成后自动打开（RequestExecutionLevel user，直接 Exec 无 UAC 上下文问题）
   Exec '"$INSTDIR\${APPNAME}.exe"'
 SectionEnd
 
 Section "Uninstall"
-  RMDir /r "$INSTDIR"
+  InitPluginsDir
+  SetOutPath "$PLUGINSDIR"
+  File /oname=install-files.ps1 "${__FILEDIR__}\install-files.ps1"
+  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\install-files.ps1" -Action Uninstall -Destination "$INSTDIR" $ClearHistory'
+  !insertmacro CHECK_RESULT
+  RMDir "$INSTDIR"
   Delete "$SMPROGRAMS\${APPNAME}\${APPNAME}.lnk"
   RMDir "$SMPROGRAMS\${APPNAME}"
   Delete "$DESKTOP\${APPNAME}.lnk"

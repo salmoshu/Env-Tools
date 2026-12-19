@@ -208,3 +208,84 @@ Write-Host 'Verified Node.js and npm runtime checks.'
     }
 }
 Write-Host 'Verified ZCode download, exit and version checks and KDesk snapshot preservation.'
+
+& {
+    . (Get-ScriptFunctions 'app/scripts/install-files.ps1' @(
+        'Get-ProgramPath','Get-ProgramFiles','Read-ProgramManifest','Test-ExistingBuild',
+        'Remove-EmptyParents','Install-ProgramFiles','Remove-ProgramFiles'
+    ))
+    $manifestName = '.envtools-install.json'
+    $oldLocal = $env:LOCALAPPDATA
+    $temp = Join-Path ([IO.Path]::GetTempPath()) ("envtools-setup-" + [guid]::NewGuid().ToString('N'))
+    $env:LOCALAPPDATA = $temp
+    function Assert-InstalledBuild([string]$Root) {
+        if ($failBoot) { throw 'fixture boot failed' }
+        if (![IO.File]::Exists((Get-ProgramPath $Root 'Env-Tools.exe'))) { throw 'not installed' }
+    }
+    function New-TestPayload([string]$folder, [string]$version) {
+        foreach ($name in @('Env-Tools.exe','Uninstall.exe','resources\app\package.json','resources\VERSION',
+            'resources\app\electron\main.js','resources\app\electron\preload.js','resources\app\dist\index.html',
+            'resources\app\backend-rs\target\release\env-tools-api.exe','locales\en-US.pak')) {
+            $path = Join-Path $folder $name
+            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))
+            [IO.File]::WriteAllText($path, $version)
+        }
+        [IO.File]::WriteAllText((Join-Path $folder 'resources\app\package.json'), '{"name":"env-tools-app"}')
+    }
+    try {
+        $legacy = Join-Path $temp 'Env-Tools'
+        $destination = Join-Path $temp 'Programs\Env-Tools'
+        $first = Join-Path $temp 'payload A'
+        $second = Join-Path $temp 'payload B'
+        $third = Join-Path $temp 'payload C'
+        $app = Join-Path $destination 'Env-Tools.exe'
+        $history = Join-Path $legacy 'space-history.jsonl'
+        $data = Join-Path $legacy 'other-user-file.txt'
+        $note = Join-Path $destination 'user.txt'
+        New-TestPayload $legacy 'legacy'
+        New-TestPayload $first 'v1'
+        New-TestPayload $second 'v2'
+        New-TestPayload $third 'v3'
+        [IO.File]::WriteAllText($history, 'history')
+        [IO.File]::WriteAllText($data, 'unrelated')
+        $failBoot=$false
+        Install-ProgramFiles $first $destination $legacy
+        if ([IO.File]::Exists((Join-Path $legacy 'Uninstall.exe')) -or [IO.File]::ReadAllText($app) -ne 'v1') {
+            throw 'legacy application not retired'
+        }
+        [IO.File]::WriteAllText($note, 'local')
+        $failBoot=$true
+        $rejected=$false
+        try { Install-ProgramFiles $second $destination $destination }
+        catch { if ($_.Exception.Message -notmatch 'fixture boot failed') { throw }; $rejected=$true }
+        if (!$rejected -or [IO.File]::ReadAllText($app) -ne 'v1') { throw 'failed launch did not restore old build' }
+        $failBoot=$false
+        Install-ProgramFiles $third $destination $destination
+        if ([IO.File]::ReadAllText($app) -ne 'v3') { throw 'update not applied' }
+        [IO.File]::WriteAllText((Join-Path $destination 'locales\en-US.pak'), 'locally changed')
+        Remove-ProgramFiles $destination $false
+        if ([IO.File]::Exists($app) -or [IO.File]::ReadAllText($note) -ne 'local' -or
+            [IO.File]::ReadAllText($history) -ne 'history' -or
+            [IO.File]::ReadAllText((Join-Path $destination 'locales\en-US.pak')) -ne 'locally changed') {
+            throw 'default uninstall failed to preserve user data'
+        }
+        $fresh = Join-Path $temp 'another install'
+        $payload = Join-Path $temp 'fresh'
+        New-TestPayload $payload 'v4'
+        Install-ProgramFiles $payload $fresh ''
+        Remove-ProgramFiles $fresh $true
+        if ([IO.File]::Exists($history) -or [IO.File]::ReadAllText($data) -ne 'unrelated') { throw 'history opt-in scope error' }
+        foreach ($bad in @('..\other', 'C:\outside', 'folder\..\outside','name:stream')) {
+            $denied=$false
+            try { [void](Get-ProgramPath $destination $bad) } catch { $denied=$true }
+            if (!$denied) { throw 'invalid manifest path accepted' }
+        }
+    } finally {
+        $env:LOCALAPPDATA=$oldLocal
+        if ((Split-Path -Parent $temp) -eq [IO.Path]::GetTempPath().TrimEnd('\') -and
+            (Split-Path -Leaf $temp) -match '^envtools-setup-[a-f0-9]{32}$') {
+            Remove-Item -LiteralPath $temp -Recurse -Force
+        }
+    }
+}
+Write-Host 'Verified install migration, startup rollback, updates and both uninstall modes.'
