@@ -34,7 +34,8 @@ mkdir -p "$LOG_DIR"
 LOG="$LOG_DIR/setup.log"
 
 log() {
-    local line="$(date '+%Y-%m-%d %H:%M:%S')  $1"
+    local line
+    line="$(date '+%Y-%m-%d %H:%M:%S')  $1"
     echo "$line" | tee -a "$LOG"
 }
 
@@ -263,6 +264,7 @@ fold_watch() {
     printf '\033[?25h'
 }
 
+# shellcheck source=linux/nodejs/runtime-check.sh
 source "$DIR/../nodejs/runtime-check.sh" || exit 1
 # --- 依赖：nodejs / npm -----------------------------------------------------------
 if ! node_runtime_ready; then
@@ -472,10 +474,10 @@ kimi_worker() {
         if ((attempt == 2)); then
             if [ -n "$bypassed" ]; then
                 emit kimi '重试：本次取消 no_proxy 对 kimi.com 的豁免，改经系统代理下载'
-                run_env=(env no_proxy= NO_PROXY=)
+                run_env=(env "no_proxy=" "NO_PROXY=")
             else
                 emit kimi '重试：本次绕过系统代理，直连下载 (no_proxy 豁免 kimi.com)'
-                run_env=(env no_proxy=kimi.com,.kimi.com NO_PROXY=kimi.com,.kimi.com)
+                run_env=(env "no_proxy=kimi.com,.kimi.com" "NO_PROXY=kimi.com,.kimi.com")
             fi
         fi
         emit kimi "安装/更新中: 官方安装脚本 ($KIMI_INSTALL_URL)，当前 ${before:-未安装}"

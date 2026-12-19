@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 
 REAL_CODEX=__CODEX_REAL_SHIM__
-SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)" || exit 1
 RESOLVER="$SCRIPT_DIR/codex-resolve.cjs"
 
 if [ ! -f "$REAL_CODEX" ]; then

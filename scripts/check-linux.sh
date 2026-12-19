@@ -3,22 +3,24 @@
 # service, package manager or real sudo command is run by these tests.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
-count=0
+scripts=()
 while IFS= read -r -d '' file; do
     bash -n "$file"
-    count=$((count+1))
+    scripts+=("$file")
 done < <(git ls-files -z -- '*.sh' '*/codex-profile/codex')
-((count > 0))
-printf 'Parsed %d shell scripts and wrappers.\n' "$count"
+((${#scripts[@]} > 0))
+printf 'Parsed %d shell scripts and wrappers.\n' "${#scripts[@]}"
+if command -v shellcheck >/dev/null; then
+    shellcheck -x -S error "${scripts[@]}"
+fi
 
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 (
+    # The sourced fragment is exercised with the functions below.
+    # shellcheck source=/dev/null
     source <(sed -n '/^# --- sshd configuration/,/^# --- run sshd/p' linux/openssh/setup_openssh.sh)
-    IS_SYSTEMD=false
-    SVC=ssh
-    SSHD_BIN=fake-sshd
-    PORT=22
+    export IS_SYSTEMD=false SVC=ssh SSHD_BIN=fake-sshd PORT=22
     config="$work/conf"
     log() { printf '%s\n' "$1" >>"$work/test.log"; }
     die() { log "$1"; exit 1; }
@@ -112,8 +114,10 @@ trap 'rm -rf -- "$work"' EXIT
     echo 'Verified large Node release index, missing/broken npm and version floors.'
 )
 (
+    # The sourced fragment is exercised with the functions below.
+    # shellcheck source=/dev/null
     source <(sed -n '/^codex_wrapper_dir() {/,/^npm_targets=()/p' linux/ai-tools/setup_ai_tools.sh)
-    DIR=$PWD/linux/ai-tools
+    export DIR="$PWD/linux/ai-tools"
     HOME="$work/profile with spaces"
     export HOME CODEX_HOME="$HOME/.codex"
     log() { :; }

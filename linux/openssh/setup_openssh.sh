@@ -22,7 +22,8 @@ mkdir -p "$LOG_DIR"
 LOG="$LOG_DIR/setup.log"
 
 log() {
-    local line="$(date '+%Y-%m-%d %H:%M:%S')  $1"
+    local line
+    line="$(date '+%Y-%m-%d %H:%M:%S')  $1"
     echo "$line" | tee -a "$LOG"
 }
 
