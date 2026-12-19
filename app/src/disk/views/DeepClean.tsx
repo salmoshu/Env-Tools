@@ -16,7 +16,7 @@ const KIND_LABEL: Record<DeepEntry["kind"], string> = {
   other: "Other",
 };
 
-const ROOT = "__root__";
+
 
 function verdictLabel(v: Verdict): string {
   if (v.basis === "unknown") return dt("Unknown — look inside");
@@ -40,16 +40,7 @@ interface DriveChoice {
   system: boolean;
 }
 
-function mountKey(mount: string): string {
-  return mount.replace(/[\\/]+$/, "").toLowerCase();
-}
-
-function driveRoot(mount: string): string {
-  if (!isWindows) return mount;
-  const trimmed = mount.trim();
-  if (/^[A-Za-z]:$/.test(trimmed)) return `${trimmed}\\`;
-  return trimmed;
-}
+import { driveRoot, mountKey } from "../drivePaths.js";
 
 export default function DeepClean({
   onRecovered,
@@ -68,32 +59,33 @@ export default function DeepClean({
   const [error, setError] = useState<string | null>(null);
   const [confirming, setConfirming] = useState<DeepEntry | null>(null);
   const [mode, setMode] = useState<"map" | "list">("map");
-  const cache = useRef(new Map<string, DeepEntry[]>());
+  const pending = useRef(new Map<string, DeepEntry>());
+  const flushTimer = useRef<number | undefined>(undefined);
   const activeToken = useRef("");
 
   const currentPath = crumbs.length ? crumbs[crumbs.length - 1] : null;
 
+  const stopScan = () => {
+    const token = activeToken.current;
+    activeToken.current = "";
+    pending.current.clear();
+    clearTimeout(flushTimer.current);
+    flushTimer.current = undefined;
+    if (token) invoke("cancel_deep_scan", { token }).catch(() => {});
+  };
+
   const scan = async (path: string | null, force = false) => {
+    stopScan();
     const target = path ?? root;
-    const key = target ?? ROOT;
+    const token = crypto.randomUUID();
     setError(null);
-    if (force) cache.current.clear();
-    if (cache.current.has(key)) {
-      // Leaving a level that is still being measured: stop listening to it,
-      // or its rows would land in this list and "Measuring…" would stay up.
-      activeToken.current = "";
-      setScanning(false);
-      setEntries(cache.current.get(key)!);
-      return;
-    }
-    const token = `${key}:${Math.random()}`;
     activeToken.current = token;
     setEntries([]);
     setScanning(true);
     try {
       const result = await invoke<DeepEntry[]>("deep_scan", { path: target, token, force });
       if (activeToken.current === token) {
-        cache.current.set(key, result);
+        pending.current.clear();
         setEntries(result);
       }
     } catch (e) {
@@ -108,16 +100,25 @@ export default function DeepClean({
   };
 
   useEffect(() => {
+    let disposed = false;
     let unlisten: UnlistenFn | undefined;
-    listen<{ token: string; entry: DeepEntry }>("deep-entry", (event) => {
-      if (event.payload.token !== activeToken.current) return;
-      setEntries((prev) =>
-        [...prev.filter((p) => p.path !== event.payload.entry.path), event.payload.entry].sort(
-          (a, b) => b.size_bytes - a.size_bytes
-        )
-      );
-    }).then((u) => (unlisten = u));
-    return () => unlisten?.();
+    listen<{ token: string; entry: DeepEntry }>("deep-entry", ({ payload }) => {
+      if (disposed || payload.token !== activeToken.current) return;
+      pending.current.set(payload.entry.path, payload.entry);
+      if (flushTimer.current !== undefined) return;
+      flushTimer.current = window.setTimeout(() => {
+        flushTimer.current = undefined;
+        if (payload.token !== activeToken.current) return;
+        const batch = [...pending.current.values()];
+        pending.current.clear();
+        setEntries(prev => {
+          const merged = new Map(prev.map(row => [row.path, row]));
+          for (const row of batch) merged.set(row.path, row);
+          return [...merged.values()].sort((a, b) => b.size_bytes - a.size_bytes);
+        });
+      }, 120);
+    }).then((u) => { if (disposed) u(); else unlisten = u; });
+    return () => { disposed = true; unlisten?.(); stopScan(); };
   }, []);
 
   useEffect(() => {
@@ -128,9 +129,9 @@ export default function DeepClean({
         setDrives(quick.drives);
         const fallback = quick.drives.find((d) => d.system) ?? quick.drives[0];
         const wanted = initialDrive
-          ? quick.drives.find((d) => mountKey(d.mount) === mountKey(initialDrive)) ?? fallback
+          ? quick.drives.find((d) => mountKey(d.mount, isWindows) === mountKey(initialDrive, isWindows)) ?? fallback
           : fallback;
-        setRoot(driveRoot(wanted?.mount ?? (isWindows ? "C:" : "/")));
+        setRoot(driveRoot(wanted?.mount ?? (isWindows ? "C:" : "/"), isWindows));
       })
       .catch((e) => {
         if (cancelled) return;
@@ -144,10 +145,9 @@ export default function DeepClean({
 
   useEffect(() => {
     if (!root) return;
-    activeToken.current = "";
     setCrumbs([]);
-    cache.current.clear();
     scan(null);
+    return stopScan;
   }, [root]);
 
   const navigate = (entry: DeepEntry) => {
@@ -176,8 +176,6 @@ export default function DeepClean({
         return;
       }
       onRecovered(outcome.freed_bytes);
-      // The cached ancestors' totals and descendants are no longer valid.
-      cache.current.clear();
       setEntries((prev) => prev.filter((e) => e.path !== entry.path));
     } catch (e) {
       setError(String(e));
@@ -191,7 +189,7 @@ export default function DeepClean({
 
   const pickDrive = (mount: string) => {
     if (cleaning || confirming) return;
-    if (mountKey(mount) !== mountKey(root ?? "")) setRoot(mount);
+    if (mountKey(mount, isWindows) !== mountKey(root ?? "", isWindows)) setRoot(driveRoot(mount, isWindows));
   };
 
   // A folder Env-Tools could not read measures less than it holds, maybe 0 B, so
@@ -232,7 +230,7 @@ export default function DeepClean({
             <button
               key={drive.mount}
               type="button"
-              className={`deep-drive${mountKey(drive.mount) === mountKey(root ?? "") ? " is-active" : ""}`}
+              className={`deep-drive${mountKey(drive.mount, isWindows) === mountKey(root ?? "", isWindows) ? " is-active" : ""}`}
               onClick={() => pickDrive(drive.mount)}
               disabled={cleaning || confirming !== null}
             >

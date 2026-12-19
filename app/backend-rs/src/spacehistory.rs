@@ -935,7 +935,35 @@ fn build_folders(app: &crate::jharu_host::AppHandle, tops: Vec<Top>, stage: &str
 /// Only a drive root or the home folder gets a folder snapshot: anything
 /// deeper is a fragment that no later scan would compare with.
 pub fn is_snapshot_root(root: &Path) -> bool {
-    root.parent().is_none() || dirs::home_dir().is_some_and(|h| path_key(&h.to_string_lossy()) == path_key(&root.to_string_lossy()))
+    root.is_absolute() && (root.parent().is_none() || dirs::home_dir().is_some_and(|h| path_key(&h.to_string_lossy()) == path_key(&root.to_string_lossy())))
+}
+
+fn deep_tops(entries: &[crate::deep::DeepEntry]) -> Vec<Top> {
+    let measured: u64 = entries.iter().filter(|e| !e.is_virtual).map(|e| e.size_bytes).sum();
+    let big = (measured / 100).max(256 << 20);
+    let mut tops: Vec<_> = entries.iter().filter(|e| !e.is_virtual).map(|e| Top {
+        path: PathBuf::from(&e.path), known: Some(e.size_bytes),
+        descend: e.is_dir && !e.protected && e.size_bytes >= big,
+    }).collect();
+    tops.sort_by_key(|top| std::cmp::Reverse(top.known));
+    for top in tops.iter_mut().filter(|t| t.descend).skip(MAX_DESCEND) { top.descend = false; }
+    tops
+}
+
+#[test]
+fn deep_history_never_indexes_virtual_rows() {
+    let row = |path: &str, is_virtual: bool| crate::deep::DeepEntry {
+        name: path.into(), path: path.into(), is_dir: !is_virtual, size_bytes: 600 << 20,
+        file_count: 1, kind: String::new(), protected: false, hint: String::new(),
+        online_only_bytes: 0, shared_bytes: 0, unreadable: 0, is_virtual, verdict: None,
+    };
+    for position in 0..=2 {
+        let mut rows = vec![row("one", false), row("two", false)];
+        rows.insert(position, row("unmeasured", true));
+        let tops = deep_tops(&rows);
+        assert_eq!(tops.len(), 2);
+        assert!(tops.iter().all(|t| t.descend && t.path != Path::new("unmeasured")));
+    }
 }
 
 /// Called when a Deep clean scan of `root` finishes. Stores what Deep clean
@@ -962,21 +990,7 @@ pub fn record_deep(app: &crate::jharu_host::AppHandle, root: &Path, entries: &[c
         ts,
     );
 
-    let measured: u64 = entries.iter().filter(|e| !e.is_virtual).map(|e| e.size_bytes).sum();
-    let mut tops: Vec<Top> = entries
-        .iter()
-        .filter(|e| !e.is_virtual)
-        .map(|e| Top { path: PathBuf::from(&e.path), known: Some(e.size_bytes), descend: false })
-        .collect();
-    // Descend only into the biggest folders that Env-Tools can ever clean.
-    let big = (measured / 100).max(256 << 20);
-    let mut order: Vec<usize> = (0..entries.len())
-        .filter(|i| entries[*i].is_dir && !entries[*i].protected && !entries[*i].is_virtual && entries[*i].size_bytes >= big)
-        .collect();
-    order.sort_by(|a, b| entries[*b].size_bytes.cmp(&entries[*a].size_bytes));
-    for i in order.into_iter().take(MAX_DESCEND) {
-        tops[i].descend = true;
-    }
+    let tops = deep_tops(entries);
     if !tops.iter().any(|t| t.descend) || SNAPSHOTTING.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -1004,6 +1018,7 @@ pub fn record_deep(app: &crate::jharu_host::AppHandle, root: &Path, entries: &[c
 
 /// A full snapshot of `root` measured here, for a user who has not run Deep clean.
 fn snapshot_now_impl(app: &crate::jharu_host::AppHandle, root: &Path) -> Result<u64, String> {
+    if !root.is_absolute() { return Err("Choose an absolute folder path.".into()); }
     let dir = data_dir(app).ok_or("Env-Tools could not open its data folder.")?;
     let mut children: Vec<PathBuf> = std::fs::read_dir(root)
         .map_err(|e| format!("Cannot read {}: {e}", root.display()))?

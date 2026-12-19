@@ -445,6 +445,10 @@ pub async fn execute(command: &str, args: Value) -> Result<Value, String> {
                     .map_err(|e| e.to_string()),
             )
         }
+        "cancel_deep_scan" => {
+            crate::deep::cancel(&arg::<String>(&args, "token")?);
+            Ok(Value::Null)
+        }
         "deep_scan" => response(
             crate::deep::deep_scan(
                 app,

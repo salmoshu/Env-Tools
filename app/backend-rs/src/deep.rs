@@ -4,7 +4,7 @@ use crate::usage::{Seen, Usage};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use crate::jharu_host::Emitter;
@@ -61,11 +61,59 @@ fn deep_cache() -> &'static Mutex<DeepCache> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn scan_root(root: PathBuf) -> Result<PathBuf, String> {
+    if !root.is_absolute() || root.components().any(|c| c == std::path::Component::ParentDir) {
+        return Err("Choose an absolute drive or folder path.".into());
+    }
+    Ok(root)
+}
+
 fn cache_key(root: &Path) -> String {
-    root.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase()
+    let path = root.to_string_lossy();
+    if cfg!(windows) {
+        path.replace('/', "\\").trim_end_matches('\\').to_lowercase()
+    } else {
+        path.into_owned()
+    }
+}
+
+type Scans = HashMap<String, Arc<AtomicBool>>;
+fn scans() -> &'static Mutex<Scans> {
+    static ACTIVE: OnceLock<Mutex<Scans>> = OnceLock::new();
+    ACTIVE.get_or_init(Default::default)
+}
+
+struct Scan(String, Arc<AtomicBool>);
+impl Scan {
+    fn register(token: &str) -> Self {
+        let flag = Arc::new(AtomicBool::new(false));
+        if let Some(old) = scans().lock().unwrap_or_else(|e| e.into_inner()).insert(token.into(), flag.clone()) {
+            old.store(true, Ordering::Relaxed);
+        }
+        Self(token.into(), flag)
+    }
+
+    fn check(&self) -> Result<(), String> {
+        if self.1.load(Ordering::Relaxed) { Err("Scan cancelled".into()) } else { Ok(()) }
+    }
+}
+impl Drop for Scan {
+    fn drop(&mut self) {
+        let mut active = scans().lock().unwrap_or_else(|e| e.into_inner());
+        if active.get(&self.0).is_some_and(|flag| Arc::ptr_eq(flag, &self.1)) { active.remove(&self.0); }
+    }
+}
+
+pub fn cancel(token: &str) {
+    if let Some(flag) = scans().lock().unwrap_or_else(|e| e.into_inner()).get(token) {
+        flag.store(true, Ordering::Relaxed);
+    }
 }
 
 pub fn invalidate_cache() {
+    for flag in scans().lock().unwrap_or_else(|e| e.into_inner()).values() {
+        flag.store(true, Ordering::Relaxed);
+    }
     if let Ok(mut cache) = deep_cache().lock() {
         cache.clear();
     }
@@ -209,6 +257,10 @@ const REPOS_CHECKED: usize = 12;
 
 /// Size of `path` and what it holds (see places::Signals).
 pub(crate) fn measure(path: &Path, seen: &mut Seen) -> (Usage, Signals) {
+    measure_for_scan(path, seen, &AtomicBool::new(false))
+}
+
+fn measure_for_scan(path: &Path, seen: &mut Seen, cancelled: &AtomicBool) -> (Usage, Signals) {
     let mut usage = Usage::default();
     let mut signals = Signals::default();
     if path.is_file() {
@@ -255,6 +307,7 @@ pub(crate) fn measure(path: &Path, seen: &mut Seen) -> (Usage, Signals) {
     // an empty one, and vanish from the map. jwalk reports it as an entry
     // carrying read_children_error, not as an Err.
     for result in walker {
+        if cancelled.load(Ordering::Relaxed) { return (usage, signals); }
         let Ok(entry) = result else {
             usage.unreadable += 1;
             continue;
@@ -278,6 +331,7 @@ pub(crate) fn measure(path: &Path, seen: &mut Seen) -> (Usage, Signals) {
     signals.envs = envs.load(Ordering::Relaxed);
     let dirs = std::mem::take(&mut *repo_dirs.lock().unwrap_or_else(|e| e.into_inner()));
     for dir in dirs {
+        if cancelled.load(Ordering::Relaxed) { break; }
         signals.add_repo(&crate::worktrees::check_repo(&dir));
     }
     (usage, signals)
@@ -326,16 +380,20 @@ pub async fn deep_scan(
     token: String,
     force: bool,
 ) -> Result<Vec<DeepEntry>, String> {
+    let root = scan_root(path.map(PathBuf::from).unwrap_or_else(default_root))?;
+    let scan = Scan::register(&token);
+    let requested = Instant::now();
     tokio::task::spawn_blocking(move || {
+        // Each walk already uses the rayon pool. Reuse results from an in-flight walk.
+        static WALK: Mutex<()> = Mutex::new(());
+        let _walk = WALK.lock().unwrap_or_else(|e| e.into_inner());
+        scan.check()?;
         let _busy = crate::autocare::activity();
-        let root = path.map(PathBuf::from).unwrap_or_else(default_root);
         let key = cache_key(&root);
-        if !force {
-            if let Ok(cache) = deep_cache().lock() {
-                if let Some((at, entries)) = cache.get(&key) {
-                    if at.elapsed() < DEEP_CACHE_TTL {
-                        return Ok(entries.clone());
-                    }
+        if let Ok(cache) = deep_cache().lock() {
+            if let Some((at, entries)) = cache.get(&key) {
+                if *at >= requested || (!force && at.elapsed() < DEEP_CACHE_TTL) {
+                    return Ok(entries.clone());
                 }
             }
         }
@@ -360,7 +418,9 @@ pub async fn deep_scan(
         let mut total = 0u64;
         let mut entries: Vec<DeepEntry> = Vec::with_capacity(children.len() + 1);
         for child in children {
-            let (usage, signals) = measure(&child, &mut seen);
+            scan.check()?;
+            let (usage, signals) = measure_for_scan(&child, &mut seen, &scan.1);
+            scan.check()?;
             total += usage.bytes;
             let (kind, protected, hint) = classify(&child);
             let verdict = (!protected).then(|| verdict(&child, &home, &signals, &facts));
@@ -394,9 +454,11 @@ pub async fn deep_scan(
             entries.push(row);
         }
 
+        scan.check()?;
         entries.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
         crate::spacehistory::record_deep(&app, &root, &entries);
         if let Ok(mut cache) = deep_cache().lock() {
+            scan.check()?;
             cache.retain(|_, (at, _)| at.elapsed() < DEEP_CACHE_TTL);
             cache.insert(key, (Instant::now(), entries.clone()));
         }
@@ -408,6 +470,27 @@ pub async fn deep_scan(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_absolute_scan_roots_and_platform_specific_keys() {
+        use super::*;
+        for root in ["D:", "D:folder", "..", "relative"] {
+            assert!(scan_root(root.into()).is_err());
+        }
+        #[cfg(windows)]
+        assert!(scan_root("D:\\".into()).is_ok());
+        #[cfg(unix)]
+        assert_ne!(cache_key(Path::new("/mnt/Data")), cache_key(Path::new("/mnt/data")));
+    }
+
+    #[test]
+    fn cancellation_is_limited_to_one_scan() {
+        let a = super::Scan::register("test-a");
+        let b = super::Scan::register("test-b");
+        super::cancel("test-a");
+        assert!(a.check().is_err());
+        assert!(b.check().is_ok());
+    }
+
     #[test]
     fn protected_target_blocks_roots_without_blocking_personal_files() {
         let _env = crate::settings::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());

@@ -69,7 +69,7 @@ extern "system" {
 ///（按体积降序）。max_depth 限制深度，hidden 跳过隐藏。
 pub fn scan_dir(path: &str, top_n: usize, max_depth: usize) -> Value {
     let root = Path::new(path);
-    if !root.is_dir() {
+    if !root.is_absolute() || !root.is_dir() {
         return serde_json::json!({ "ok": false, "error": format!("not a directory: {path}") });
     }
     let start = std::time::Instant::now();
