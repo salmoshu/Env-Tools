@@ -32,13 +32,39 @@ function requireFile(file) {
   assert.ok(stat.isFile() && stat.size > 0, "Missing or empty file " + file);
 }
 
-function checkTree(src, dst) {
+function checkCopy(src, dst) {
+  requireFile(dst);
+  assert.ok(readFileSync(src).equals(readFileSync(dst)), "Stale bundled asset " + relative(root, src));
+}
+
+function checkTree(src, dst, skip) {
   for (const item of readdirSync(src, { withFileTypes: true })) {
+    if (skip?.test(item.name)) continue;
     const a = join(src, item.name), b = join(dst, item.name);
-    if (item.isDirectory()) checkTree(a, b);
-    else {
-      requireFile(b);
-      assert.ok(readFileSync(a).equals(readFileSync(b)), "Stale bundled asset " + relative(root, a));
+    if (item.isDirectory()) checkTree(a, b, skip);
+    else checkCopy(a, b);
+  }
+}
+
+export function checkComponentBundle(source, resources) {
+  const excluded = /^(?:kdesk|runtime|log|\.node-.*)$/i;
+  for (const file of ["setup.sh", "setup.ps1", "tools.sh", "tools.ps1"]) {
+    checkCopy(join(source, "scripts", file), join(resources, "scripts", file));
+  }
+  for (const name of ["linux", "windows"]) {
+    const dest = join(resources, name);
+    checkTree(join(source, name), dest, excluded);
+    for (const rel of readdirSync(dest, { recursive: true })) {
+      assert.ok(!rel.split(/[\\/]/).some(part => excluded.test(part)), "Local install files in distribution: " + rel);
+      const file = join(dest, rel);
+      const stat = lstatSync(file);
+      assert.ok(!stat.isSymbolicLink(), "Linked component resource " + rel);
+      if (stat.isFile()) {
+        requireFile(join(source, name, rel));
+        if (/\.sh$|[\\/]codex-profile[\\/]codex$/.test("/" + rel)) {
+          assert.ok(!readFileSync(file).includes(13), "Unexpected CR in shell file " + rel);
+        }
+      }
     }
   }
 }
@@ -63,16 +89,8 @@ export function verifyPackage(dir, platform, version, smoke) {
   assert.equal(json(join(app, "package.json")).version, version);
   checkTree(join(root, "app/electron"), join(app, "electron"));
   checkTree(join(root, "app/dist"), join(app, "dist"));
-  for (const name of ["linux", "windows"]) {
-    for (const rel of readdirSync(join(res, name), { recursive: true })) {
-      const file = join(res, name, rel);
-      assert.doesNotMatch(rel, /(?:^|[\\/])(?:kdesk|runtime|log|\.node-[^\\/]*)(?:[\\/]|$)/i,
-        "Local install files in distribution: " + rel);
-      if (/\.sh$|[\\/]codex-profile[\\/]codex$/.test("/" + rel)) {
-        assert.ok(!readFileSync(file).includes(13), "Unexpected CR in shell file " + rel);
-      }
-    }
-  }
+  checkComponentBundle(root, res);
+  if (win) checkCopy(join(root, "app/Start-EnvTools.ps1"), join(dir, "Start-EnvTools.ps1"));
   if (!smoke) return;
   assert.equal(process.platform, platform, "Smoke test requires a native runner");
   const invoke = (command, args) => {
@@ -102,6 +120,12 @@ export async function makeFeed(dir, version) {
     win32: { name: win, installer: true, sha256: await sha256(join(dir, "pkg-win32", win)) },
     linux: { name: linux, sha256: await sha256(join(dir, "pkg-linux", linux)) },
   }};
+  // The upload step uses wildcards. Enforce that they can match only
+  // the checked, versioned files, including the portable Windows ZIP.
+  for (const [platform, expected] of [["win32", [win, zip]], ["linux", [linux]]]) {
+    assert.deepEqual(readdirSync(join(dir, "pkg-" + platform)).sort(), expected.sort(),
+      "Unexpected release files for " + platform);
+  }
   const sums = ["win32", "linux"].map(key => {
     const asset = pickUpdateAsset(meta, key);
     return asset.sha256 + "  " + asset.name;
