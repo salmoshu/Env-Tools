@@ -1,3 +1,4 @@
+import { scanStamps, cleanKind } from "../cleanSelection.js";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "../adapter";
 import { formatBytes, isWindows } from "../format";
@@ -59,24 +60,6 @@ export default function DevClean({ onRecovered }: { onRecovered: (bytes: number)
       const scanned = await invoke<ScanResult>("scan_system", { force });
       if (scanId.current !== id) return;
       setResult(scanned);
-      // Where the scan could only estimate what clearing frees (hard links
-      // to elsewhere, as in uv's cache), fetch the exact figure afterwards.
-      for (const f of scanned.findings.filter((x) => !x.reclaimable_exact)) {
-        invoke<number>("reclaimable_size", { path: f.path })
-          .then((exact) =>
-            setResult((r) =>
-              !r || scanId.current !== id ? r : {
-                ...r,
-                findings: r.findings.map((x) =>
-                  x.path === f.path
-                    ? { ...x, reclaimable_bytes: Math.min(exact, x.size_bytes), reclaimable_exact: true }
-                    : x
-                ),
-              }
-            )
-          )
-          .catch(() => {});
-      }
     } catch (e) {
       if (scanId.current === id) setError(String(e));
     } finally {
@@ -87,6 +70,24 @@ export default function DevClean({ onRecovered }: { onRecovered: (bytes: number)
   useEffect(() => {
     runScan();
   }, []);
+
+  // Opening details or the confirmation sheet warrants a full hard-link walk.
+  // All other rows keep the inexpensive estimate.
+  const detail = confirming?.path ?? expanded;
+  const selected = result?.findings.find(f => f.path === detail);
+  useEffect(() => {
+    if (!selected?.stamp || selected.reclaimable_exact || scanning) return;
+    let current = true;
+    const { path, stamp } = selected;
+    invoke<{ bytes: number; exact: boolean }>("reclaimable_details", { path, stamp })
+      .then(({ bytes, exact }) => {
+        if (!current || !exact) return;
+        const updated = { ...selected, reclaimable_bytes: bytes, reclaimable_exact: true, unchecked_files: 0 };
+        setResult(prev => prev && { ...prev, findings: prev.findings.map(f => f === selected ? updated : f) });
+        setConfirming(prev => prev === selected ? updated : prev);
+      }).catch(() => {});
+    return () => { current = false; };
+  }, [selected, scanning]);
 
   const stats = useMemo(() => {
     if (!result) return null;
@@ -112,7 +113,7 @@ export default function DevClean({ onRecovered }: { onRecovered: (bytes: number)
     setConfirming(null);
     setExpanded(null);
     try {
-      const outcome = await invoke<CleanOutcome>("clean_paths", {
+      const outcome = await invoke<CleanOutcome>("clean_paths", { stamps: scanStamps([finding]),
         paths: [finding.path],
         // The Recycle Bin tab calls only what was rated safe here a safe cache.
         source: finding.safety === "safe" ? "Dev clean" : "Dev clean (not rated safe)",
@@ -153,7 +154,7 @@ export default function DevClean({ onRecovered }: { onRecovered: (bytes: number)
       {confirming && (
         <ConfirmClean
           request={{
-            kind: confirming.rule_id === "docker" ? "docker" : confirming.category === "ml_models" ? "model" : "cache",
+            kind: cleanKind(confirming),
             title: dt("Clean {name}?", { name: confirming.name }),
             items: [confirming.path],
             bytes: confirming.reclaimable_bytes,
@@ -194,7 +195,7 @@ export default function DevClean({ onRecovered }: { onRecovered: (bytes: number)
           <section className="metrics">
             <div className="metric accent">
               <span className="metric-label">{dt("Reclaimable now")}</span>
-              <span className="metric-value">{formatBytes(stats.reclaimable)}</span>
+              <span className="metric-value">{result.findings.some(f => !f.reclaimable_exact && f.safety !== "risky") ? "≈ " : ""}{formatBytes(stats.reclaimable)}</span>
             </div>
             <div className="metric">
               <span className="metric-label">{dt("ML model data")}</span>
@@ -276,9 +277,12 @@ export default function DevClean({ onRecovered }: { onRecovered: (bytes: number)
                           </li>
                         ))}
                       </ul>
+                      {!f.reclaimable_exact && (
+                        <p className="finding-desc">{dt("Estimated savings. Hard links unchecked for {n} of {total} files. Expand for a full check.", { n: f.unchecked_files, total: f.file_count })}</p>
+                      )}
                       {f.size_bytes - f.reclaimable_bytes >= 1e8 && (
                         <p className="finding-desc">
-                          {dt(f.reclaimable_exact ? "Clearing it frees {size}." : "Clearing it frees at most {size} — checking hard links for the exact figure…", { size: formatBytes(f.reclaimable_bytes) })}{dt(" ")}
+                          {dt(f.reclaimable_exact ? "Clearing it frees {size}." : "Estimated savings up to {size}.", { size: formatBytes(f.reclaimable_bytes) })}{dt(" ")}
                           {dt(f.reclaimable_exact ? "{size} of these files are also used elsewhere through hard links (usually your virtual environments or projects), so they stay on disk until those are removed too." : "At least {size} of these files are also used elsewhere through hard links (usually your virtual environments or projects), so they stay on disk until those are removed too.", { size: formatBytes(f.size_bytes - f.reclaimable_bytes) })}
                         </p>
                       )}
@@ -291,7 +295,7 @@ export default function DevClean({ onRecovered }: { onRecovered: (bytes: number)
                       <button className="btn-ghost" onClick={() => reveal(f.path)}>{dt("Explore")}</button>
                       <button
                         className="btn-clean"
-                        disabled={scanning || !!cleaning}
+                        disabled={scanning || !!cleaning || !f.stamp}
                         onClick={() => setConfirming(f)}
                       >
                         {dt(cleaning === f.path ? "Cleaning…" : "Clean")}

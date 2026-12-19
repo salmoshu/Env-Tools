@@ -1,3 +1,5 @@
+import { driveRoot, mountKey } from "../drivePaths.js";
+import { scanStamps } from "../cleanSelection.js";
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "../adapter";
 import { listen, type UnlistenFn } from "../adapter";
@@ -40,7 +42,6 @@ interface DriveChoice {
   system: boolean;
 }
 
-import { driveRoot, mountKey } from "../drivePaths.js";
 
 export default function DeepClean({
   onRecovered,
@@ -165,12 +166,12 @@ export default function DeepClean({
   };
 
   const clean = async (entry: DeepEntry) => {
-    if (cleaning || scanning || entry.protected || entry.is_virtual || entry.verdict?.clean_here === false) return;
+    if (cleaning || scanning || !entry.stamp || entry.protected || entry.is_virtual || entry.verdict?.clean_here === false) return;
     setCleaning(true);
     setError(null);
     setConfirming(null);
     try {
-      const outcome = await invoke<CleanOutcome>("clean_paths", { paths: [entry.path], source: "Deep clean" });
+      const outcome = await invoke<CleanOutcome>("clean_paths", { stamps: scanStamps([entry]), paths: [entry.path], source: "Deep clean" });
       if (outcome.errors.length) {
         setError(outcome.errors.join("; "));
         return;
@@ -203,7 +204,7 @@ export default function DeepClean({
       {confirming && (
         <ConfirmClean
           request={{
-            kind: confirming.verdict?.safety === "safe" && confirming.kind !== "user_data" ? "cache" : "userfile",
+            kind: "userfile",
             title: dt("Move {name} to the {bin}?", { name: confirming.name, bin: dt(isWindows ? "Recycle Bin" : "Trash") }),
             items: [confirming.path],
             bytes: confirming.size_bytes,

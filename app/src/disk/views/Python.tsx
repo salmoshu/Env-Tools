@@ -1,3 +1,4 @@
+import { scanStamps } from "../cleanSelection.js";
 import { useEffect, useState } from "react";
 import { invoke } from "../adapter";
 import { formatBytes } from "../format";
@@ -28,7 +29,7 @@ export default function Python({ onRecovered }: { onRecovered: (bytes: number) =
     setError(null);
     setConfirming(null);
     try {
-      const outcome = await invoke<CleanOutcome>("clean_paths", { paths: [path], source: "Python" });
+      const outcome = await invoke<CleanOutcome>("clean_paths", { stamps: scanStamps([confirming]), paths: [path], source: "Python" });
       onRecovered(outcome.freed_bytes);
       await refreshAfter(outcome.errors);
     } catch (e) {

@@ -11,6 +11,7 @@ use crate::jharu_host::Emitter;
 
 #[derive(Serialize, Clone)]
 pub struct DeepEntry {
+    pub stamp: Option<String>,
     pub name: String,
     pub path: String,
     pub is_dir: bool,
@@ -362,6 +363,7 @@ fn unaccounted(root: &Path, measured: u64) -> Option<DeepEntry> {
         online_only_bytes: 0,
         shared_bytes: 0,
         unreadable: 0,
+        stamp: None,
         is_virtual: true,
         verdict: None,
     })
@@ -419,6 +421,7 @@ pub async fn deep_scan(
         let mut entries: Vec<DeepEntry> = Vec::with_capacity(children.len() + 1);
         for child in children {
             scan.check()?;
+            let stamp = crate::junk::scan_stamp(&child);
             let (usage, signals) = measure_for_scan(&child, &mut seen, &scan.1);
             scan.check()?;
             total += usage.bytes;
@@ -439,6 +442,7 @@ pub async fn deep_scan(
                 online_only_bytes: usage.online_only_bytes,
                 shared_bytes: usage.shared_bytes,
                 unreadable: usage.unreadable,
+                stamp,
                 is_virtual: false,
                 verdict,
             };

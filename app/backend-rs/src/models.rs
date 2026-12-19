@@ -15,6 +15,7 @@ pub struct ModelEntry {
     /// Bytes that only this model owns — what you actually reclaim.
     pub exclusive_bytes: u64,
     pub paths: Vec<String>,
+    pub stamps: std::collections::HashMap<String, String>,
     pub downloaded_days: Option<u64>,
     pub last_used_days: Option<u64>,
     /// True when the files were read well after they were downloaded.
@@ -86,6 +87,7 @@ fn secs_epoch(t: Option<SystemTime>) -> u64 {
 }
 
 fn build_entry(provider: &str, name: String, path: &Path, note: Option<String>) -> Option<ModelEntry> {
+    let stamp = crate::junk::scan_stamp(path);
     let s = stamps(path);
     if s.size == 0 {
         return None;
@@ -97,6 +99,7 @@ fn build_entry(provider: &str, name: String, path: &Path, note: Option<String>) 
         size_bytes: s.size,
         exclusive_bytes: s.size,
         paths: vec![path.to_string_lossy().into_owned()],
+        stamps: stamp.into_iter().map(|s| (path.to_string_lossy().into_owned(), s)).collect(),
         downloaded_days: days_since(s.newest_mtime),
         last_used_days: days_since(s.newest_atime),
         used_since_download: used,
@@ -239,6 +242,7 @@ fn scan_ollama(home: &Path, out: &mut Vec<ModelEntry>) {
             name,
             size_bytes: total,
             exclusive_bytes: exclusive,
+            stamps: paths.iter().filter_map(|p| crate::junk::scan_stamp(Path::new(p)).map(|s| (p.clone(), s))).collect(),
             paths,
             downloaded_days: days_since(newest_mtime),
             last_used_days: days_since(newest_atime),

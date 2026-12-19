@@ -10,6 +10,7 @@ mod fusion;
 
 #[derive(Serialize)]
 pub struct AppInfo {
+    pub stamp: Option<String>,
     pub name: String,
     pub path: String,
     pub size_bytes: u64,
@@ -27,6 +28,7 @@ pub struct AppInfo {
 
 #[derive(Serialize)]
 pub struct LeftoverEntry {
+    pub stamp: Option<String>,
     pub label: String,
     pub path: String,
     pub size_bytes: u64,
@@ -364,6 +366,7 @@ fn registered_windows_apps() -> (Vec<AppInfo>, Vec<PathBuf>) {
             let estimated_kb: u32 = key.get_value("EstimatedSize").unwrap_or(0);
 
             apps.push(AppInfo {
+                stamp: None,
                 name,
                 path: location.unwrap_or_default(),
                 size_bytes: u64::from(estimated_kb) * 1024,
@@ -633,6 +636,7 @@ pub async fn list_apps(app: crate::jharu_host::AppHandle, token: Option<String>)
                 .map(|(b, hits)| {
                     let data_bytes: u64 = hits.iter().filter_map(|i| sizes.get(i)).sum();
                     AppInfo {
+                        stamp: crate::junk::scan_stamp(&b.bundle),
                         size_bytes: dir_size(&b.bundle),
                         last_used_days: last_used_days(&b.bundle),
                         path: b.bundle.to_string_lossy().into_owned(),
@@ -670,6 +674,7 @@ pub async fn app_leftovers(bundle_id: Option<String>, name: String) -> Result<Ve
         for entry in index {
             if let Some(confident) = matches(&entry, bid.as_deref(), &norm_name) {
                 found.push(LeftoverEntry {
+                    stamp: crate::junk::scan_stamp(&entry.path),
                     size_bytes: dir_size(&entry.path),
                     path: entry.path.to_string_lossy().into_owned(),
                     label: entry.label,

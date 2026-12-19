@@ -150,9 +150,12 @@ async fn clean_paths(
     tokio::task::spawn_blocking(move || {
         let _busy = crate::autocare::activity();
         let mut out = CleanOutcome::default();
-        let docker_rule = crate::rules::all_rules().into_iter().find(|rule| rule.id == "docker");
+        let rules = crate::rules::all_rules();
+        let docker_rule = rules.iter().find(|rule| rule.id == "docker");
         let docker_roots = docker_rule.as_ref().map(|rule| rule.paths()).unwrap_or_default();
         let mut docker_use: Option<DockerUse> = None;
+        let mut facts = None;
+        let mut rule_roots = None;
         let mut seen = HashSet::new();
         for raw in paths {
             let path = PathBuf::from(&raw);
@@ -166,19 +169,26 @@ async fn clean_paths(
                 continue;
             }
             let stamp = stamps.as_ref().and_then(|s| s.get(&raw)).map(String::as_str);
-            if source.as_deref() == Some("Junk files") && !stamp.is_some_and(|s| crate::junk::matches_scan(&path, s)) {
+            if !stamp.is_some_and(|s| crate::junk::matches_scan(&path, s)) {
                 out.errors.push(format!("{raw}: changed since the scan, skipped"));
                 continue;
             }
             let is_docker = docker_roots.iter().any(|root| crate::safety::is_under(&path, root));
             // 进程表和 wsl.exe 都不便宜：碰到第一项 Docker 路径时才看一次现场。
             let target = if is_docker {
-                let docker = docker_use.get_or_insert_with(|| DockerUse::gather(docker_rule.as_ref()));
+                let docker = docker_use.get_or_insert_with(|| DockerUse::gather(docker_rule));
                 out.wsl_running = docker.other_distros.clone();
                 Target::Docker(docker)
             } else {
                 Target::Other
             };
+            let facts = facts.get_or_insert_with(crate::safety::Facts::gather);
+            let roots = rule_roots.get_or_insert_with(|| rules.iter()
+                .flat_map(|rule| rule.paths().into_iter().map(move |p| (p, rule))).collect::<Vec<_>>());
+            if !is_docker && busy_target(&path, facts, roots) {
+                out.errors.push(format!("{raw}: a program is using this location, skipped"));
+                continue;
+            }
             clean_one(&mut out, &raw, &path, target, source.as_deref(), stamp);
         }
         if out.moved > 0 {
@@ -189,6 +199,16 @@ async fn clean_paths(
     })
     .await
     .map_err(|e| e.to_string())
+}
+
+fn busy_target(path: &Path, facts: &crate::safety::Facts, roots: &[(PathBuf, &crate::rules::Rule)]) -> bool {
+    !facts.running_from(path).is_empty() || roots.iter().any(|(root, rule)| {
+        crate::safety::is_under(path, root) && (
+            rule.tools.iter().any(|name| facts.running.contains(*name))
+            || rule.lock.is_some_and(|lock| crate::safety::lock_held(&root.join(lock)))
+            || (rule.id == "uv" && facts.uv_symlink_mode)
+        )
+    })
 }
 
 /// 清理一项：先看 Docker 是否在运行，再移动；移动被拒时说清原因。
@@ -207,7 +227,7 @@ fn clean_one(out: &mut CleanOutcome, raw: &str, path: &Path, target: Target<'_>,
         out.errors.push(format!("{raw}: {e}"));
         return;
     }
-    if stamp.is_some_and(|s| !crate::junk::matches_scan(path, s)) {
+    if crate::deep::protected_target(path) || stamp.is_some_and(|s| !crate::junk::matches_scan(path, s)) {
         out.errors.push(format!("{raw}: changed since the scan, skipped"));
         return;
     }
@@ -248,6 +268,38 @@ fn recycle_bin_sharing_error(error: &trash::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn all_manual_sources_skip_missing_or_changed_scan_stamps() {
+        let dir = std::env::temp_dir().join(format!("env-manual-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("example");
+        std::fs::write(&path, "old").unwrap();
+        let key = path.to_string_lossy().to_string();
+        let stamp = crate::junk::scan_stamp(&path).unwrap();
+        std::fs::rename(&path, dir.join("renamed")).unwrap();
+        std::fs::write(&path, "new").unwrap();
+        assert!(!crate::junk::matches_scan(&path, &stamp));
+        for source in ["Deep clean", "Dev clean", "Python", "Browsers", "ML models", "Desktop", "Uninstaller", "Junk files"] {
+            for stamps in [None, Some(std::collections::HashMap::from([(key.clone(), stamp.clone())]))] {
+                let out = clean_paths(vec![key.clone()], Some(source.into()), stamps).await.unwrap();
+                assert_eq!(out.moved, 0);
+                assert!(out.errors[0].contains("changed since the scan"));
+            }
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn running_from_target_blocks_manual_clean() {
+        let path = std::env::temp_dir().join("env-tools-test");
+        let mut facts = crate::safety::Facts::default();
+        assert!(!busy_target(&path, &facts, &[]));
+        facts.exes.push(path.join("python"));
+        assert!(busy_target(&path, &facts, &[]));
+    }
+
 
     #[test]
     fn detects_shell_sharing_errors_without_relying_on_localized_text() {
@@ -437,6 +489,17 @@ pub async fn execute(command: &str, args: Value) -> Result<Value, String> {
         "clean_paths" => response(clean_paths(
             arg(&args, "paths")?, optional(&args, "source")?, optional(&args, "stamps")?,
         ).await),
+        "reclaimable_details" => {
+            let path: String = arg(&args, "path")?;
+            let stamp: String = arg(&args, "stamp")?;
+            tokio::task::spawn_blocking(move || {
+                let path = PathBuf::from(path);
+                if !crate::junk::matches_scan(&path, &stamp) { return Err("Scan expired".to_string()); }
+                let (bytes, exact) = crate::usage::measured_reclaimable(&path);
+                if !crate::junk::matches_scan(&path, &stamp) { return Err("Scan expired".to_string()); }
+                Ok(serde_json::json!({ "bytes":bytes, "exact":exact }))
+            }).await.map_err(|e| e.to_string())?
+        }
         "reclaimable_size" => {
             let path: String = arg(&args, "path")?;
             response(
@@ -472,7 +535,7 @@ pub async fn execute(command: &str, args: Value) -> Result<Value, String> {
         "python_scan" => response(crate::python::python_scan().await),
         "desktop_scan" => response(crate::desktop::desktop_scan().await),
         "move_to_folder" => response(
-            crate::desktop::move_to_folder(arg(&args, "paths")?, arg(&args, "destination")?).await,
+            crate::desktop::move_to_folder(arg(&args, "paths")?, arg(&args, "destination")?, arg(&args, "stamps")?).await,
         ),
         "worktree_scan" => response(crate::worktrees::worktree_scan().await),
         "remove_worktrees" => response(

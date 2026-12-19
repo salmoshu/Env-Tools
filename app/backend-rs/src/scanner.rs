@@ -9,6 +9,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Serialize, Clone)]
 pub struct Finding {
+    pub stamp: Option<String>,
+    pub restore: &'static str,
+    pub unchecked_files: u64,
     pub rule_id: String,
     pub name: String,
     pub description: String,
@@ -57,6 +60,7 @@ struct DirStats {
     /// What deleting the directory would free (see Finding).
     reclaimable: u64,
     reclaimable_exact: bool,
+    unchecked_files: u64,
     files: u64,
     newest_mtime: Option<SystemTime>,
     /// Set when the directory exists but could not be fully read. Without this
@@ -126,11 +130,7 @@ fn measure_dir(path: &Path) -> DirStats {
             }
         }
     }
-    // The quick pass checks only large files for links. Where none lead
-    // outside, its figure is exact. Where some do (uv's cache, linked into
-    // every virtualenv), small linked files were missed, so the figure is an
-    // upper bound; the exact count opens every file and takes tens of
-    // seconds, so the UI asks for it separately instead of holding the scan.
+    // Windows skips small files in the quick walk. A zero link count is not proof of completeness.
     let linked = seen.linked_outside();
     let mut children: Vec<ChildEntry> = child_paths
         .into_iter()
@@ -145,7 +145,8 @@ fn measure_dir(path: &Path) -> DirStats {
     DirStats {
         size: usage.bytes,
         reclaimable: usage.bytes.saturating_sub(linked),
-        reclaimable_exact: linked == 0,
+        reclaimable_exact: seen.unchecked_files == 0 && read_error.is_none(),
+        unchecked_files: seen.unchecked_files,
         files: usage.files,
         newest_mtime: newest,
         read_error,
@@ -167,6 +168,7 @@ pub fn scan() -> ScanResult {
                 if !path.exists() {
                     continue;
                 }
+                let stamp = crate::junk::scan_stamp(&path);
                 let stats = measure_dir(&path);
                 // Only skip when the directory is genuinely empty. If it
                 // could not be read, report it so the user learns why.
@@ -178,8 +180,18 @@ pub fn scan() -> ScanResult {
                 });
                 let (safety, reasons) = assess(&rule, &path, &facts);
                 per_rule.push(Finding {
+                    stamp,
+                    restore: match rule.restore {
+                        crate::rules::Restore::Automatic => "automatic",
+                        crate::rules::Restore::Download => "download",
+                        crate::rules::Restore::Manual(_) => "manual",
+                        crate::rules::Restore::Never(_) => "never",
+                    },
+                    unchecked_files: stats.unchecked_files,
                     rule_id: rule.id.to_string(),
-                    name: rule.name.to_string(),
+                    name: if rule.id == "conda-envs" {
+                        format!("Conda · {}", path.file_name().unwrap_or_default().to_string_lossy())
+                    } else { rule.name.to_string() },
                     description: rule.description.to_string(),
                     category: rule.category,
                     safety,
@@ -218,23 +230,31 @@ fn scan_cache() -> &'static Mutex<Option<(Instant, ScanResult)>> {
 /// either page right after the other does not walk every cache again. The
 /// page's Rescan button passes `force`, and every clean invalidates this.
 pub fn scan_cached(force: bool) -> ScanResult {
-    if !force {
-        if let Ok(cache) = scan_cache().lock() {
-            if let Some((at, result)) = cache.as_ref() {
-                if at.elapsed() < SCAN_CACHE_TTL {
-                    return result.clone();
-                }
+    let requested = Instant::now();
+    static SCANNING: Mutex<()> = Mutex::new(());
+    let _scan = SCANNING.lock().unwrap_or_else(|e| e.into_inner());
+    {
+        let cache = scan_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, result)) = cache.as_ref() {
+            if *at >= requested || (!force && at.elapsed() < SCAN_CACHE_TTL) {
+                return result.clone();
             }
         }
     }
+    let generation = GENERATION.load(std::sync::atomic::Ordering::Acquire);
     let result = scan();
     if let Ok(mut cache) = scan_cache().lock() {
-        *cache = Some((Instant::now(), result.clone()));
+        if generation == GENERATION.load(std::sync::atomic::Ordering::Acquire) {
+            *cache = Some((Instant::now(), result.clone()));
+        }
     }
     result
 }
 
+static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub fn invalidate_cache() {
+    GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     if let Ok(mut cache) = scan_cache().lock() {
         *cache = None;
     }
@@ -252,6 +272,11 @@ mod tests {
         std::fs::write(root.join("beta").join("two.bin"), [0u8; 5]).unwrap();
         std::fs::write(root.join("top.bin"), [0u8; 2]).unwrap();
         let stats = super::measure_dir(&root);
+        #[cfg(windows)]
+        {
+            assert!(!stats.reclaimable_exact);
+            assert_eq!(stats.unchecked_files, 3);
+        }
         let size = |name: &str| {
             stats
                 .children

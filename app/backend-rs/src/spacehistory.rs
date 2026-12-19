@@ -953,7 +953,7 @@ fn deep_tops(entries: &[crate::deep::DeepEntry]) -> Vec<Top> {
 #[test]
 fn deep_history_never_indexes_virtual_rows() {
     let row = |path: &str, is_virtual: bool| crate::deep::DeepEntry {
-        name: path.into(), path: path.into(), is_dir: !is_virtual, size_bytes: 600 << 20,
+        stamp: None, name: path.into(), path: path.into(), is_dir: !is_virtual, size_bytes: 600 << 20,
         file_count: 1, kind: String::new(), protected: false, hint: String::new(),
         online_only_bytes: 0, shared_bytes: 0, unreadable: 0, is_virtual, verdict: None,
     };

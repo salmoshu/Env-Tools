@@ -1,3 +1,4 @@
+import { scanStamps } from "../cleanSelection.js";
 import { useEffect, useState } from "react";
 import { invoke } from "../adapter";
 import { formatBytes } from "../format";
@@ -59,6 +60,7 @@ export default function Desktop({ onRecovered }: { onRecovered: (bytes: number) 
     try {
       const outcome = await invoke<MoveOutcome>("move_to_folder", {
         paths,
+        stamps: scanStamps(selectedItems),
         destination: report.suggested_archive,
       });
       if (outcome.moved > 0) setNotice(dt("Moved {n} file(s) — {size} — to {path}", {
@@ -79,7 +81,7 @@ export default function Desktop({ onRecovered }: { onRecovered: (bytes: number) 
     setError(null);
     setConfirmTrash(false);
     try {
-      const outcome = await invoke<CleanOutcome>("clean_paths", { paths, source: "Desktop" });
+      const outcome = await invoke<CleanOutcome>("clean_paths", { stamps: scanStamps(selectedItems), paths, source: "Desktop" });
       onRecovered(outcome.freed_bytes);
       await refreshAfter(outcome.errors);
     } catch (e) {

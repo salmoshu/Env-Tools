@@ -685,6 +685,9 @@ mod tests {
     #[test]
     fn candidates_come_from_findings_with_known_rules_only() {
         let finding = |rule_id: &str, safety: Safety, read_error: Option<&str>| Finding {
+            stamp: None,
+            restore: "automatic",
+            unchecked_files: 0,
             rule_id: rule_id.into(),
             name: rule_id.into(),
             description: String::new(),

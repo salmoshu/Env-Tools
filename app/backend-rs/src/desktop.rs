@@ -4,6 +4,7 @@ use std::time::SystemTime;
 
 #[derive(Serialize)]
 pub struct DesktopItem {
+    pub stamp: Option<String>,
     pub name: String,
     pub path: String,
     pub size_bytes: u64,
@@ -87,6 +88,7 @@ pub async fn desktop_scan() -> Result<DesktopReport, String> {
                     continue;
                 }
                 items.push(DesktopItem {
+                    stamp: crate::junk::scan_stamp(&path),
                     is_screenshot: is_screenshot(&name),
                     age_days: age_days(&path),
                     path: path.to_string_lossy().into_owned(),
@@ -126,7 +128,7 @@ pub struct MoveOutcome {
 
 /// Moves files into a folder instead of deleting them — the safe default for
 /// a user's own screenshots, which they may still want.
-pub async fn move_to_folder(paths: Vec<String>, destination: String) -> Result<MoveOutcome, String> {
+pub async fn move_to_folder(paths: Vec<String>, destination: String, stamps: std::collections::HashMap<String, String>) -> Result<MoveOutcome, String> {
     tokio::task::spawn_blocking(move || {
         let dest = std::path::PathBuf::from(&destination);
         std::fs::create_dir_all(&dest).map_err(|e| format!("Cannot create {destination}: {e}"))?;
@@ -156,6 +158,10 @@ pub async fn move_to_folder(paths: Vec<String>, destination: String) -> Result<M
                 n += 1;
             }
 
+            if !stamps.get(&p).is_some_and(|s| crate::junk::matches_scan(&src, s)) {
+                errors.push(format!("{p}: changed since the scan, skipped"));
+                continue;
+            }
             match std::fs::rename(&src, &target) {
                 Ok(()) => {
                     moved += 1;

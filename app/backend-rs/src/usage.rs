@@ -59,11 +59,12 @@ pub struct Seen {
     clones: HashMap<(u64, u64), CloneMet>,
     /// Files smaller than this skip the identity check (Windows only).
     min_id_size: u64,
+    pub unchecked_files: u64,
 }
 
 impl Default for Seen {
     fn default() -> Self {
-        Seen { files: HashMap::new(), clones: HashMap::new(), min_id_size: QUICK_ID_MIN }
+        Seen { files: HashMap::new(), clones: HashMap::new(), unchecked_files: 0, min_id_size: QUICK_ID_MIN }
     }
 }
 
@@ -83,7 +84,7 @@ impl Seen {
     /// Checks every file, for exact "what would clearing free" answers on
     /// folders small enough to afford it.
     pub fn thorough() -> Self {
-        Seen { files: HashMap::new(), clones: HashMap::new(), min_id_size: 0 }
+        Seen { files: HashMap::new(), clones: HashMap::new(), unchecked_files: 0, min_id_size: 0 }
     }
 
     /// Bytes of files that have hard links outside everything measured with
@@ -101,24 +102,24 @@ impl Seen {
 /// What deleting `path` would free: each physical file once, without
 /// online-only files or files kept alive by hard links outside `path`.
 pub fn reclaimable(path: &Path) -> u64 {
-    if path.is_file() {
-        let mut usage = Usage::default();
-        let mut seen = Seen::thorough();
-        if let Ok(meta) = path.symlink_metadata() {
-            usage.add_file(path, &meta, &mut seen);
-        }
-        return usage.bytes.saturating_sub(seen.linked_outside());
-    }
+    measured_reclaimable(path).0
+}
+
+/// A thorough walk can still miss unreadable entries. Never call such a result exact.
+pub(crate) fn measured_reclaimable(path: &Path) -> (u64, bool) {
     let mut usage = Usage::default();
     let mut seen = Seen::thorough();
-    for entry in crate::walk::walk(path).skip_hidden(false).into_iter().flatten() {
+    for result in crate::walk::walk(path).skip_hidden(false) {
+        let Ok(entry) = result else { usage.unreadable += 1; continue };
+        if entry.read_children_error.is_some() { usage.unreadable += 1; }
         if entry.file_type().is_file() {
-            if let Ok(meta) = entry.metadata() {
-                usage.add_file(&entry.path(), &meta, &mut seen);
+            match entry.metadata() {
+                Ok(meta) => usage.add_file(&entry.path(), &meta, &mut seen),
+                Err(_) => usage.unreadable += 1,
             }
         }
     }
-    usage.bytes.saturating_sub(seen.linked_outside())
+    (usage.bytes.saturating_sub(seen.linked_outside()), seen.unchecked_files == 0 && usage.unreadable == 0)
 }
 
 impl Usage {
@@ -130,6 +131,7 @@ impl Usage {
             return;
         }
         let (id, links, allocated) = identity(path, meta, seen.min_id_size);
+        if cfg!(windows) && id.is_none() { seen.unchecked_files += 1; }
         if let Some(id) = id {
             match seen.files.get_mut(&id) {
                 Some(known) => {

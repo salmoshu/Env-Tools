@@ -3,6 +3,7 @@ import { dt, useLang } from "../i18n";
 
 export type CleanKind =
   | "cache"
+  | "manual"
   | "model"
   | "environment"
   | "userfile"
@@ -29,8 +30,9 @@ export interface ConfirmRequest {
 
 const CONSEQUENCE: Record<CleanKind, string> = {
   mixed: "Selected personal files will be moved. Temporary folders stay in place and keep anything changed in the last 24 hours.",
-  cache: "This is a cache. Your tools rebuild it automatically the next time they need it, so nothing breaks — the only cost is that the next build or install is slower once.",
-  model: "These model files can be downloaded again at any time. If a project still refers to this model, it will simply be fetched again the next time your code runs. The only cost is the download.",
+  cache: "Tools usually rebuild this cache on the next build or install. That may need a network connection and take longer.",
+  manual: "These files require a manual reinstall. Check the recovery steps before continuing.",
+  model: "Projects may stop working until you download these models again. Keep a copy of custom weights and models that are no longer available.",
   environment:
     "Removing an environment deletes the packages installed inside it. Any project still using it will need the environment recreated before it runs again.",
   userfile:

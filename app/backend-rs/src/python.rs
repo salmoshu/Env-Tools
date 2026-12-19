@@ -17,6 +17,7 @@ pub struct PyPackage {
 
 #[derive(Serialize)]
 pub struct PyEnv {
+    pub stamp: Option<String>,
     pub name: String,
     pub path: String,
     pub kind: String,
@@ -244,12 +245,14 @@ pub async fn python_scan() -> Result<PyReport, String> {
             .map(|(path, kind)| {
                 {
                     {
+                        let stamp = crate::junk::scan_stamp(&path);
                         let (size_bytes, newest, packages) = measure_env(&path);
                         let stale_days = newest.and_then(|m| {
                             SystemTime::now().duration_since(m).ok().map(|d| d.as_secs() / 86_400)
                         });
 
                         PyEnv {
+                            stamp,
                             name: path
                                 .file_name()
                                 .map(|n| n.to_string_lossy().into_owned())

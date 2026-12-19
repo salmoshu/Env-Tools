@@ -1,3 +1,4 @@
+import { scanStamps } from "../cleanSelection.js";
 import { useEffect, useRef, useState } from "react";
 import { invoke, invokeWithPreview, listen, type UnlistenFn } from "../adapter";
 import { formatBytes, isWindows } from "../format";
@@ -214,7 +215,7 @@ export default function Uninstaller({ onRecovered }: { onRecovered: (bytes: numb
     setConfirming(null);
     setError(null);
     try {
-      const outcome = await invoke<CleanOutcome>("clean_paths", { paths, source: "Uninstaller" });
+      const outcome = await invoke<CleanOutcome>("clean_paths", { stamps: scanStamps([selected, ...leftovers]), paths, source: "Uninstaller" });
       onRecovered(outcome.freed_bytes);
       if (isWindows || outcome.errors.length || !checked.has(selected.path)) {
         await refreshAfter(outcome.errors);

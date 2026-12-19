@@ -52,6 +52,34 @@ pub struct Rule {
     pub lock: Option<&'static str>,
 }
 
+fn conda_environments(home: &std::path::Path) -> Vec<PathBuf> {
+    let mut envs = Vec::new();
+    for install in ["miniconda3", "anaconda3", "miniforge3", ".conda"] {
+        let parent = home.join(install).join("envs");
+        if crate::walk::ensure_no_links(&parent).is_err() { continue; }
+        let Ok(entries) = std::fs::read_dir(parent) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|kind| kind.is_dir())
+                && crate::walk::ensure_no_links(&path).is_ok() && path.join("conda-meta").is_dir() {
+                envs.push(path);
+            }
+        }
+    }
+    envs.sort();
+    envs
+}
+
+#[test]
+fn conda_lists_only_individual_environments() {
+    let root = std::env::temp_dir().join(format!("env-tools-conda-{}", std::process::id()));
+    let parent = root.join("miniconda3/envs");
+    std::fs::create_dir_all(parent.join("test/conda-meta")).unwrap();
+    std::fs::create_dir_all(parent.join("personal")).unwrap();
+    assert_eq!(conda_environments(&root), vec![parent.join("test")]);
+    let _ = std::fs::remove_dir_all(root);
+}
+
 impl Rule {
     /// Candidate locations for this rule on the current OS. Non-existent
     /// paths are filtered out by the scanner.
@@ -75,11 +103,7 @@ impl Rule {
                 p("miniforge3/pkgs"),
                 p(".conda/pkgs"),
             ],
-            "conda-envs" => vec![
-                p("miniconda3/envs"),
-                p("anaconda3/envs"),
-                p("miniforge3/envs"),
-            ],
+            "conda-envs" => conda_environments(&home),
             "pip" => {
                 #[cfg(target_os = "macos")]
                 return vec![p("Library/Caches/pip")];

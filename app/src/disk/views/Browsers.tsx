@@ -1,3 +1,4 @@
+import { scanStamps } from "../cleanSelection.js";
 import { useEffect, useState } from "react";
 import { invoke } from "../adapter";
 import { formatBytes } from "../format";
@@ -27,7 +28,7 @@ export default function Browsers({ onRecovered }: { onRecovered: (bytes: number)
     setError(null);
     setConfirming(null);
     try {
-      const outcome = await invoke<CleanOutcome>("clean_paths", { paths, source: "Browsers" });
+      const outcome = await invoke<CleanOutcome>("clean_paths", { stamps: scanStamps(pendingSafe), paths, source: "Browsers" });
       onRecovered(outcome.freed_bytes);
       await refreshAfter(outcome.errors);
     } catch (e) {

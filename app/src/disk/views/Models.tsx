@@ -65,7 +65,9 @@ export default function Models({ onRecovered }: { onRecovered: (bytes: number) =
     setConfirming(false);
     try {
       const paths = selectedModels.flatMap((m) => m.paths);
-      const outcome = await invoke<CleanOutcome>("clean_paths", { paths, source: "ML models" });
+      const outcome = await invoke<CleanOutcome>("clean_paths", {
+        paths, stamps: Object.assign({}, ...selectedModels.map(model => model.stamps)), source: "ML models",
+      });
       onRecovered(outcome.freed_bytes);
       await refreshAfter(outcome.errors);
     } catch (e) {
@@ -136,7 +138,7 @@ export default function Models({ onRecovered }: { onRecovered: (bytes: number) =
           </section>
 
           <div className="banner-info">
-            {dt("Removing a model does not break anything — it will be downloaded again automatically the next time your code asks for it. The only cost is the download.")}
+            {dt("Projects may stop working until you download these models again. Keep a copy of custom weights and models that are no longer available.")}
             {!report.usage_tracking_reliable && <>{dt(" ")}{dt("This disk does not record file access times, so Env-Tools cannot tell which models you have loaded. Only download dates are shown.")}</>}
           </div>
 

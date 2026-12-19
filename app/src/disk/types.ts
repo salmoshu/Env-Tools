@@ -14,6 +14,9 @@ export interface Reason {
 }
 
 export interface Finding {
+  restore: "automatic" | "download" | "manual" | "never";
+  unchecked_files: number;
+  stamp: string | null;
   rule_id: string;
   name: string;
   description: string;
@@ -50,6 +53,7 @@ export interface CleanOutcome {
 }
 
 export interface DeepEntry {
+  stamp: string | null;
   name: string;
   path: string;
   is_dir: boolean;
@@ -81,6 +85,7 @@ export interface Verdict {
 }
 
 export interface BrowserItem {
+  stamp: string | null;
   label: string;
   path: string;
   size_bytes: number;
@@ -94,6 +99,7 @@ export interface BrowserReport {
 }
 
 export interface AppInfo {
+  stamp: string | null;
   name: string;
   path: string;
   size_bytes: number;
@@ -143,6 +149,7 @@ export interface AccessStatus {
 }
 
 export interface ModelEntry {
+  stamps: Record<string, string>;
   provider: string;
   name: string;
   size_bytes: number;
@@ -168,6 +175,7 @@ export interface PyPackage {
 }
 
 export interface PyEnv {
+  stamp: string | null;
   name: string;
   path: string;
   kind: string;
@@ -191,6 +199,7 @@ export interface PyReport {
 }
 
 export interface DesktopItem {
+  stamp: string | null;
   name: string;
   path: string;
   size_bytes: number;
@@ -263,6 +272,7 @@ export interface WorktreeRemoveOutcome {
 }
 
 export interface LeftoverEntry {
+  stamp: string | null;
   label: string;
   path: string;
   size_bytes: number;

@@ -159,12 +159,20 @@ fn stamp(path: &Path, meta: &Metadata) -> Option<String> {
         meta.modified().ok()?,
         meta.created().ok(),
     );
+    #[cfg(windows)]
+    let fields = (fields, crate::usage::file_info(path, meta).id?);
     #[cfg(unix)]
     let fields = {
         use std::os::unix::fs::MetadataExt;
         (fields, meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
     };
     Some(format!("{:016x}", KEY.get_or_init(RandomState::new).hash_one(fields)))
+}
+
+pub(crate) fn scan_stamp(path: &Path) -> Option<String> {
+    let meta = path.symlink_metadata().ok()?;
+    if !path.is_absolute() || crate::walk::is_link(&meta) { return None; }
+    stamp(path, &meta)
 }
 
 pub(crate) fn matches_scan(path: &Path, expected: &str) -> bool {

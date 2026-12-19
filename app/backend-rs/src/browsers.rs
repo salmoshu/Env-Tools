@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 #[derive(Serialize)]
 pub struct BrowserItem {
+    pub stamp: Option<String>,
     pub label: String,
     pub path: String,
     pub size_bytes: u64,
@@ -143,9 +144,10 @@ pub async fn browser_scan() -> Result<Vec<BrowserReport>, String> {
             for (label, rel, safe) in &spec.fixed {
                 let p = home.join(rel);
                 if p.exists() {
+                    let stamp = crate::junk::scan_stamp(&p);
                     let size = dir_size(&p);
                     if size > 0 {
-                        items.push(BrowserItem {
+                        items.push(BrowserItem { stamp,
                             label: label.to_string(),
                             path: p.to_string_lossy().into_owned(),
                             size_bytes: size,
@@ -163,9 +165,10 @@ pub async fn browser_scan() -> Result<Vec<BrowserReport>, String> {
                         if entry.path().is_dir() && is_profile_dir(&name) {
                             for (label, path, safe) in chromium_profile_items(&entry.path()) {
                                 if path.exists() {
+                                    let stamp = crate::junk::scan_stamp(&path);
                                     let size = dir_size(&path);
                                     if size > 0 {
-                                        items.push(BrowserItem {
+                                        items.push(BrowserItem { stamp,
                                             label,
                                             path: path.to_string_lossy().into_owned(),
                                             size_bytes: size,
