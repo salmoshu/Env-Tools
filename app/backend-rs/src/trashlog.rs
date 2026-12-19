@@ -43,7 +43,7 @@ static LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(not(test))]
 fn journal_path() -> Option<PathBuf> {
-    dirs::data_local_dir().map(|d| d.join("Env-Tools").join("trash-log.jsonl"))
+    crate::jharu_host::app_data_dir().map(|d| d.join("trash-log.jsonl"))
 }
 
 // Tests of other modules trash fixture files through the same code paths;

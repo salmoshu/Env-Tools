@@ -12,9 +12,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-/// 旧进程退出等待上限（秒），超时后强制结束再等 KILL_GRACE_SECS
+/// 超时保留当前安装，不按同名进程强制终止其他实例。
 const WAIT_EXIT_SECS: u64 = 60;
-const KILL_GRACE_SECS: u64 = 15;
 /// 新 exe 拉起后的存活验证延迟（同原脚本 Start-Sleep 5）
 const VERIFY_DELAY_SECS: u64 = 5;
 
@@ -32,10 +31,6 @@ pub fn run(args: &[String]) -> i32 {
             return 1;
         }
     };
-    // 清理上一轮升级遗留的临时目录（超过 1 小时视为残留；进行中的不会被误删）
-    if let Some(parent) = opts.cur.parent() {
-        clean_stale_temp(parent);
-    }
     // 本进程若以 <cur> 内的二进制运行（Electron 就地拉起 env-tools-api），自身镜像
     // 会永久占住"后端二进制"探测锁、Windows 上还会卡住目录改名：复制自身到 cur 同级
     // 临时目录接力执行，原进程随即退出释放锁。
@@ -55,9 +50,8 @@ pub fn run(args: &[String]) -> i32 {
         }
     }
     let result = execute(&opts);
-    // 接力副本目录收尾（Windows 上运行中的自身 exe 删不掉，经 detached cmd 延迟删除）
-    if let Ok(copy_dir) = std::env::var("ENV_TOOLS_APPLY_UPDATE_SELFCOPY") {
-        remove_selfcopy_dir(&PathBuf::from(copy_dir));
+    if let Some(dir) = verified_selfcopy(&opts) {
+        remove_selfcopy_dir(&dir);
     }
     match result {
         Ok(()) => {
@@ -95,12 +89,23 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
     if !cur.is_dir() {
         return Err(format!("install dir not found: {}", cur.display()));
     }
+    if !cur.is_absolute()
+        || cur.parent().is_none()
+        || cur.is_symlink()
+        || !archive.is_absolute()
+        || !matches!(exe.as_str(), "Env-Tools.exe" | "Env-Tools")
+        || !cur.join(&exe).is_file()
+    {
+        return Err("invalid installation or archive path".into());
+    }
     Ok(Options { archive, cur, exe })
 }
 
 /// 当前进程镜像是否位于 dir 内（Windows 路径大小写不敏感）。
 fn exe_inside(dir: &Path) -> bool {
-    let Ok(self_exe) = std::env::current_exe() else { return false };
+    let Ok(self_exe) = std::env::current_exe() else {
+        return false;
+    };
     let self_exe = self_exe.canonicalize().unwrap_or(self_exe);
     let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
     if cfg!(windows) {
@@ -118,15 +123,23 @@ fn reexec_from_copy(opts: &Options, args: &[String]) -> Result<(), String> {
     let self_exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
     let parent = opts.cur.parent().ok_or("install dir has no parent")?;
     let copy_dir = parent.join(format!(".env-tools-update-self-{}", std::process::id()));
-    std::fs::create_dir_all(&copy_dir)
+    std::fs::create_dir(&copy_dir)
         .map_err(|e| format!("cannot create {}: {e}", copy_dir.display()))?;
     let file_name = self_exe.file_name().ok_or("current exe has no file name")?;
     let copy_exe = copy_dir.join(file_name);
-    std::fs::copy(&self_exe, &copy_exe)
-        .map_err(|e| format!("cannot copy {} to {}: {e}", self_exe.display(), copy_exe.display()))?;
+    std::fs::copy(&self_exe, &copy_exe).map_err(|e| {
+        format!(
+            "cannot copy {} to {}: {e}",
+            self_exe.display(),
+            copy_exe.display()
+        )
+    })?;
     #[cfg(unix)]
     mark_executable(&copy_exe);
-    eprintln!("[apply-update] re-executing from {} ...", copy_exe.display());
+    eprintln!(
+        "[apply-update] re-executing from {} ...",
+        copy_exe.display()
+    );
     let mut cmd = Command::new(&copy_exe);
     cmd.arg("apply-update")
         .args(args)
@@ -136,7 +149,63 @@ fn reexec_from_copy(opts: &Options, args: &[String]) -> Result<(), String> {
         .stderr(Stdio::null())
         .env("ENV_TOOLS_APPLY_UPDATE_SELFCOPY", &copy_dir);
     detach(&mut cmd);
-    cmd.spawn().map_err(|e| format!("cannot spawn self copy: {e}"))?;
+    cmd.spawn()
+        .map_err(|e| format!("cannot spawn self copy: {e}"))?;
+    Ok(())
+}
+
+fn verified_selfcopy(opts: &Options) -> Option<PathBuf> {
+    let dir = PathBuf::from(std::env::var_os("ENV_TOOLS_APPLY_UPDATE_SELFCOPY")?);
+    let suffix = dir
+        .file_name()?
+        .to_str()?
+        .strip_prefix(".env-tools-update-self-")?;
+    if suffix.parse::<u32>().is_err()
+        || dir.is_symlink()
+        || dir.parent()?.canonicalize().ok()? != opts.cur.parent()?.canonicalize().ok()?
+        || std::env::current_exe()
+            .ok()?
+            .parent()?
+            .canonicalize()
+            .ok()?
+            != dir.canonicalize().ok()?
+    {
+        return None;
+    }
+    Some(dir)
+}
+
+fn validate_layout(dir: &Path, exe: &str) -> Result<(), String> {
+    let backend = if exe.ends_with(".exe") {
+        "env-tools-api.exe"
+    } else {
+        "env-tools-api"
+    };
+    let backend = format!("resources/app/backend-rs/target/release/{backend}");
+    for relative in [
+        exe,
+        backend.as_str(),
+        "resources/VERSION",
+        "resources/app/package.json",
+        "resources/app/electron/main.js",
+        "resources/app/electron/preload.js",
+        "resources/app/dist/index.html",
+        "resources/app/dist/assets/app.js",
+        "resources/scripts/setup.sh",
+        "resources/scripts/setup.ps1",
+    ] {
+        let file = dir.join(relative);
+        if !file.is_file() || file.is_symlink() || file.metadata().map_or(true, |m| m.len() == 0) {
+            return Err(format!("incomplete update package: {relative}"));
+        }
+    }
+    let version =
+        std::fs::read_to_string(dir.join("resources/VERSION")).map_err(|e| e.to_string())?;
+    let data = std::fs::read(dir.join("resources/app/package.json")).map_err(|e| e.to_string())?;
+    let meta: serde_json::Value = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
+    if version.trim().is_empty() || meta["version"].as_str() != Some(version.trim()) {
+        return Err("version disagreement in update package".into());
+    }
     Ok(())
 }
 
@@ -149,11 +218,19 @@ fn execute(opts: &Options) -> Result<(), String> {
         .join("backend-rs")
         .join("target")
         .join("release")
-        .join(if cfg!(windows) { "env-tools-api.exe" } else { "env-tools-api" });
+        .join(if cfg!(windows) {
+            "env-tools-api.exe"
+        } else {
+            "env-tools-api"
+        });
     let probes = vec![exe_path.clone(), backend.clone()];
 
     // 1. 解压到 cur 同级临时目录（同卷，保证后续 rename/move 可用）
-    let parent = opts.cur.parent().ok_or("install dir has no parent")?.to_path_buf();
+    let parent = opts
+        .cur
+        .parent()
+        .ok_or("install dir has no parent")?
+        .to_path_buf();
     let temp = TempDir::new(parent.join(format!(".env-tools-update-{}", std::process::id())))?;
     let extract_dir = temp.path().join("extracted");
     std::fs::create_dir_all(&extract_dir)
@@ -169,7 +246,9 @@ fn execute(opts: &Options) -> Result<(), String> {
     } else if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
         extract_targz(&opts.archive, &extract_dir)?;
     } else {
-        return Err(format!("unsupported archive type (expect .zip or .tar.gz): {name}"));
+        return Err(format!(
+            "unsupported archive type (expect .zip or .tar.gz): {name}"
+        ));
     }
     // 校验：恰好一个顶层目录且内含 <exe>（口径同 Electron extractUpdate 调用方）
     let entries: Vec<PathBuf> = std::fs::read_dir(&extract_dir)
@@ -191,77 +270,72 @@ fn execute(opts: &Options) -> Result<(), String> {
         ));
     }
 
-    // 2. 等旧进程退出：写模式打开失败即文件仍被运行中的进程占用（跨平台零依赖）
-    eprintln!("[apply-update] waiting for old process to exit ({}s max) ...", WAIT_EXIT_SECS);
+    validate_layout(&new_dir, &opts.exe)?;
     if !wait_until_unlocked(&probes, WAIT_EXIT_SECS) {
-        eprintln!("[apply-update] still locked; force killing ...");
-        force_kill(&opts.cur, &opts.exe);
-        if !wait_until_unlocked(&probes, KILL_GRACE_SECS) {
-            return Err(
-                "old process still running after kill; aborting (install dir untouched)".into()
-            );
+        return Err("old process still running; install dir untouched".into());
+    }
+    // A unique backup is outside the extraction guard, so failure to restore
+    // cannot lose the original installation on scope exit.
+    let old = suffixed(&opts.cur, &format!(".old-{}", std::process::id()));
+    let activate = || {
+        #[cfg(unix)]
+        {
+            mark_executable(&exe_path);
+            mark_executable(&backend);
         }
-    }
-
-    // 3. 交换目录
-    eprintln!("[apply-update] swapping {} ...", opts.cur.display());
-    let old = suffixed(&opts.cur, ".old");
-    if old.exists() {
-        std::fs::remove_dir_all(&old)
-            .map_err(|e| format!("cannot remove stale {}: {e}", old.display()))?;
-    }
-    std::fs::rename(&opts.cur, &old)
-        .map_err(|e| format!("rename {} -> {} failed: {e}", opts.cur.display(), old.display()))?;
-    if let Err(err) = std::fs::rename(&new_dir, &opts.cur) {
-        // 新目录就位失败：立即回滚，保留旧版本
-        let _ = std::fs::rename(&old, &opts.cur);
-        return Err(format!("move new dir into place failed: {err} (rolled back)"));
-    }
-    #[cfg(unix)]
-    {
-        mark_executable(&exe_path);
-        mark_executable(&backend);
-    }
-
-    // 4. detached 拉起新版本
-    eprintln!("[apply-update] starting {} ...", exe_path.display());
-    if let Err(err) = spawn_detached(&exe_path, &opts.cur) {
-        rollback(&opts.cur, &old, &opts.exe);
-        return Err(format!("cannot start new exe: {err} (rolled back)"));
-    }
-    std::thread::sleep(Duration::from_secs(VERIFY_DELAY_SECS));
-
-    // 5. 验证：写模式打开失败 = 新 exe 正在运行
-    if path_locked(&exe_path) {
-        eprintln!("[apply-update] new version running; removing {} ...", old.display());
-        remove_dir_all_retry(&old);
-        Ok(())
-    } else {
-        eprintln!(
-            "[apply-update] new exe not running after {}s; rolling back ...",
-            VERIFY_DELAY_SECS
-        );
-        rollback(&opts.cur, &old, &opts.exe);
-        Err("new version failed to start; rolled back to previous version".into())
-    }
+        let mut child =
+            spawn_detached(&exe_path, &opts.cur).map_err(|e| format!("start failed: {e}"))?;
+        std::thread::sleep(Duration::from_secs(VERIFY_DELAY_SECS));
+        match child.try_wait() {
+            Ok(None) => Ok(()),
+            Ok(Some(status)) => Err(format!("new version exited early: {status}")),
+            Err(e) => Err(format!("cannot verify launch: {e}")),
+        }
+    };
+    replace_install(&opts.cur, &new_dir, &old, activate, || {
+        spawn_detached(&exe_path, &opts.cur)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    })?;
+    remove_dir_all_retry(&old);
+    Ok(())
 }
 
-/// 交换失败/验证失败的回滚：cur → cur.new-failed，cur.old 复位，拉起旧 exe。
-fn rollback(cur: &Path, old: &Path, exe: &str) {
-    let failed = suffixed(cur, ".new-failed");
-    if failed.exists() {
-        remove_dir_all_retry(&failed);
+fn replace_install(
+    cur: &Path,
+    staged: &Path,
+    backup: &Path,
+    activate: impl FnOnce() -> Result<(), String>,
+    restart: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    if backup.symlink_metadata().is_ok() {
+        return Err(format!("backup already exists: {}", backup.display()));
     }
-    let _ = std::fs::rename(cur, &failed);
-    if let Err(err) = std::fs::rename(old, cur) {
-        eprintln!("[apply-update] rollback rename failed: {err}");
-        return;
-    }
-    let exe_path = cur.join(exe);
-    eprintln!("[apply-update] rolled back; restarting old {} ...", exe_path.display());
-    if let Err(err) = spawn_detached(&exe_path, cur) {
-        eprintln!("[apply-update] cannot restart old exe: {err}");
-    }
+    std::fs::rename(cur, backup).map_err(|e| format!("cannot back up {}: {e}", cur.display()))?;
+    let failure = match std::fs::rename(staged, cur) {
+        Err(e) => format!("cannot place new version: {e}"),
+        Ok(()) => match activate() {
+            Ok(()) => return Ok(()),
+            Err(reason) => {
+                std::fs::rename(cur, staged).map_err(|e| {
+                    format!(
+                        "{reason}; rollback blocked: {e}; previous version at {}",
+                        backup.display()
+                    )
+                })?;
+                reason
+            }
+        },
+    };
+    std::fs::rename(backup, cur).map_err(|e| {
+        format!(
+            "{failure}; rollback failed: {e}; previous version at {}",
+            backup.display()
+        )
+    })?;
+    restart()
+        .map_err(|err| format!("{failure}; previous version restored but cannot restart: {err}"))?;
+    Err(format!("{failure}; rolled back to previous version"))
 }
 
 /// "进程是否还活着"探测：以写模式打开目标文件（不落任何字节，纯访问位探测）。
@@ -285,42 +359,16 @@ fn wait_until_unlocked(probes: &[PathBuf], max_secs: u64) -> bool {
     false
 }
 
-/// 超时后的强制结束：Windows 按镜像名 taskkill（/FI 排除自身 PID——接力副本与
-/// 后端同名 env-tools-api.exe），Linux 按完整路径 pkill。
-fn force_kill(cur: &Path, exe: &str) {
-    if cfg!(windows) {
-        let own_pid = std::process::id().to_string();
-        for image in [exe, "env-tools-api.exe"] {
-            let _ = Command::new("taskkill")
-                .args(["/IM", image, "/F", "/FI"])
-                .arg(format!("PID ne {own_pid}"))
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
-    } else {
-        let target = cur.join(exe);
-        let _ = Command::new("pkill")
-            .arg("-f")
-            .arg(&target)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-}
-
 /// detached 拉起（等价原脚本的 Start-Process / nohup）：stdio 全空，Windows 加
 /// DETACHED_PROCESS 标志，unix 直接 spawn（父进程退出后子进程由 init 收养）。
-fn spawn_detached(exe: &Path, workdir: &Path) -> std::io::Result<()> {
+fn spawn_detached(exe: &Path, workdir: &Path) -> std::io::Result<std::process::Child> {
     let mut cmd = Command::new(exe);
     cmd.current_dir(workdir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     detach(&mut cmd);
-    cmd.spawn().map(|_| ())
+    cmd.spawn()
 }
 
 fn detach(cmd: &mut Command) {
@@ -355,12 +403,14 @@ fn suffixed(path: &Path, suffix: &str) -> PathBuf {
 fn extract_zip(archive: &Path, dest: &Path) -> Result<(), String> {
     let file = std::fs::File::open(archive)
         .map_err(|e| format!("cannot open {}: {e}", archive.display()))?;
-    let mut zip =
-        zip::ZipArchive::new(file).map_err(|e| format!("invalid zip {}: {e}", archive.display()))?;
+    let mut zip = zip::ZipArchive::new(file)
+        .map_err(|e| format!("invalid zip {}: {e}", archive.display()))?;
     for index in 0..zip.len() {
-        let mut entry = zip.by_index(index).map_err(|e| format!("zip entry #{index}: {e}"))?;
+        let mut entry = zip
+            .by_index(index)
+            .map_err(|e| format!("zip entry #{index}: {e}"))?;
         // enclosed_name 过滤 zip-slip（绝对路径/.. 穿越）
-        let Some(name) = entry.enclosed_name() else { continue };
+        let name = entry.enclosed_name().ok_or("invalid zip path")?;
         let out = dest.join(name);
         if entry.is_dir() {
             std::fs::create_dir_all(&out)
@@ -389,9 +439,15 @@ fn extract_targz(archive: &Path, dest: &Path) -> Result<(), String> {
         .map_err(|e| format!("cannot open {}: {e}", archive.display()))?;
     let decoder = flate2::read::GzDecoder::new(file);
     let mut tar = tar::Archive::new(decoder);
-    // tar crate 的 unpack 自带 .. 穿越防护
-    tar.unpack(dest)
-        .map_err(|e| format!("cannot extract {}: {e}", archive.display()))?;
+    for entry in tar.entries().map_err(|e| e.to_string())? {
+        let mut entry = entry.map_err(|e| e.to_string())?;
+        let kind = entry.header().entry_type();
+        if (!kind.is_file() && !kind.is_dir())
+            || !entry.unpack_in(dest).map_err(|e| e.to_string())?
+        {
+            return Err("unexpected link or invalid archive path".into());
+        }
+    }
     Ok(())
 }
 
@@ -400,8 +456,7 @@ struct TempDir(PathBuf);
 
 impl TempDir {
     fn new(path: PathBuf) -> Result<Self, String> {
-        std::fs::create_dir_all(&path)
-            .map_err(|e| format!("cannot create {}: {e}", path.display()))?;
+        std::fs::create_dir(&path).map_err(|e| format!("cannot create {}: {e}", path.display()))?;
         Ok(Self(path))
     }
     fn path(&self) -> &Path {
@@ -455,7 +510,10 @@ fn remove_dir_all_retry(dir: &Path) {
             Ok(()) => return,
             Err(err) => {
                 if attempt == 4 {
-                    eprintln!("[apply-update] cannot remove {}: {err} (left in place)", dir.display());
+                    eprintln!(
+                        "[apply-update] cannot remove {}: {err} (left in place)",
+                        dir.display()
+                    );
                     return;
                 }
                 std::thread::sleep(Duration::from_secs(1));
@@ -464,23 +522,107 @@ fn remove_dir_all_retry(dir: &Path) {
     }
 }
 
-/// 清理 parent 下上一轮升级遗留的临时目录（>1 小时视为残留）。
-fn clean_stale_temp(parent: &Path) {
-    let Ok(entries) = std::fs::read_dir(parent) else { return };
-    let now = std::time::SystemTime::now();
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if !name.starts_with(".env-tools-update-") {
-            continue;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::fs;
+
+    fn fixture(tag: &str) -> TempDir {
+        TempDir::new(std::env::temp_dir().join(
+            format!("envtools-update-{}-{tag}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()),
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn failed_swap_or_launch_restores_original_and_restarts_only_that_copy() {
+        for (tag, staged_exists) in [("failed-move", false), ("failed-boot", true)] {
+            let temp = fixture(tag);
+            let cur = temp.path().join("App with spaces");
+            let staged = temp.path().join("stage");
+            let backup = temp.path().join("backup");
+            fs::create_dir(&cur).unwrap();
+            fs::write(cur.join("state"), "old").unwrap();
+            if staged_exists {
+                fs::create_dir(&staged).unwrap();
+            }
+            let restarts = Cell::new(0);
+            let err = replace_install(
+                &cur,
+                &staged,
+                &backup,
+                || Err("crashed".into()),
+                || {
+                    assert_eq!(fs::read_to_string(cur.join("state")).unwrap(), "old");
+                    restarts.set(restarts.get() + 1);
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+            assert!(err.contains("rolled back"));
+            assert_eq!(restarts.get(), 1);
+            assert!(!backup.exists());
         }
-        let stale = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .map(|t| now.duration_since(t).unwrap_or_default() > Duration::from_secs(3600))
-            .unwrap_or(false);
-        if stale {
-            let _ = std::fs::remove_dir_all(entry.path());
+    }
+
+    #[test]
+    fn unrelated_backup_is_untouched_and_success_swaps_once() {
+        let temp = fixture("success");
+        let cur = temp.path().join("cur");
+        let staged = temp.path().join("new");
+        let backup = temp.path().join("backup");
+        fs::create_dir(&cur).unwrap();
+        fs::create_dir(&staged).unwrap();
+        fs::write(staged.join("app"), "new").unwrap();
+        fs::write(&backup, "owned").unwrap();
+        assert!(replace_install(&cur, &staged, &backup, || panic!(), || panic!()).is_err());
+        assert_eq!(fs::read_to_string(backup).unwrap(), "owned");
+        replace_install(
+            &cur,
+            &staged,
+            &temp.path().join("free"),
+            || Ok(()),
+            || panic!(),
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(cur.join("app")).unwrap(), "new");
+    }
+
+    #[test]
+    fn validates_extracted_layout_and_version_before_swap() {
+        let temp = fixture("layout");
+        let dir = temp.path();
+        assert!(validate_layout(dir, "Env-Tools").is_err());
+        for f in [
+            "Env-Tools",
+            "resources/app/backend-rs/target/release/env-tools-api",
+            "resources/app/electron/main.js",
+            "resources/app/electron/preload.js",
+            "resources/app/dist/index.html",
+            "resources/app/dist/assets/app.js",
+            "resources/scripts/setup.sh",
+            "resources/scripts/setup.ps1",
+        ] {
+            let f = dir.join(f);
+            fs::create_dir_all(f.parent().unwrap()).unwrap();
+            fs::write(f, "test").unwrap();
         }
+        fs::write(dir.join("resources/VERSION"), "1.0.1\n").unwrap();
+        fs::write(
+            dir.join("resources/app/package.json"),
+            r#"{"version":"1.0.0"}"#,
+        )
+        .unwrap();
+        assert!(validate_layout(dir, "Env-Tools").is_err());
+        fs::write(
+            dir.join("resources/app/package.json"),
+            r#"{"version":"1.0.1"}"#,
+        )
+        .unwrap();
+        validate_layout(dir, "Env-Tools").unwrap();
+        fs::remove_file(dir.join("resources/app/electron/preload.js")).unwrap();
+        assert!(validate_layout(dir, "Env-Tools").is_err());
     }
 }

@@ -8,7 +8,9 @@
 // 数据链路（v0.7.0）：渲染层只走 IPC；数据全部由原生后端 env-tools-api
 // （Rust + axum，配额/分析/设置全原生）提供，python 引擎已移除。
 
-const { app, BrowserWindow, ipcMain, net, shell, screen, Notification } = require("electron");
+const { app, BrowserWindow, ipcMain: electronIpc, net, shell, screen, Notification } = require("electron");
+const smokeTest = process.argv.includes("--envtools-smoke") ? require("./packageSmoke.js") : null;
+const ipcMain = smokeTest ? smokeTest.prepare(app, electronIpc) : electronIpc;
 const { spawn, execSync, exec } = require("child_process");
 const os = require("os");
 const path = require("path");
@@ -346,7 +348,7 @@ function stopPinWatchdog() {
 
 // 单实例:再次启动时聚焦已有窗口而不是开新窗口。
 // 开发实例（未打包）跳过单实例锁：与已安装应用并存调试，互不劫持窗口
-const gotLock = !app.isPackaged || app.requestSingleInstanceLock();
+const gotLock = !!smokeTest || !app.isPackaged || app.requestSingleInstanceLock();
 if (!gotLock) {
   app.quit();
 } else {
@@ -1652,178 +1654,13 @@ ipcMain.handle("component-status", async (_event, component, environment, distro
   });
 });
 
-// --- 自研轻量升级器（v0.6.0） -------------------------------------------------
-// 检查：读取 Release 的 latest.json（版本号 + 资产名 + sha256），与当前版本比较。
-// 安装（NSIS setup 资产）：下载 → 校验 → detached 拉起 /S 静默安装 → 主进程退出，
-// 安装器自行等待/结束旧进程并在完成后拉起新版本。
-// 安装（zip / tar.gz 便携包资产）：下载 → 校验 → detached 拉起后端
-// `env-tools-api apply-update`（解压 → 等旧进程退出 → 旧目录改名 .old → 新目录
-// 就位 → 拉新 exe → 失败回滚，全部在后端内完成）→ 主进程退出。
-const UPDATE_FEED = process.env.AI_USAGE_UPDATE_FEED
-  || "https://github.com/salmoshu/Env-Tools/releases/latest/download/latest.json";
-let lastUpdateInfo = null;
+require("./updates.js").registerUpdates({ app, ipcMain, liveWindows, fetchViaNet });
 
-// v0.7.0 起仓库公开，release 资产匿名可下载：不再需要任何 GitHub token。
-// githubHeaders 保留 UA 与 Accept，便于将来扩展私有源。
-function githubHeaders(extra = {}) {
-  return {
-    "User-Agent": "env-tools-app",
-    ...extra,
-  };
-}
-
-function compareVersions(a, b) {
-  const pa = String(a).split(".").map((n) => parseInt(n, 10) || 0);
-  const pb = String(b).split(".").map((n) => parseInt(n, 10) || 0);
-  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
-    if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) > (pb[i] || 0) ? 1 : -1;
-  }
-  return 0;
-}
-
-function pickUpdateAsset(meta) {
-  const platform = process.platform === "win32" ? "win32" : "linux";
-  return (meta.files || {})[platform] || null;
-}
-
-ipcMain.handle("update-check", async () => {
-  const current = app.getVersion();
-  try {
-    let meta;
-    try {
-      const res = await fetchViaNet(UPDATE_FEED, {
-        headers: githubHeaders(),
-        timeoutMs: 20000,
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      meta = await res.json();
-    } catch (feedErr) {
-      // 兜底：latest 短链延迟时，走公开 GitHub API 定位 latest.json
-      const api = await fetchViaNet("https://api.github.com/repos/salmoshu/Env-Tools/releases/latest", {
-        headers: githubHeaders({ Accept: "application/vnd.github+json" }),
-        timeoutMs: 20000,
-      });
-      if (!api.ok) {
-        throw new Error(
-          `feed HTTP ${String(feedErr.message || feedErr).slice(0, 40)}; api HTTP ${api.status}`,
-        );
-      }
-      const release = await api.json();
-      const metaAsset = (release.assets || []).find((a) => a.name === "latest.json");
-      if (!metaAsset) throw new Error("latest release has no latest.json");
-      const res2 = await fetchViaNet(metaAsset.browser_download_url, {
-        headers: githubHeaders(),
-        timeoutMs: 30000,
-      });
-      if (!res2.ok) throw new Error(`latest.json download HTTP ${res2.status}`);
-      meta = JSON.parse(await res2.text());
-      // 记录平台资产的直链，下载时匿名走 browser_download_url
-      for (const key of Object.keys(meta.files || {})) {
-        const match = (release.assets || []).find((a) => a.name === meta.files[key].name);
-        if (match) meta.files[key].url = match.browser_download_url;
-      }
-    }
-    const available = compareVersions(meta.version, current) > 0;
-    lastUpdateInfo = available ? meta : null;
-    const asset = available ? pickUpdateAsset(meta) : null;
-    return {
-      ok: true,
-      current,
-      latest: meta.version,
-      available,
-      asset: asset ? asset.name : null,
-    };
-  } catch (err) {
-    return { ok: false, error: err.message, current };
-  }
-});
-
-function sendUpdateProgress(payload) {
-  for (const w of liveWindows()) w.webContents.send("update-progress", payload);
-}
-
-async function downloadUpdateAsset(asset, destFile) {
-  // 公开仓库：优先用 update-check 拿到的直链，否则按 tag 拼接 download URL
-  const url = asset.url
-    || `https://github.com/salmoshu/Env-Tools/releases/download/v${lastUpdateInfo.version}/${encodeURIComponent(asset.name)}`;
-  sendUpdateProgress({ phase: "download", percent: 0 });
-  const res = await fetchViaNet(url, {
-    headers: githubHeaders({ Accept: "application/octet-stream" }),
-  });
-  if (!res.ok) throw new Error(`download failed: HTTP ${res.status}`);
-  const total = Number(res.headers.get("content-length")) || 0;
-  let received = 0;
-  const chunks = [];
-  const reader = res.body.getReader();
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    chunks.push(Buffer.from(value));
-    received += value.length;
-    if (total) {
-      sendUpdateProgress({ phase: "download", percent: Math.round((received / total) * 100) });
-    }
-  }
-  const buffer = Buffer.concat(chunks);
-  if (asset.sha256) {
-    const crypto = require("node:crypto");
-    const digest = crypto.createHash("sha256").update(buffer).digest("hex");
-    if (digest !== asset.sha256.toLowerCase()) {
-      throw new Error(`sha256 mismatch (expected ${asset.sha256.slice(0, 12)}…, got ${digest.slice(0, 12)}…)`);
-    }
-  }
-  fs.writeFileSync(destFile, buffer);
-}
-
-ipcMain.handle("update-install", async () => {
-  if (!app.isPackaged) {
-    return { ok: false, error: "auto-update works only in packaged builds (dev: rebuild manually)" };
-  }
-  if (!lastUpdateInfo) return { ok: false, error: "no pending update — run check first" };
-  const asset = pickUpdateAsset(lastUpdateInfo);
-  if (!asset) return { ok: false, error: "no asset for this platform in the release" };
-  const currentDir = path.dirname(app.getPath("exe"));
-  const exeName = process.platform === "win32" ? "Env-Tools.exe" : "Env-Tools";
-  const work = path.join(app.getPath("temp"), `env-tools-update-${Date.now()}`);
-  fs.mkdirSync(work, { recursive: true });
-  try {
-    // v0.7.0 起 Windows 官方分发为 NSIS setup：下载 → 校验 → 静默安装 → 退出
-    if (asset.installer || asset.name.endsWith(".exe")) {
-      const installer = path.join(work, asset.name);
-      await downloadUpdateAsset(asset, installer);
-      sendUpdateProgress({ phase: "install", percent: 100 });
-      spawn(installer, ["/S"], {
-        detached: true, stdio: "ignore", windowsHide: true,
-      }).unref();
-      sendUpdateProgress({ phase: "restart", percent: 100 });
-      setTimeout(() => app.quit(), 1500);
-      return { ok: true };
-    }
-    // zip / tar.gz 便携包：解压与目录交换整体委托给后端 apply-update 子命令
-    //（校验布局 → 等旧进程退出/超时强杀 → cur 改名 .old → 新目录就位 → detached
-    // 拉起新 exe → 5s 验证失败回滚），主进程拉起后端后即可退出。
-    const archive = path.join(work, asset.name);
-    await downloadUpdateAsset(asset, archive);
-    const backendExe = path.join(
-      currentDir, "resources", "app", "backend-rs", "target", "release",
-      process.platform === "win32" ? "env-tools-api.exe" : "env-tools-api",
-    );
-    if (!fs.existsSync(backendExe)) {
-      return { ok: false, error: `backend binary missing, cannot apply update: ${backendExe}` };
-    }
-    spawn(backendExe, [
-      "apply-update", "--archive", archive, "--cur", currentDir, "--exe", exeName,
-    ], { detached: true, stdio: "ignore", windowsHide: true }).unref();
-    sendUpdateProgress({ phase: "install", percent: 100 });
-    sendUpdateProgress({ phase: "restart", percent: 100 });
-    setTimeout(() => app.quit(), 1500);
-    return { ok: true };
-  } catch (err) {
-    return { ok: false, error: err.message };
-  }
-});
-
-if (gotLock) {
+if (smokeTest) {
+  setTimeout(() => app.exit(1), 35000).unref();
+  app.whenReady().then(() => smokeTest.run({ app, BrowserWindow, backend: nativeBackendBinary() }))
+    .then(() => app.exit(0), error => { console.error(error); app.exit(1); });
+} else if (gotLock) {
   app.whenReady().then(async () => {
     loadConnections();
     startBackend();
