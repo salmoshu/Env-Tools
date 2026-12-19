@@ -19,6 +19,8 @@ pub(super) struct History {
 
 #[derive(Serialize, Deserialize)]
 struct FileDays {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending_rows: Vec<i64>,
     #[serde(default)]
     origin: String,
     offset: i64,
@@ -133,6 +135,12 @@ impl History {
     }
 
     /// Offset mismatches require replay. Never count the same prefix twice.
+    pub(super) fn matches_zcode(&self, key: &str, state: &FileState) -> bool {
+        self.files.get(key).is_some_and(|file| {
+            file.offset == state.offset && file.pending_rows == state.pending_rows
+        })
+    }
+
     pub(super) fn matches(&self, key: &str, offset: i64) -> bool {
         self.files
             .get(key)
@@ -168,9 +176,11 @@ impl History {
             .or_insert_with(|| FileDays {
                 source: state.source,
                 origin: state.origin.clone(),
+                pending_rows: Vec::new(),
                 offset: 0,
                 rows: Vec::new(),
             });
+        file.pending_rows.clone_from(&state.pending_rows);
         file.offset = state.offset;
         file.source = state.source;
         file.origin.clone_from(&state.origin);
@@ -581,6 +591,7 @@ mod tests {
         history.files.insert(
             "log".into(),
             FileDays {
+                pending_rows: Vec::new(),
                 offset: 1,
                 origin: "test".into(),
                 source: Source::Codex,

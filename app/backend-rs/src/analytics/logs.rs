@@ -63,8 +63,12 @@ impl Stamp {
         Ok(stamp)
     }
 
+    pub fn same_file(&self, old: Self) -> bool {
+        self.id == old.id && self.created == old.created
+    }
+
     fn appended_to(&self, old: Self) -> bool {
-        self.id == old.id && self.created == old.created && self.len > old.len
+        self.same_file(old) && self.len > old.len
     }
 }
 

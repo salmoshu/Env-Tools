@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use chrono::{DateTime, Datelike, Local, TimeZone, Timelike};
 
@@ -12,6 +12,7 @@ mod daily;
 mod origins;
 mod messages;
 mod logs;
+mod zcode;
 pub(crate) use messages::{parse_omp_line, parse_omp_session_cwd};
 use messages::{pi_header, parse_agent_message};
 use origins::{origin, session_key, Metadata};
@@ -76,6 +77,9 @@ pub struct FileState {
     stamp: Option<logs::Stamp>,
     #[serde(default)]
     boundary: Option<[u8; 16]>,
+    /// Earlier SQLite rows may still be waiting for completed_at.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending_rows: Vec<i64>,
     /// 已解析到的字节位置；-1 表示文件已消失（记录保留，避免历史缩水）。
     /// zcode 数据源（SQLite）下语义为 model_usage 的 rowid 水位
     pub offset: i64,
@@ -115,7 +119,7 @@ impl FileState {
     fn new(source: Source, quota_account: String, origin: String) -> Self {
         Self {
             source, origin, quota_account, offset: 0, records: Vec::new(),
-            native_id: String::new(), stamp: None, boundary: None,
+            native_id: String::new(), stamp: None, boundary: None, pending_rows: Vec::new(),
             cwds: HashMap::new(), pending_llm_ms: 0, codex_boundary_ms: 0,
             pending_span_secs: 0.0, live_usage: None, current_model: String::new(),
         }
@@ -750,132 +754,6 @@ fn date_string(moment: DateTime<Local>) -> String {
     moment.format("%Y-%m-%d").to_string()
 }
 
-/// 扫描 ZCode 用量库：把 db.sqlite（含 -wal/-shm）复制到临时目录后只读打开，
-/// 返回 (新 rowid 水位, session_id → 项目目录, 新增记录)。rowid 单调递增，
-/// 作为增量水位比 TEXT 主键 id 可靠。任何失败都让水位保持不变，下次重扫。
-fn scan_zcode_db(
-    db_path: &Path,
-    watermark: i64,
-) -> Result<(i64, Vec<(String, String)>, Vec<TurnRecord>), String> {
-    use rusqlite::OpenFlags;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    let temp_dir = std::env::temp_dir().join("env-tools-zcode-scan");
-    std::fs::create_dir_all(&temp_dir).map_err(|err| err.to_string())?;
-    // Live, chart, and quota workers can read the same database concurrently.
-    // Separate copies also prevent an old -wal/-shm from leaking into a new scan.
-    struct Snapshot(PathBuf);
-    impl Drop for Snapshot {
-        fn drop(&mut self) {
-            for name in ["db.sqlite", "db.sqlite-wal", "db.sqlite-shm", "db.sqlite-journal"] {
-                let _ = std::fs::remove_file(self.0.join(name));
-            }
-            let _ = std::fs::remove_dir(&self.0);
-        }
-    }
-    static NEXT_SNAPSHOT: AtomicU64 = AtomicU64::new(0);
-    let seq = NEXT_SNAPSHOT.fetch_add(1, Ordering::Relaxed);
-    let clock = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-    let work = temp_dir.join(format!("db-{}-{clock:x}-{seq:x}", std::process::id()));
-    std::fs::create_dir(&work).map_err(|err| err.to_string())?;
-    let snapshot = Snapshot(work);
-    let copy_path = snapshot.0.join("db.sqlite");
-    std::fs::copy(db_path, &copy_path).map_err(|err| err.to_string())?;
-    for extra in ["-wal", "-shm"] {
-        let from = PathBuf::from(format!("{}{}", db_path.display(), extra));
-        if from.is_file() {
-            let _ = std::fs::copy(&from, snapshot.0.join(format!("db.sqlite{extra}")));
-        }
-    }
-    let conn = rusqlite::Connection::open_with_flags(&copy_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(|err| err.to_string())?;
-
-    let mut cwds: Vec<(String, String)> = Vec::new();
-    {
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, directory FROM session WHERE directory IS NOT NULL AND directory != ''",
-            )
-            .map_err(|err| err.to_string())?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })
-            .map_err(|err| err.to_string())?;
-        for row in rows {
-            if let Ok((sid, dir)) = row {
-                cwds.push((sid, dir));
-            }
-        }
-    }
-
-    let mut records: Vec<TurnRecord> = Vec::new();
-    let mut new_watermark = watermark;
-    {
-        let mut stmt = conn
-            .prepare(
-                "SELECT rowid, session_id, model_id, completed_at, \
-                 input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens, \
-                 duration_ms, time_to_first_token_ms \
-                 FROM model_usage WHERE rowid > ?1 AND completed_at IS NOT NULL ORDER BY rowid",
-            )
-            .map_err(|err| err.to_string())?;
-        let rows = stmt
-            .query_map([watermark], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, i64>(3)?,
-                    row.get::<_, i64>(4)?,
-                    row.get::<_, i64>(5)?,
-                    row.get::<_, i64>(6)?,
-                    row.get::<_, i64>(7)?,
-                    row.get::<_, Option<i64>>(8)?,
-                    row.get::<_, Option<i64>>(9)?,
-                ))
-            })
-            .map_err(|err| err.to_string())?;
-        for row in rows {
-            let (
-                rowid,
-                sid,
-                model,
-                completed_ms,
-                input,
-                output,
-                cache_read,
-                cache_creation,
-                duration_ms,
-                ttft_ms,
-            ) = row.map_err(|err| err.to_string())?;
-            let gen_ms = duration_ms
-                .zip(ttft_ms)
-                .map(|(d, t)| (d - t).max(0))
-                .unwrap_or(0) as f64;
-            records.push(TurnRecord {
-                ts: completed_ms,
-                model,
-                input: input.max(0),
-                output: output.max(0),
-                cache_read: cache_read.max(0),
-                cache_creation: cache_creation.max(0),
-                sid,
-                quota_account: None,
-                gen_seconds: gen_ms / 1000.0,
-            });
-            if rowid > new_watermark {
-                new_watermark = rowid;
-            }
-        }
-    }
-    Ok((new_watermark, cwds, records))
-}
-
-/// 路径规范化：统一分隔符、小写盘符；Windows 直读的 WSL UNC
-/// （\\wsl.localhost\<distro>\home\u\X）映射为 WSL 内形态（/home/u/X），
-/// 盘符路径 D:\a\b 映射为 /mnt-d/a/b——同一物理目录无论从哪一侧访问，
-/// 都落在同一路径键上，跨源汇总不再产生重复项目条目。
 fn normalize_work_dir(work_dir: &str) -> String {
     let text = work_dir.trim().replace('\\', "/");
     if text.is_empty() {
@@ -1552,8 +1430,7 @@ impl AnalyticsState {
             }
         }
 
-        // --- ZCode 数据源：~/.zcode/cli/db/db.sqlite（SQLite，复制后只读） ---
-        // 增量水位 = model_usage 的 rowid；session 表提供 sid → 项目目录。
+        // ZCode uses the insertion high-water mark plus all pending row IDs.
         for home in zcode_homes {
             if live && !discover {
                 break;
@@ -1569,58 +1446,43 @@ impl AnalyticsState {
                 dirty = true;
                 FileState::new(Source::ZCode, accounts.for_home(Source::ZCode, home), origin(Source::ZCode, &db_path))
             });
-            let previous = self.files[&key].offset;
-            let replay = index_history && !self.history.matches(&key, previous);
-            let watermark = if replay { 0 } else { previous };
-            match scan_zcode_db(&db_path, watermark) {
-                Ok((new_watermark, cwds, mut records)) => {
-                    let state = self.files.get_mut(&key).unwrap();
-                    if replay {
+            let state = self.files.get_mut(&key).unwrap();
+            let Ok(stamp) = logs::Stamp::probe(&db_path, state.stamp) else {
+                self.failed_sources.insert(db_path);
+                continue;
+            };
+            let replay = state.stamp.is_some_and(|old| !stamp.same_file(old))
+                || index_history && !self.history.matches_zcode(&key, state);
+            let watermark = if replay { 0 } else { state.offset };
+            let pending = if replay { &[][..] } else { state.pending_rows.as_slice() };
+            match zcode::scan(&db_path, watermark, pending) {
+                Ok(batch) => {
+                    let replace = replay || batch.reset;
+                    if replace {
                         state.records.clear();
                         state.cwds.clear();
-                        state.offset = 0;
-                        dirty = true;
                     }
                     let from = state.records.len();
-                    let quota_account = accounts.for_home(Source::ZCode, &home);
-                    if state.quota_account != quota_account {
-                        state.quota_account = quota_account.clone();
-                        dirty = true;
-                    }
-                    if state.offset == 0 && !records.is_empty() {
-                        dirty = true;
-                    }
-                    for (sid, dir) in cwds {
-                        state.cwds.insert(sid, dir);
-                    }
-                    if !records.is_empty() {
-                        for record in &mut records {
-                            if record.quota_account.is_none() {
-                                record.quota_account = Some(quota_account.clone());
-                            }
-                        }
-                        state.records.extend(records);
-                        dirty = true;
-                    }
-                    if new_watermark > state.offset {
-                        state.offset = new_watermark;
-                    }
-                    if index_history && (replay || previous != state.offset) {
-                        self.history.update(&key, state, &self.metadata, from, replay);
+                    let changed = replace || state.offset != batch.high || state.pending_rows != batch.pending
+                        || !batch.records.is_empty();
+                    state.stamp = Some(stamp);
+                    state.offset = batch.high;
+                    state.pending_rows = batch.pending;
+                    state.cwds.extend(batch.cwds);
+                    state.records.extend(batch.records.into_iter().map(|mut row| {
+                        row.quota_account = Some(state.quota_account.clone());
+                        row
+                    }));
+                    if index_history && changed {
+                        self.history.update(&key, state, &self.metadata, from, replace);
                     }
                     let before = state.records.len();
-                    state
-                        .records
-                        .retain_mut(|record| match normalize_ts(record.ts) {
-                            Some(ts) if ts >= cutoff => {
-                                record.ts = ts;
-                                true
-                            }
-                            _ => false,
-                        });
-                    if state.records.len() != before {
-                        dirty = true;
-                    }
+                    state.records.retain_mut(|record| {
+                        let Some(ts) = normalize_ts(record.ts) else { return false };
+                        record.ts = ts;
+                        ts >= cutoff
+                    });
+                    dirty |= changed || state.records.len() != before;
                 }
                 Err(err) => {
                     eprintln!(
