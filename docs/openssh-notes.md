@@ -26,14 +26,14 @@ Bind to port 22 failed: Permission denied
 Cannot bind any address
 ```
 
-因此约定：
+两端默认分别使用 Linux 22 和 Windows 2222。Linux 显式传 `--port 22` 可恢复默认端口。
+脚本先检查端口占用，再用 `sshd -t` 校验候选配置，并用 `sshd -T` 确认生效端口唯一。
+Linux 需要 `ss` 或 `netstat` 查看监听者。若端口由 systemd 的 socket 单元接管，请先核对该单元的监听配置。
 
-- **Linux（含 WSL）组件默认端口 22**，脚本不主动改端口；
-- **Windows 组件默认端口 2222**，避开冲突；
-- 两侧的脚本在配置/启动前都会做端口占用检测：
-  - Windows：`Test-PortCanBind` 尝试真实绑定 IPv4/IPv6，失败则报错退出并提示换端口；
-  - Linux：`ss -tlnp` 查监听者，是本机 sshd 则视为幂等沿用，是其他进程
-    （另一个 WSL 发行版、Docker 等）则列出占用者并报错退出。
+运行中的 Linux 服务优先使用 reload，原来已停止的服务使用 start。发布候选配置后会核对监听者。
+如果生效失败，脚本尝试恢复备份及原运行状态。Windows 还会恢复启动类型和本次变更的防火墙规则。
+部署日志位于组件的 `log/setup.log`，回滚未完成时应按日志检查备份。
+远程维护时保留原连接，在第二个终端确认目标端口可登录后再关闭旧会话。
 
 ## 用法
 
@@ -55,11 +55,8 @@ scripts/setup.ps1 openssh -FirewallProfile Any   # 所有网络类型放行（�
 
 - 防火墙规则 `OpenSSH-Server-In-TCP` 默认只对「专用/域」网络放行；检测到公用网络
   时会给出 `Set-NetConnectionProfile ... -NetworkCategory Private` 的提示。
-- 改写 `sshd_config` 前自动创建带时间戳的备份（`sshd_config.backup-yyyyMMdd-HHmmss`）。
-- 服务失败动作设为 60 秒后重启（`sc.exe failure sshd reset= 86400 actions= restart/60000`），
-  避免零延迟重启循环；部署失败时会停止并禁用 sshd。
-- 兼容 MSI 版（`Program Files\OpenSSH`）与 Windows 可选功能版（`System32\OpenSSH`），
-  后者没有 `FixHostFilePermissions.ps1`，用 icacls 兜底修 ACL。
+- 采用唯一的 `sshd_config.backup-<id>` 保存原配置。候选配置及本次新建的私钥会设置 ACL，旧私钥保持原样。
+- 支持 MSI 版和 Windows 可选功能版。服务指向自定义二进制或带自定义启动参数时会提示人工核对。
 
 ## 维护注意
 

@@ -14,7 +14,7 @@
 ## Kimi Code
 
 - 凭证 `~/.kimi-code/credentials/kimi-code.json`，临过期用 refresh_token 走
-  `https://auth.kimi.com/api/oauth/token` 刷新（client_id 见 usage_monitor.py）。
+  `https://auth.kimi.com/api/oauth/token` 刷新（实现见 `app/backend-rs/src/quota/kimi.rs`）。
 - 额度接口 `GET https://api.kimi.com/coding/v1/usages`（Bearer）。部分本地代理会 TLS EOF，
   默认直连，`KIMI_USE_PROXY=1` 才走代理。
 - 月度总量（官网订阅页「总使用量」）：CLI token 无权访问，需网页登录态，
@@ -136,5 +136,7 @@
 ## Env-Tools 项目结构约定
 
 - `scripts/setup.sh` / `scripts/setup.ps1` 负责部署，`scripts/tools.sh` / `scripts/tools.ps1` 负责已部署应用的日常操作。
-- AI CLI 安装脚本及额度监控实现统一放在 `linux/ai-tools/`；额度入口为
-  `./tools.sh ai-tools --usage`（Windows 为 `tools.ps1 ai-tools --usage`，monitor 跨平台）。
+- 两端 AI CLI 安装入口位于 `windows/ai-tools/` 和 `linux/ai-tools/`。用量和凭证管理见[桌面端说明](usage-monitor.md)。
+- Node.js 部署及依赖引导均会实际运行版本命令。本项目的组件部署下限为 Node.js 18、npm 8。开发工具链另见[桌面应用文档](../app/README.md)。
+- 便携包解压前核对官方摘要，在临时位置验证可执行文件。替换原运行时后，日志会标明保留的旧目录，便于找回全局 npm 包。
+- Linux 默认将 Codex 包装器写入 `~/.local/bin`。如果 npm 的全局前缀是 `~/.local`，或入口已被其他程序占用，会尝试使用 `~/.local/share/env-tools/codex/bin`。两个位置均不可用时保留原文件并报错。安装后新开终端检查 `command -v codex`。

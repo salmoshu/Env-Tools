@@ -1,9 +1,9 @@
 # Env-Tools
 
-一套 Windows / Linux 双平台的环境一键部署与日常运维脚本集。`scripts/` 下四个入口
-脚本负责部署，`tools.sh` 负责已部署应用的日常操作，维护经验文档集中在 `docs/`。
-v0.3.0 起提供统一的桌面应用（`app/`，Electron + React + Rust 本地后端）：
-用量分析、套餐配额监控与组件管理全部通过 GUI 完成。
+Env-Tools 提供 Windows 和 Linux 部署脚本，以及基于 Electron、React 和 Rust 的桌面应用。
+桌面端可查看会话与套餐用量、管理开发工具、检查磁盘占用和清理计划。
+
+下载安装或从源码启动前，参阅[桌面使用与构建指南](app/README.md)。[0.8.10 候选版说明](docs/releases/v0.8.10.md)列出了本轮行为变化和迁移注意事项。
 
 ## 目录结构
 
@@ -13,7 +13,7 @@ scripts/             部署与运维入口
   setup.sh             Linux / Git Bash 总入口（Git Bash 下自动转交 setup.ps1）
   tools.sh             已部署应用的统一操作入口（Linux；Git Bash 下自动转交 tools.ps1）
   tools.ps1            已部署应用的统一操作入口（Windows，功能与 tools.sh 一致）
-windows/             Windows 侧组件（kdesk / nodejs / ai-tools / openssh）
+windows/             Windows 侧组件（kdesk / nodejs / ai-tools / zcode / openssh）
 linux/               Linux 侧组件（nodejs / ai-tools / openssh）
 app/                 桌面应用（Electron + React + Rust 本地 API 后端）
 docs/                部署与维护文档（见下方索引）
@@ -24,7 +24,8 @@ docs/                部署与维护文档（见下方索引）
 Windows（PowerShell，自动弹 UAC 提权）：
 
 ```powershell
-scripts\setup.ps1                  # 部署全部组件
+scripts\setup.ps1                  # 交互选择，7 为 ZCode，8 为 OpenSSH
+scripts\setup.ps1 all              # 部署全部组件
 scripts\setup.ps1 nodejs           # 只部署某个组件
 scripts\setup.ps1 kdesk nodejs     # 部署多个组件
 scripts\setup.ps1 codex            # 独立安装/更新 Codex Agent
@@ -50,13 +51,14 @@ Linux（bash）：
 | 组件 | Windows | Linux | 说明 |
 | --- | --- | --- | --- |
 | `kdesk` | ✓ | — | 元气桌面免安装便携部署 + 快照对抗自动升级，详见 [docs/kdesk-notes.md](docs/kdesk-notes.md) |
-| `nodejs` | ✓ | ✓ | Node.js 环境部署 |
+| `nodejs` | ✓ | ✓ | 检查 Node.js ≥ 18 和 npm ≥ 8，缺少时部署 |
+| `zcode` | ✓ | — | ZCode 桌面版安装与更新，校验安装器退出码和实际版本 |
 | `kimi` | ✓ | ✓ | Agent：Kimi Code 安装与更新，支持多账号 profile |
 | `codex` | ✓ | ✓ | Agent：OpenAI Codex 安装与更新，含多账号受管启动器 |
 | `entire` | ✓ | ✓ | 开发工具：Entire CLI 独立安装与更新 |
 | `openssh` | ✓ | ✓ | OpenSSH Server 安装与配置，详见 [docs/openssh-notes.md](docs/openssh-notes.md) |
 
-组件管理按 **Agent**（Kimi Code、Codex）、**开发工具**（Entire CLI、Node.js）、
+组件管理按 **Agent**（Kimi Code、Codex、ZCode）、**开发工具**（Entire CLI、Node.js）、
 **系统工具**（KDesk、OpenSSH Server）分类，支持筛选。CLI 的共用安装引擎仍在
 `windows/ai-tools/` 和 `linux/ai-tools/`；旧的 `setup ai-tools --kimi/--codex/--entire`
 调用方式继续兼容，维护经验见 [docs/ai-tools-notes.md](docs/ai-tools-notes.md)。
@@ -70,7 +72,10 @@ Linux 用 `./scripts/tools.sh`，Windows 用 `scripts\tools.ps1`，参数完全�
 ./scripts/tools.sh                    # 查看完整用法
 ```
 
-余量监控（用量分析、套餐配额、API Key 配置）自 v0.3.0 起由桌面应用 GUI 完成，
+Windows 的组件页可切换 Windows 和 WSL。Linux 的组件页直接管理本机。
+安装前请确认目标，组件页只操作该目标。查看 SSH 远程用量时，账号和重置操作只读。
+
+用量分析、套餐配额、账号和 API Key 通过桌面端管理，
 凭证配置说明见 [docs/usage-monitor.md](docs/usage-monitor.md)。
 
 ## 文档索引
@@ -80,6 +85,12 @@ Linux 用 `./scripts/tools.sh`，Windows 用 `scripts\tools.ps1`，参数完全�
 - [docs/kdesk-notes.md](docs/kdesk-notes.md) — kdesk 一键部署的结构与排障笔记
 - [docs/kdesk-research-notes.md](docs/kdesk-research-notes.md) — kdesk 免安装部署的研究结论与运维速查
 - [docs/openssh-notes.md](docs/openssh-notes.md) — OpenSSH 双平台部署与端口约定
+
+## 验证代码
+
+Windows 使用 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/check-windows.ps1`。
+Linux 使用 `bash scripts/check-linux.sh`。两者都在临时目录模拟部署失败场景。
+桌面与后端的检查命令见[开发指南](app/README.md#开发)。
 
 ## 维护注意
 
