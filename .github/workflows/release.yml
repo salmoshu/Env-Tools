@@ -28,6 +28,8 @@ jobs:
       - name: Build linux agent binary
         working-directory: app/backend-rs
         run: cargo build --release --locked
+      - name: Verify session accounting, restart recovery and weekly quota archives in isolation
+        run: node app/scripts/smoke-analytics.mjs
       - uses: actions/upload-artifact@v4
         with:
           name: agent-linux
@@ -92,10 +94,19 @@ jobs:
 
       - name: Check packaged resources and start the offline desktop (Linux)
         if: matrix.platform == 'linux'
-        run: xvfb-run -a node app/scripts/verify-release.mjs --platform linux --package app/release/Env-Tools-linux-x64 --smoke
+        run: |
+          expanded="$(mktemp -d "$RUNNER_TEMP/expanded.XXXXXX")"
+          tar -xzf "app/release/env-tools-desktop-v$(cat VERSION)-linux-x64.tar.gz" -C "$expanded"
+          diff -qr app/release/Env-Tools-linux-x64 "$expanded/Env-Tools-linux-x64"
+          xvfb-run -a node app/scripts/verify-release.mjs --platform linux --package "$expanded/Env-Tools-linux-x64" --smoke
       - name: Check packaged resources and start the offline desktop (Windows)
         if: matrix.platform == 'win32'
         run: node app/scripts/verify-release.mjs --platform win32 --package app/release/Env-Tools-win32-x64 --smoke
+
+      - name: Test offline Windows ZIP deployment and real startup failure recovery in isolation
+        if: matrix.platform == 'win32'
+        shell: powershell
+        run: ./app/scripts/smoke-install.ps1
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4

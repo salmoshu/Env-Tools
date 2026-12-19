@@ -62,7 +62,7 @@ pnpm dev
 ```
 
 `smoke` 在独立的 Chromium 配置中加载生产渲染包并模拟 IPC。可以通过 `CHROME_PATH` 指定浏览器。
-测试检查工具页平台、仪表盘空闲请求、磁盘页采样、卸载预览和启动项选择。Rust 部分集成测试使用临时文件和系统回收站，建议在隔离用户或 CI 运行。标记为 `ignore` 的实机测试需单独选择。
+测试检查重置确认、本机与 SSH 账号切换、工具页平台、仪表盘空闲请求、磁盘页采样、卸载预览和启动项选择。Rust 部分集成测试使用临时文件和系统回收站，建议在隔离用户或 CI 运行。标记为 `ignore` 的实机测试需单独选择。
 
 `pnpm dev` 使用 Vite 热更新。修改 `electron/` 后重启开发进程。`pnpm start` 加载已有 `dist/`。
 开发实例默认使用端口 8748，安装版默认 8747。修改界面后重新生成并提交 `dist/`，Windows 启动器会同步整套静态资源。
@@ -72,17 +72,23 @@ pnpm dev
 先构建当前平台的后端和渲染包。Windows 需要 NSIS，带 WSL 自举能力的发布包还需要 Linux 构建的 `env-tools-api`。
 
 ```bash
-# Linux，使用有显示服务的环境或在验证命令前加 xvfb-run -a
+# Linux，先用隔离的合成日志检查后端，再在有显示服务的环境运行桌面检查
+node scripts/smoke-analytics.mjs backend-rs/target/release/env-tools-api
 node scripts/package.mjs --platform linux --out release
 node scripts/verify-release.mjs --platform linux --package release/Env-Tools-linux-x64 --smoke
 
 # Windows，替换 Linux 二进制文件路径
 node scripts/package.mjs --platform win32 --out release --linux-agent /path/to/linux/env-tools-api
 node scripts/verify-release.mjs --platform win32 --package release/Env-Tools-win32-x64 --smoke
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/smoke-install.ps1
 ```
 
 `--smoke` 运行包内后端的 `--version`，再用 `--envtools-smoke` 启动隐藏窗口。
 窗口使用临时配置和模拟 IPC，读取真实 preload 与前端资源，不采集用户账号或扫描磁盘。
+
+Linux 若无图形会话，可在桌面检查前加 `xvfb-run -a`。后端测试使用临时 HOME 和本地端口，
+只请求隔离数据的分析与历史接口。Windows 的 `smoke-install.ps1` 会将刚打包的 ZIP 解压到临时目录，
+模拟文件部署、启动失败回滚和卸载。它不会执行 NSIS 安装器、注册快捷方式或写入卸载注册表。
 
 Windows 的新安装默认使用 `%LOCALAPPDATA%\Programs\Env-Tools`。从旧默认位置升级时，磁盘历史保留在
 `%LOCALAPPDATA%\Env-Tools`。用户自己添加的文件和被修改的程序文件在卸载时会保留。
