@@ -37,6 +37,8 @@ function currentRoute() {
 
 export default function App() {
   const [route, setRoute] = useState(currentRoute);
+  const [toolsOpened, setToolsOpened] = useState(false);
+  useEffect(() => { if (route === "tools") setToolsOpened(true); }, [route]);
   const [diskOpened, setDiskOpened] = useState(false);
   useEffect(() => { if (route === "disk") setDiskOpened(true); }, [route]);
   const [lastPayload, setLastPayload] = useState(null);
@@ -214,7 +216,7 @@ export default function App() {
           {/* 两页常驻、只切显示：此前每次切页都卸载重建 Dashboard，
               实测切回时有 85–97ms 长任务和帧尖峰（切页卡顿主因） */}
           <div className="page-scroll" style={{ display: route === "tools" ? undefined : "none" }}>
-            <Tools lastPayload={lastPayload} />
+            {(toolsOpened || route === "tools") && <Tools lastPayload={lastPayload} />}
           </div>
           <div className="dashboard-pane" style={{ display: route === "dashboard" ? undefined : "none" }}>
             <Dashboard

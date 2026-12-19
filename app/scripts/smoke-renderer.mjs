@@ -18,7 +18,7 @@ const browser = [
 ].find(file => file && existsSync(file));
 assert.ok(browser, "Set CHROME_PATH to a Chromium executable");
 
-function fixture() {
+function fixture(linux) {
   const events = [], calls = [], errors = [];
   const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
   const count = name => calls.filter(c => c === name).length;
@@ -36,10 +36,11 @@ function fixture() {
     return final;
   };
   const api = {
+    platform: linux ? "linux" : "win32",
     isMaximized: async () => false,
     listTargets: async () => ({ targets: [{ id: "aggregate", label: "Local", kind: "aggregate" }] }),
     getSettings: async () => ({ ok: true }),
-    componentDetect: async () => ({ ok: true, components: {} }),
+    componentDetect: async env => { calls.push(env); return { ok: true, components: { node: "22.16.0", npm: "10.9.1" } }; },
     diskEvents: async i => {
       calls.push("events");
       return { events: events.slice(i), next: events.length };
@@ -77,6 +78,11 @@ function fixture() {
       result.dashboardRequests = calls.length;
       check(!document.querySelector(".disk-shell") && !calls.length, "Disk loaded before opening its page");
       check(!performance.getEntriesByType("resource").some(x => x.name.includes("/DiskPage")), "Eager disk bundle");
+      find(".main-tab", 1).click();
+      await wait(() => find(".tool-card[data-component=nodejs] .tool-btn:not(:disabled)"), "Component actions unavailable");
+      result.tools = linux ? "linux" : "windows";
+      check(count(result.tools) === 1 && document.querySelectorAll(".tools-tab[role=tab]").length === (linux ? 1 : 2), "Wrong component platform");
+      check(Boolean(find(".tool-card[data-component=zcode]")) === !linux, "Wrong platform-specific component");
       find(".main-tab", 2).click();
       await wait(() => count("overview_load"), "Overview did not mount");
       await delay(4200);
@@ -119,7 +125,7 @@ const mime = { css: "text/css", js: "text/javascript", woff2: "font/woff2" };
 const server = createServer(async (req, res) => {
   try {
     if (req.url === "/") return res.writeHead(200, { "content-type": "text/html" }).end(html);
-    if (req.url === "/fixture.js") return res.writeHead(200, { "content-type": mime.js }).end("("+fixture.toString()+")()");
+    if (req.url === "/fixture.js") return res.writeHead(200, { "content-type": mime.js }).end("("+fixture.toString()+")(" + (process.argv[3] === "linux") + ")");
     if (!/^\/assets\/[\w.-]+\.(css|js|woff2)$/.test(req.url)) throw Error("unavailable");
     const body = await readFile(join(dist, req.url));
     res.writeHead(200, { "content-type": mime[req.url.split(".").pop()] }).end(body);

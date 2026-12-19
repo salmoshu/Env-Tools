@@ -14,6 +14,7 @@ const os = require("os");
 const path = require("path");
 const fs = require("fs");
 const { installTarget, installScope, installConflict } = require("./installTarget.js");
+const { semver, targetError, supportedComponent, detectLinux, wslScriptSpec, distroNames } = require("./componentTools.js");
 const { openInstalledApps } = require("./installedApps.js");
 
 const { localAction } = require("./targets.js");
@@ -1185,18 +1186,12 @@ async function resolveWslDistro() {
   } catch { return ""; }
 }
 
-async function localWslScriptSpec(scriptWinPath, scriptArgs, distro) {
-  // distro：Tools 页显式指定的管理目标发行版；缺省回落数据源发行版
-  const target = (typeof distro === "string" && distro.trim()) ? distro.trim() : await resolveWslDistro();
-  if (!target) return null;
-  const escaped = scriptWinPath.replace(/'/g, "'\''");
-  const conv = await wslCommand(target, ["wslpath -a -u '" + escaped + "'"], { timeoutMs: 15000 });
-  const wslPath = String((conv && conv.stdout) || "").trim().split("\n")[0].replace("\0", "");
-  if (!wslPath || wslPath.includes(" ")) return null;
-  return {
-    command: "wsl.exe",
-    args: ["-d", target, "--exec", "bash", "-ic", 'exec bash "$1" "${@:2}"', "env-tools-install", wslPath, ...scriptArgs],
-  };
+async function componentTarget(environment, distro) {
+  const name = environment === "wsl"
+    ? (typeof distro === "string" && distro.trim()) || await resolveWslDistro()
+    : "";
+  const error = targetError(process.platform, environment, name, WSL_BACKEND ? WSL_DISTRO : "");
+  return { name, error };
 }
 
 // kdesk 厂商负载（数百 MB 安装包/快照/壁纸缓存）不随应用分发（package.mjs
@@ -1311,7 +1306,7 @@ function sendInstall(payload) {
 // start/end 事件广播给所有窗口：升级由看板发起时，组件管理页也能同步
 // 显示"进行中"；日志行始终带 runKey，并发时前端按组件分流。
 function startInstall(baseKey, spec, meta = {}) {
-  const target = installTarget(spec, process.platform, process.env.WSL_DISTRO_NAME || "");
+  const target = installTarget(spec, process.platform);
   const runKey = `${installScope(target)}:${baseKey}`;
   const components = meta.components || [];
   const targetLabel = target.environment === "wsl" && target.distro ? `WSL · ${target.distro}`
@@ -1413,18 +1408,11 @@ function listWslDistroNames() {
     if (process.platform !== "win32") return resolve([]);
     const child = spawn("wsl.exe", ["--list", "--quiet"],
       { stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
-    let out = "";
-    let settled = false;
-    const finish = () => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve(out.replace(/\0/g, "").split("\n").map((line) => line.trim()).filter(Boolean));
-    };
-    const timer = setTimeout(finish, 8000);
-    child.stdout.on("data", (d) => (out += String(d)));
-    child.on("error", finish);
-    child.on("close", finish);
+    const chunks = [];
+    const timer = setTimeout(() => { child.kill(); resolve([]); }, 8000);
+    child.stdout.on("data", d => chunks.push(d));
+    child.on("error", () => { clearTimeout(timer); resolve([]); });
+    child.on("close", code => { clearTimeout(timer); resolve(code === 0 ? distroNames(Buffer.concat(chunks)) : []); });
   });
 }
 
@@ -1454,12 +1442,12 @@ handleLocal("upgrade-agents", async (_event, providers, environment, windowsSetu
       const installed = await Promise.all(components.map((c) => wslAgentInstalled(distro, c)));
       const wanted = components.filter((_, index) => installed[index]);
       if (!wanted.length) continue;
-      const distroSpec = await localWslScriptSpec(
+      const distroSpec = await wslScriptSpec(
         path.join(REPO_ROOT, "linux", "ai-tools", "setup_ai_tools.sh"),
         wanted.map((c) => COMPONENT_FLAGS[c]),
         distro,
       );
-      if (!distroSpec) continue;
+      if (distroSpec.error) { jobs.push({ ok: false, error: distroSpec.error }); continue; }
       const distroTargets = targets.filter((t) => wanted.includes(UPGRADE_COMPONENTS[t]));
       jobs.push(startInstall(`upgrade:${distroTargets.join(",")}`, distroSpec, {
         label: distroTargets.join(", "),
@@ -1475,14 +1463,18 @@ handleLocal("upgrade-agents", async (_event, providers, environment, windowsSetu
   return { ok: false, error: failed.map((result) => (result && result.error) || "upgrade failed").join("; ") };
 });
 ipcMain.handle("run-component", async (_event, component, environment, windowsSetupScript, distro) => {
+  const target = await componentTarget(environment, distro);
+  if (target.error || !supportedComponent(component, environment)) {
+    return { ok: false, error: target.error || "unsupported component" };
+  }
   // 独立 CLI 组件共用安装引擎；每次只传对应组件的开关，与看板升级同一条链路。
   const kind = component === "kimi" || component === "codex" || component === "entire" ? "ai-tools" : String(component);
   let spec;
   if (environment === "wsl" && !WSL_BACKEND && process.platform === "win32") {
     // 本地 Windows 模式的 WSL Tab：目标 = 显式指定的管理目标，缺省为设置的数据源发行版
     const scriptArgs = [component];
-    spec = await localWslScriptSpec(path.join(REPO_ROOT, "scripts", "setup.sh"), scriptArgs, distro);
-    if (!spec) return { ok: false, error: "no WSL distro configured — set the data-source distro in Settings" };
+    spec = await wslScriptSpec(path.join(REPO_ROOT, "scripts", "setup.sh"), scriptArgs, target.name);
+    if (spec.error) return { ok: false, error: spec.error };
   } else {
     spec = installSpec(kind, component, environment, windowsSetupScript);
   }
@@ -1499,12 +1491,9 @@ ipcMain.handle("run-component", async (_event, component, environment, windowsSe
 // 发行版）内交互式 bash 探测（NVM/PATH 生效）。kdesk 仅 Windows：以
 // setup_elevated 注册的 KdeskAutoDeploy 计划任务为准。
 ipcMain.handle("component-detect", async (_event, environment, distro) => {
-  const semver = (text) => {
-    const m = String(text || "").match(/[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?/);
-    return m ? m[0] : null;
-  };
-  if (environment !== "wsl") {
-    if (process.platform !== "win32") return { ok: false, error: "not supported" };
+  const target = await componentTarget(environment, distro);
+  if (target.error) return { ok: false, error: target.error };
+  if (environment === "windows") {
     const winProbe = (command) => new Promise((resolve) => {
       exec(`cmd.exe /C ${command} --version 2>nul`, { timeout: 15000, windowsHide: true },
         (err, stdout) => resolve(semver(stdout)));
@@ -1526,27 +1515,15 @@ ipcMain.handle("component-detect", async (_event, environment, distro) => {
         { timeout: 20000, windowsHide: true },
         (err, stdout) => resolve(err ? null : semver(stdout)));
     });
-    const [kimi, codex, entire, node, openssh, kdesk, zcode] = await Promise.all([
-      winProbe("kimi"), winProbe("codex"), winProbe("entire"), winProbe("node"),
+    const [kimi, codex, entire, node, npm, openssh, kdesk, zcode] = await Promise.all([
+      winProbe("kimi"), winProbe("codex"), winProbe("entire"), winProbe("node"), winProbe("npm"),
       winHas("where sshd"),
       winHas("schtasks /query /tn KdeskAutoDeploy"),
       winZcodeVersion(),
     ]);
-    return { ok: true, components: { kimi, codex, entire, node, openssh, kdesk, zcode } };
+    return { ok: true, components: { kimi, codex, entire, node, npm, openssh, kdesk, zcode } };
   }
-  const target = (typeof distro === "string" && distro.trim())
-    ? distro.trim()
-    : await resolveWslDistro();
-  if (!target) return { ok: false, error: "no WSL distro configured" };
-  const probe = (command) => wslCommand(target,
-    [command + " --version 2>/dev/null || true"], { timeoutMs: 20000, interactive: true })
-    .then((r) => (r && !r.error ? semver(String(r.stdout || "") + String(r.stderr || "")) : null));
-  const hasSshd = wslCommand(target, ["command -v sshd >/dev/null 2>&1 && echo yes || true"], { timeoutMs: 15000 })
-    .then((r) => /yes/.test(String((r && r.stdout) || "")));
-  const [kimi, codex, entire, node, openssh] = await Promise.all([
-    probe("kimi"), probe("codex"), probe("entire"), probe("node"), hasSshd,
-  ]);
-  return { ok: true, components: { kimi, codex, entire, node, openssh, kdesk: false, zcode: null } };
+  return detectLinux(target.name);
 });
 
 // WSL 发行版清单（Tools 页 WSL Tab）：名称 + 系统版本（/etc/os-release 的
@@ -1595,19 +1572,7 @@ function wslHasBash(distro) {
 
 ipcMain.handle("wsl-distros", async () => {
   if (process.platform !== "win32") return { ok: false, error: "not supported" };
-  const raw = await new Promise((resolve) => {
-    const child = spawn("wsl.exe", ["--list", "--quiet"], { stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
-    let out = "";
-    child.stdout.on("data", (d) => (out += String(d)));
-    child.on("error", () => resolve(""));
-    child.on("close", () => resolve(out));
-    setTimeout(() => resolve(out), 8000);
-  });
-  const names = raw
-    .replace(/\0/g, "")
-    .split("\n")
-    .map((line) => line.trim())
-    .filter(Boolean);
+  const names = await listWslDistroNames();
   const current = await resolveWslDistro();
   const distros = await Promise.all(names.map(async (name) => {
     const [text, hasBash] = await Promise.all([wslOsRelease(name), wslHasBash(name)]);
@@ -1619,7 +1584,7 @@ ipcMain.handle("wsl-distros", async () => {
       name,
       version: version.trim(),
       current: Boolean(current) && name === current,
-      manageable: hasBash,
+      manageable: hasBash && (!WSL_BACKEND || name === WSL_DISTRO),
     };
   }));
   return { ok: true, distros };
@@ -1644,19 +1609,21 @@ ipcMain.handle("install-cancel", (_event, key) => {
 });
 ipcMain.handle("component-status", async (_event, component, environment, distro) => {
   // 目前只有 openssh 有 status 子命令；其余组件的“状态”由安装结果体现
+  const target = await componentTarget(environment, distro);
+  if (target.error) return { ok: false, error: target.error };
   if (component !== "openssh") return { ok: false, error: "no status command" };
   const timeoutMs = 30 * 1000;
   // 本地 Windows 模式的 WSL Tab：tools.sh 在目标发行版（显式 distro 优先）内执行
   let wslLocalSpec = null;
   if (environment === "wsl" && !WSL_BACKEND && process.platform === "win32") {
-    wslLocalSpec = await localWslScriptSpec(path.join(REPO_ROOT, "scripts", "tools.sh"), ["openssh", "--status"], distro);
-    if (!wslLocalSpec) return { ok: false, error: "no WSL distro configured" };
+    wslLocalSpec = await wslScriptSpec(path.join(REPO_ROOT, "scripts", "tools.sh"), ["openssh", "--status"], target.name);
+    if (wslLocalSpec.error) return { ok: false, error: wslLocalSpec.error };
   }
   return new Promise((resolve) => {
     let spec;
     if (wslLocalSpec) {
       spec = wslLocalSpec;
-    } else if (environment === "windows" && WSL_BACKEND) {
+    } else if (environment === "windows") {
       spec = { command: "powershell.exe", args: ["-NoProfile", "-Command",
         "Get-Service sshd | Select-Object -Property Status,StartType | Format-List"] };
     } else if (WSL_BACKEND) {

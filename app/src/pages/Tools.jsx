@@ -1,5 +1,5 @@
 // Tools 页：独立组件按 Agent、开发工具、系统工具分类管理。
-// 安装与升级入口。v0.7.11 起按平台 Tab（Windows / WSL）分区管理，不再混排；
+// Windows 上按 Windows / WSL 分区，Linux 直接管理本机。
 // WSL Tab 顶部为发行版条：展示系统版本（os-release），点击可切换组件管理
 // 目标（与设置页的数据源发行版解耦；无 bash 的发行版不可选）。
 // Remote targets 收进 "+" 按钮展开。动作统一跑仓库根的 setup 脚本（WSL 内
@@ -124,7 +124,9 @@ const DETECT_CACHE_MS = 60 * 1000;
 
 export default function Tools({ lastPayload }) {
   useLang();
+  const linux = window.api.platform === "linux";
   const [platformTab, setPlatformTab] = useState(() => {
+    if (linux) return "linux";
     try {
       const stored = localStorage.getItem(TAB_KEY);
       if (stored === "windows" || stored === "wsl") return stored;
@@ -156,6 +158,7 @@ export default function Tools({ lastPayload }) {
   const [wslDistros, setWslDistros] = useState(null);
   // 组件管理目标（仅影响 Tools 页动作，持久化在 localStorage）
   const [wslTarget, setWslTarget] = useState(() => {
+    if (linux) return "";
     try { return localStorage.getItem(WSL_TARGET_KEY) || ""; } catch { return ""; }
   });
   const [sshList, setSshList] = useState([]);
@@ -167,10 +170,11 @@ export default function Tools({ lastPayload }) {
   const statusRequest = useRef(0);
 
   const data = (lastPayload && lastPayload.data) || {};
-  const environment = data.environment || "wsl";
+  const environment = linux ? "Linux" : data.environment || "windows";
   const versions = data.versions || {};
   const windowsSetupScript = data.windows_setup_script || "";
   const busy = busyComponents(install, platformTab, wslTarget);
+  const canManage = platformTab !== "wsl" || Boolean(wslDistros?.some(d => d.manageable && d.name === wslTarget));
 
   useEffect(() => {
     (async () => {
@@ -256,10 +260,13 @@ export default function Tools({ lastPayload }) {
 
   useEffect(() => {
     // 切换平台 Tab 或管理目标发行版时刷新 openssh 状态与组件探测。
-    // WSL Tab 目标未定时等清单到达再探（否则先探数据源发行版、清单到达
-    // 再探一次目标，双份 wsl 冷启动）；清单拉取失败时 wslDistros 为空数组，
-    // 以空目标探测，主进程回落数据源发行版。
-    if (platformTab === "wsl" && !wslTarget && wslDistros === null) return;
+    // 未确定可管理的目标前不执行探测，避免回退到另一发行版。
+    if (!canManage) {
+      setDetected(null);
+      setDetectError(Boolean(wslDistros && !wslDistros.some(d => d.manageable)));
+      setStatuses({});
+      return;
+    }
     refreshSshStatus();
     detectComponents();
     return () => { detectRequest.current++; statusRequest.current++; };
@@ -279,7 +286,7 @@ export default function Tools({ lastPayload }) {
 
   useEffect(() => {
     // 安装/升级结束后重探测，按钮文案随之从“安装”切到“更新”
-    if (install.result) detectComponents();
+    if (install.result && canManage) detectComponents();
   }, [install.result]);
 
   useEffect(() => {
@@ -302,7 +309,7 @@ export default function Tools({ lastPayload }) {
   }, [platformTab, wslDistros]);
 
   const run = async (actionKey, label) => {
-    if (busy.has(actionKey)) return;
+    if (!canManage || busy.has(actionKey)) return;
     if (actionKey.endsWith(":status")) {
       await refreshSshStatus();
       return;
@@ -352,6 +359,7 @@ export default function Tools({ lastPayload }) {
       </header>
 
       <div className="tools-tabs" role="tablist">
+        {linux ? <button type="button" role="tab" aria-selected="true" className="tools-tab active">Linux</button> : <>
         <button
           type="button"
           role="tab"
@@ -370,6 +378,7 @@ export default function Tools({ lastPayload }) {
         >
           WSL
         </button>
+        </>}
         <span className="tools-tabs-spacer" />
         <button
           type="button"
@@ -502,7 +511,7 @@ export default function Tools({ lastPayload }) {
       {detectError && (
         <div className="tools-detect-error" role="status">
           <span>{t("tools.detectFailed")}</span>
-          <button type="button" className="tool-btn ghost" onClick={detectComponents}>{t("tools.retryDetect")}</button>
+          <button type="button" className="tool-btn ghost" onClick={() => { if (canManage) detectComponents(); else { distroCache = { value: null, at: 0 }; setWslDistros(null); } }}>{t("tools.retryDetect")}</button>
         </div>
       )}
 
@@ -526,7 +535,7 @@ export default function Tools({ lastPayload }) {
                   component={component}
                   versions={versions}
                   detected={detected}
-                  disabled={busy.has(component.key)}
+                  disabled={!canManage || busy.has(component.key)}
                   onUpgrade={(key, label) => run(key, label)}
                 />
                 {component.key === "openssh" && statuses.openssh && statuses.openssh.output ? (
@@ -554,7 +563,7 @@ export default function Tools({ lastPayload }) {
                         type="button"
                         key={action.key}
                         className={`tool-btn${action.ghost ? " ghost" : ""}`}
-                        disabled={busy.has(action.key) || detected === null}
+                        disabled={!canManage || busy.has(action.key) || detected === null}
                         onClick={() => run(action.key, label)}
                       >
                         {busy.has(action.key) ? t("tools.running") : detected === null ? t("tools.checking") : t(installed ? "tools.update" : "tools.install")}

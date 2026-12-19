@@ -10,6 +10,7 @@ function subscribe(channel, callback) {
 }
 
 contextBridge.exposeInMainWorld("api", {
+  platform: process.platform,
   // 数据与刷新
   onUsageUpdate: (callback) => {
     const off = subscribe("usage-update", callback);

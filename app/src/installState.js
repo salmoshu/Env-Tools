@@ -140,7 +140,8 @@ export function busyComponents(install, environment, distro = "") {
 
 export function upgradingTargets(install, data = {}) {
   data = data || {};
-  const environment = ["windows", "wsl"].includes(data.environment)
+  const environment = globalThis.window?.api?.platform === "linux" ? "linux"
+    : ["windows", "wsl", "linux"].includes(data.environment)
     ? data.environment : data.native_environment || "windows";
   const busy = busyComponents(install, environment, data.wsl_distro || "");
   return Object.keys(UPGRADE_COMPONENTS).filter((provider) => busy.has(UPGRADE_COMPONENTS[provider]));
