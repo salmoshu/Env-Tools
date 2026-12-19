@@ -1500,3 +1500,82 @@ fn kimi_indexes_cannot_overwrite_the_same_session_in_another_account() {
     assert!(rows.iter().all(|r| r["total"] == 6));
     assert_ne!(rows[0]["project"], rows[1]["project"]);
 }
+
+#[test]
+fn pi_uses_only_per_request_account_evidence_and_keeps_unassigned_activity() {
+    use std::io::Write;
+    let dir = tempfile_dir();
+    let root = dir.join(".pi/agent/sessions");
+    let log = root.join("repo/turns.jsonl");
+    let now = chrono::Local::now().timestamp();
+    let request = |provider: &str, role: &str, id: Option<&str>, count: u32, stop: &str| {
+        serde_json::json!({
+            "type":"message","timestamp":(now-5)*1000,
+            "message":{"role":role,"provider":provider,"accountId":id,"stopReason":stop,
+                       "model":"example","usage":{"input":count,"output":0}}
+        })
+    };
+    let mut conflict = request("openai-codex", "assistant", Some("work"), 11, "stop");
+    conflict["account_id"] = serde_json::json!("personal");
+    write_file(&log, &[
+        r#"{"type":"session","id":"pi-native","cwd":"/tmp/repo"}"#.into(),
+        request("openai-codex", "assistant", Some("work"), 10, "toolUse").to_string(),
+        request("openai-codex", "assistant", None, 20, "stop").to_string(),
+        request("openai-codex", "assistant", Some("personal"), 40, "pending").to_string(),
+        request("openai-codex", "assistant", Some("personal"), 0, "error").to_string(),
+        request("kimi-code", "toolResult", Some("work"), 5, "stop").to_string(),
+        request("openai-codex", "assistant", Some("x@example.net"), 7, "aborted").to_string(),
+        conflict.to_string()
+    ]);
+    let scan = |s: &mut AnalyticsState| {
+        s.scan_all_full(&[], &[], &[], &[], &[], &[], std::slice::from_ref(&root), now)
+    };
+    let tokens = |s: &AnalyticsState, id| s.rolling_quota_tokens_for_account("codex", now-60, now, id);
+    let mut engine = AnalyticsState::default();
+    assert!(scan(&mut engine));
+    assert_eq!(tokens(&engine, "default"), 0);
+    assert_eq!(tokens(&engine, "work"), 10);
+    assert_eq!(tokens(&engine, ""), 48);
+    assert_eq!(engine.rolling_quota_tokens_for_account("kimi", now-60, now, "work"), 5);
+    let mut writer = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+    let next = request("openai-codex", "assistant", Some("personal"), 30, "stop").to_string();
+    writer.write_all(&next.as_bytes()[..20]).unwrap();
+    scan(&mut engine);
+    assert_eq!(tokens(&engine, "personal"), 0);
+    writeln!(writer, "{}", &next[20..]).unwrap();
+    assert!(scan(&mut engine));
+    assert!(!scan(&mut engine));
+    let cache = dir.join("scan.json");
+    engine.save_cache(&cache);
+    assert!(!std::fs::read_to_string(&cache).unwrap().contains("example.net"));
+    let mut resumed = AnalyticsState::default();
+    resumed.hydrate_once(&cache);
+    let mut fresh = AnalyticsState::default();
+    for state in [&mut resumed, &mut fresh] {
+        scan(state);
+        assert_eq!(tokens(state, "personal"), 30);
+        assert_eq!(tokens(state, "work"), 10);
+        assert_eq!(tokens(state, ""), 78);
+        assert!(state.files.values().flat_map(|f| &f.records).all(|r| r.sid == "pi-native"));
+    }
+}
+
+#[test]
+fn large_live_session_keeps_recent_turns_before_the_last_four_megabytes() {
+    let dir = tempfile_dir();
+    let root = dir.join("custom-pi");
+    let now = chrono::Local::now().timestamp();
+    let turn = serde_json::json!({
+        "type":"usage","timestamp":now-10,"provider":"kimi-code","model":"k3",
+        "account_id":"owner","usage":{"input":7,"cacheRead":3}
+    }).to_string();
+    write_file(&root.join("log.jsonl"), &[
+        r#"{"type":"session","id":"big","cwd":"/tmp/large"}"#.into(),
+        turn.clone(),
+        format!(r#"{{"type":"annotation","value":"{}"}}"#, "a".repeat(4 * 1024 * 1024 + 128)),
+        turn
+    ]);
+    let mut live = AnalyticsState::default();
+    live.scan_live_full(&[], &[], &[], &[], &[], &[], &[root], now);
+    assert_eq!(live.rolling_quota_tokens_for_account("kimi", now-60, now, "owner"), 20);
+}

@@ -10,6 +10,9 @@ use chrono::{DateTime, Datelike, Local, TimeZone, Timelike};
 
 mod daily;
 mod origins;
+mod messages;
+pub(crate) use messages::{parse_omp_line, parse_omp_session_cwd};
+use messages::{pi_header, parse_agent_message};
 use origins::{origin, session_key, Metadata};
 pub(crate) mod launchers;
 pub use daily::{Page, Period};
@@ -450,120 +453,6 @@ pub(crate) fn parse_codex_meta_cwd(line: &str) -> Option<String> {
     origins::codex_meta(line)?.1
 }
 
-// --- OMP Coding Agent（~/.omp/agent/sessions/**.jsonl）-----------------------
-// 每会话一个 JSONL：session 行给 id+cwd；assistant message 行自带完整
-// usage（input/output/cacheRead/cacheWrite）+ duration（毫秒，TPOT 口径
-// 直接可得，比 kimi/codex 的推导配对更精确）。
-
-/// session 行 → 工作目录（文件级会话 ID 作 key，与 codex meta cwd 同法）
-pub(crate) fn parse_omp_session_cwd(line: &str) -> Option<String> {
-    if !line.contains("\"type\"") || !line.contains("\"cwd\"") {
-        return None;
-    }
-    let rec: serde_json::Value = serde_json::from_str(line).ok()?;
-    if rec.get("type")?.as_str()? != "session" {
-        return None;
-    }
-    let cwd = rec.get("cwd")?.as_str()?;
-    if cwd.is_empty() {
-        return None;
-    }
-    Some(cwd.to_string())
-}
-
-fn pi_header(line: &str) -> Option<(String, String)> {
-    if !line.contains("\"session\"") {
-        return None;
-    }
-    let entry: serde_json::Value = serde_json::from_str(line).ok()?;
-    if entry.get("type")?.as_str()? != "session" {
-        return None;
-    }
-    let sid = entry.get("id")?.as_str()?.trim();
-    if sid.is_empty() {
-        return None;
-    }
-    let cwd = entry.get("cwd").and_then(|v| v.as_str()).unwrap_or_default();
-    Some((sid.to_string(), cwd.to_string()))
-}
-
-/// OMP 与 Pi 的 assistant 消息共享 provider/model 与用量字段。
-pub(crate) fn parse_omp_line(line: &str, sid: &str) -> Option<TurnRecord> {
-    parse_agent_message(line, sid, Source::Omp)
-}
-
-fn parse_agent_message(line: &str, sid: &str, source: Source) -> Option<TurnRecord> {
-    if !line.contains("\"usage\"") {
-        return None;
-    }
-    let rec: serde_json::Value = serde_json::from_str(line).ok()?;
-    let message = match rec.get("type")?.as_str()? {
-        "message" => {
-            let message = rec.get("message")?;
-            let role = message.get("role")?.as_str()?;
-            if role != "assistant" && !(source == Source::Pi && role == "toolResult") {
-                return None;
-            }
-            if message.get("stopReason").and_then(|v| v.as_str()) == Some("pending") {
-                return None;
-            }
-            message
-        }
-        "usage" if source == Source::Pi => &rec,
-        _ => return None,
-    };
-    let usage = message.get("usage")?;
-    if !usage.is_object() {
-        return None;
-    }
-    // 时间戳：优先行级 ISO 8601，回退 message.completedAt 毫秒
-    let ts = rec
-        .get("timestamp")
-        .and_then(|v| v.as_str())
-        .and_then(|iso| chrono::DateTime::parse_from_rfc3339(iso).ok())
-        .map(|dt| dt.timestamp())
-        .or_else(|| {
-            message
-                .get("completedAt")
-                .or_else(|| message.get("timestamp"))
-                .and_then(|v| v.as_i64())
-                .and_then(normalize_ts)
-        })?;
-    let model = message.get("model").and_then(|v| v.as_str()).unwrap_or("");
-    let provider = message.get("provider").and_then(|v| v.as_str()).unwrap_or("");
-    let model = if !model.is_empty() && !provider.is_empty() {
-        format!("{provider}/{model}")
-    } else if !model.is_empty() {
-        model.to_string()
-    } else {
-        "(unknown)".into()
-    };
-    // duration（毫秒）→ 秒；超上限视为脏数据置 0（回退吞吐口径）
-    let mut gen_seconds = message
-        .get("duration")
-        .and_then(|v| v.as_f64())
-        .unwrap_or(0.0)
-        / 1000.0;
-    if !(0.0..=CODEX_SPAN_MAX_SECS).contains(&gen_seconds) {
-        gen_seconds = 0.0;
-    }
-    let record = TurnRecord {
-        ts,
-        model,
-        input: count_field(usage, "input"),
-        output: count_field(usage, "output"),
-        cache_read: count_field(usage, "cacheRead"),
-        cache_creation: count_field(usage, "cacheWrite"),
-        sid: sid.to_string(),
-        quota_account: None,
-        gen_seconds,
-    };
-    if source == Source::Pi && record.input + record.output + record.cache_read + record.cache_creation == 0 {
-        return None;
-    }
-    Some(record)
-}
-
 // --- DeepSeek Harness（$DSH_HOME 或 ~/.dsh）---------------------------------
 // 会话日志为 zstd 压缩的 JSONL（session.v4.jsonl.zstd，也可能是未压缩的
 // .jsonl）。每个 assistant/message 带完整 usage：inputTokens 是未缓存输入，
@@ -709,7 +598,7 @@ fn parse_dsh_file(path: &Path) -> Result<DshFile, String> {
                     cache_read: count_field(usage, "cacheReadTokens"),
                     cache_creation: count_field(usage, "cacheWriteTokens"),
                     sid: fallback_sid.clone(),
-                    quota_account: None,
+                    quota_account: messages::account_evidence(&[&rec, data, &data["message"]]),
                     gen_seconds,
                 });
                 pending_ms = 0;
@@ -1126,6 +1015,7 @@ pub(crate) fn build_weekly_quota<'a>(
         let summary = weeks[index].2.entry(provider).or_default();
         summary.observed.total += tokens;
         summary.observed.peak5h = summary.observed.peak5h.max(provider_peak);
+        if account.is_empty() { continue; }
         let stats = summary.accounts.entry(account).or_default();
         stats.total += tokens;
         stats.peak5h = stats.peak5h.max(account_peak);
@@ -1172,26 +1062,36 @@ pub fn quota_provider_of(source: Source, model: &str) -> Option<&'static str> {
     }
 }
 
-fn quota_account_for_home(source: Source, home: &Path) -> String {
-    let provider = match source {
-        Source::Kimi | Source::KimiWork => crate::accounts::Provider::Kimi,
-        Source::Codex => crate::accounts::Provider::Codex,
-        Source::ZCode => crate::accounts::Provider::Glm,
-        Source::Omp | Source::Dsh | Source::Pi => return "unknown".to_string(),
-    };
-    crate::accounts::profiles(provider)
-        .into_iter()
-        .find(|profile| profile.home == home)
-        .map(|profile| profile.id)
-        .or_else(|| crate::accounts::active_account_id(provider))
-        .unwrap_or_else(|| "unknown".to_string())
+/// One profile snapshot per provider per discovery pass. A bare model prefix
+/// can identify a provider, never the account used for an old OMP/Pi/DSH turn.
+#[derive(Default)]
+struct ScanAccounts {
+    profiles: HashMap<&'static str, Vec<crate::accounts::AccountProfile>>,
 }
 
-fn quota_active_account(provider: &str) -> String {
-    let provider = crate::accounts::Provider::parse(provider);
-    provider
-        .and_then(crate::accounts::active_account_id)
-        .unwrap_or_else(|| "unknown".to_string())
+impl ScanAccounts {
+    fn for_home(&mut self, source: Source, home: &Path) -> String {
+        use crate::accounts::{self, Provider};
+        let provider = match source {
+            Source::Kimi | Source::KimiWork => Provider::Kimi,
+            Source::Codex => Provider::Codex,
+            Source::ZCode => Provider::Glm,
+            _ => return String::new(),
+        };
+        let profiles = self.profiles.entry(provider.id()).or_insert_with(|| accounts::profiles(provider));
+        if let Some(profile) = profiles.iter().find(|p| p.home == home) {
+            return profile.id.clone();
+        }
+        if home.parent().is_some_and(|dir| dir.ends_with(format!("{}-accounts", provider.id()))) {
+            if let Some(id) = home.file_name().and_then(|id| id.to_str()).filter(|id| accounts::valid_account_id(id)) {
+                return id.to_string();
+            }
+        }
+        if source == Source::ZCode && home == crate::settings::local_home() && profiles.iter().any(|p| p.is_default) {
+            return "default".into();
+        }
+        String::new()
+    }
 }
 
 #[derive(Default, Clone)]
@@ -1457,12 +1357,13 @@ impl AnalyticsState {
             self.metadata.clear();
         }
 
+        let mut accounts = ScanAccounts::default();
         let mut sources: Vec<(Source, PathBuf, String, fn(&Path) -> String, fn(&str) -> bool)> = Vec::new();
         for home in kimi_homes {
             sources.push((
                 Source::Kimi,
                 home.join("sessions"),
-                quota_account_for_home(Source::Kimi, home),
+                accounts.for_home(Source::Kimi, home),
                 kimi_session_id as fn(&Path) -> String,
                 (|name: &str| name == "wire.jsonl") as fn(&str) -> bool,
             ));
@@ -1471,7 +1372,7 @@ impl AnalyticsState {
             sources.push((
                 Source::KimiWork,
                 home.join("sessions"),
-                quota_account_for_home(Source::KimiWork, home),
+                accounts.for_home(Source::KimiWork, home),
                 kimi_session_id as fn(&Path) -> String,
                 (|name: &str| name == "wire.jsonl") as fn(&str) -> bool,
             ));
@@ -1480,7 +1381,7 @@ impl AnalyticsState {
             sources.push((
                 Source::Codex,
                 home.join("sessions"),
-                quota_account_for_home(Source::Codex, home),
+                accounts.for_home(Source::Codex, home),
                 origins::codex_session_id as fn(&Path) -> String,
                 (|name: &str| name.starts_with("rollout-") && name.ends_with(".jsonl"))
                     as fn(&str) -> bool,
@@ -1490,7 +1391,7 @@ impl AnalyticsState {
             sources.push((
                 Source::Omp,
                 home.join("agent").join("sessions"),
-                quota_account_for_home(Source::Omp, home),
+                accounts.for_home(Source::Omp, home),
                 omp_session_id as fn(&Path) -> String,
                 (|name: &str| name.ends_with(".jsonl")) as fn(&str) -> bool,
             ));
@@ -1499,7 +1400,7 @@ impl AnalyticsState {
             sources.push((
                 Source::Pi,
                 root.clone(),
-                "unknown".into(),
+                String::new(),
                 omp_session_id,
                 |name| name.ends_with(".jsonl"),
             ));
@@ -1637,10 +1538,7 @@ impl AnalyticsState {
                         } else {
                             parse_agent_message(line, &session_id, source)
                         };
-                        if let Some(mut record) = record {
-                            if let Some(provider) = quota_provider_of(source, &record.model) {
-                                record.quota_account = Some(quota_active_account(provider));
-                            }
+                        if let Some(record) = record {
                             state.records.push(record);
                             dirty = true;
                         }
@@ -1723,7 +1621,7 @@ impl AnalyticsState {
             let root = home.join("sessions");
             let origin = origin(Source::Dsh, &root);
             if discover && !self.recent_only { self.metadata.register(Source::Dsh, &root, &origin); }
-            let quota_account = quota_account_for_home(Source::Dsh, home);
+            let quota_account = accounts.for_home(Source::Dsh, home);
             let files = if discover {
                 wire_files(&root, dsh_log_name)
                     .into_iter()
@@ -1798,12 +1696,7 @@ impl AnalyticsState {
                 if let Some(cwd) = parsed.cwd {
                     state.cwds.insert(sid, cwd);
                 }
-                for mut record in parsed.records {
-                    if let Some(provider) = quota_provider_of(Source::Dsh, &record.model) {
-                        record.quota_account = Some(quota_active_account(provider));
-                    }
-                    state.records.push(record);
-                }
+                state.records = parsed.records;
                 state.offset = size;
                 if index_history {
                     self.history.update(&key, state, &self.metadata, 0, true);
@@ -1848,7 +1741,7 @@ impl AnalyticsState {
                         source: Source::ZCode,
                         origin: origin(Source::ZCode, &db_path),
                         native_id: String::new(),
-                        quota_account: quota_account_for_home(Source::ZCode, &home),
+                        quota_account: accounts.for_home(Source::ZCode, &home),
                         cwds: HashMap::new(),
                         pending_llm_ms: 0,
                         codex_boundary_ms: 0,
@@ -1872,7 +1765,7 @@ impl AnalyticsState {
                         dirty = true;
                     }
                     let from = state.records.len();
-                    let quota_account = quota_account_for_home(Source::ZCode, &home);
+                    let quota_account = accounts.for_home(Source::ZCode, &home);
                     if state.quota_account != quota_account {
                         state.quota_account = quota_account.clone();
                         dirty = true;
