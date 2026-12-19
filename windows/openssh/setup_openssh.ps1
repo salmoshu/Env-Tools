@@ -57,7 +57,6 @@ function Find-OpenSshInstallation {
                 Directory     = $directory
                 SshdPath      = $sshdPath
                 SshKeygenPath = $sshKeygenPath
-                FixAclScript  = Join-Path $directory 'FixHostFilePermissions.ps1'
                 DefaultConfig = Join-Path $directory 'sshd_config_default'
             }
         }
@@ -155,84 +154,160 @@ function Test-PortCanBind {
     }
 }
 
-function Set-SshdPort {
-    param(
-        [string]$Path,
-        [int]$NewPort
-    )
-
-    $timestamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-    $backupPath = "$Path.backup-$timestamp"
-    Copy-Item -LiteralPath $Path -Destination $backupPath
-
-    $lines = Get-Content -LiteralPath $Path
-    $portConfigured = $false
-    $updatedLines = foreach ($line in $lines) {
-        if (-not $portConfigured -and $line -match '^\s*#?\s*Port\s+\d+\s*$') {
-            "Port $NewPort"
-            $portConfigured = $true
-        }
-        else {
-            $line
-        }
-    }
-
-    if (-not $portConfigured) {
-        $updatedLines = @("Port $NewPort") + $updatedLines
-    }
-
-    $updatedLines | Set-Content -LiteralPath $Path -Encoding ascii
-    return $backupPath
+function Write-SshdCandidate {
+    param([string]$Source, [string]$Destination, [int]$NewPort)
+    # Keep non-ASCII paths and comments intact, with the global Port before
+    # any Match block. Refuse invalid text instead of saving a lossy copy.
+    $encoding = [Text.UTF8Encoding]::new($false, $true)
+    $lines = [IO.File]::ReadAllLines($Source, $encoding)
+    $updated = @("Port $NewPort") + @($lines | Where-Object { $_ -notmatch '^\s*Port(?:\s+|\s*=\s*)\d+\s*(?:#.*)?$' })
+    [IO.File]::WriteAllLines($Destination, [string[]]$updated, $encoding)
 }
 
-function Repair-OpenSshPermissions {
-    param([string]$FixAclScriptPath)
+function Get-SshdSnapshot {
+    $service = Get-CimInstance Win32_Service -Filter "Name='sshd'"
+    if ($service -and $service.State -notin @('Stopped', 'Running')) {
+        throw "sshd 正在切换状态，请稍后重试。"
+    }
+    $rule = Get-NetFirewallRule -Name $firewallRuleName -ErrorAction SilentlyContinue
+    $filter = if ($rule) { $rule | Get-NetFirewallPortFilter }
+    return @{
+        Service = $service
+        Running = ($service -and $service.State -eq 'Running')
+        HadConfig = (Test-Path -LiteralPath $configPath -PathType Leaf)
+        Firewall = $rule
+        Filter = $filter
+        ChangedConfig = $false
+        TouchedService = $false
+        TouchedFirewall = $false
+        ChangedStartup = $false
+        CreatedService = $false
+        Backup = $null
+    }
+}
 
-    if (Test-Path -LiteralPath $FixAclScriptPath) {
-        & $FixAclScriptPath -Confirm:$false
+function Assert-SshdPortAvailable($Snapshot, [int]$LocalPort) {
+    $listeners = @(Get-NetTCPConnection -LocalPort $LocalPort -State Listen -ErrorAction SilentlyContinue)
+    if ($listeners.Count -gt 0) {
+        $other = @($listeners | Where-Object { $_.OwningProcess -ne $Snapshot.Service.ProcessId })
+        if ($Snapshot.Running -and !$other.Count) { return }
+    } elseif (Test-PortCanBind -LocalPort $LocalPort) {
         return
     }
+    throw "端口 $LocalPort 已被其他程序占用，未停止原有服务。请使用 -Port 指定其他端口。"
+}
 
-    # The Windows optional-feature build does not include the repair script.
-    # Restrict the configuration and private host keys to SYSTEM and Administrators.
-    $privateFiles = @($configPath)
-    $privateFiles += Get-ChildItem `
-        -LiteralPath $configDirectory `
-        -Filter 'ssh_host_*_key' `
-        -File `
-        -ErrorAction SilentlyContinue |
-        Select-Object -ExpandProperty FullName
+function Wait-SshdPort([int]$LocalPort) {
+    for ($i = 0; $i -lt 20; $i++) {
+        $service = Get-CimInstance Win32_Service -Filter "Name='sshd'"
+        if ($service.ProcessId -and (Get-NetTCPConnection -LocalPort $LocalPort -State Listen -ErrorAction SilentlyContinue |
+                Where-Object { $_.OwningProcess -eq $service.ProcessId })) { return }
+        Start-Sleep -Milliseconds 500
+    }
+    throw "sshd 未在端口 $LocalPort 监听。"
+}
 
-    foreach ($file in $privateFiles) {
-        & icacls.exe $file /inheritance:r | Out-Null
-        & icacls.exe $file /grant:r '*S-1-5-18:(F)' '*S-1-5-32-544:(F)' | Out-Null
-        if ($LASTEXITCODE -ne 0) {
-            throw "无法修复 ACL：$file"
-        }
+function Restore-SshdSnapshot($Snapshot) {
+    $failures = @()
+    if ($Snapshot.TouchedService) {
+        try {
+            $active = Get-Service -Name 'sshd' -ErrorAction SilentlyContinue
+            if ($active -and $active.Status -ne 'Stopped') {
+                Stop-Service -Name 'sshd' -Force
+                $active.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(15))
+            }
+        } catch { $failures += $_.Exception.Message }
+    }
+    if ($Snapshot.ChangedConfig) {
+        try {
+            if ($Snapshot.HadConfig) {
+                Copy-Item -LiteralPath $Snapshot.Backup -Destination $configPath -Force
+            } else {
+                # Preserve the failed new file for diagnostics.
+                Move-Item -LiteralPath $configPath -Destination "$configPath.failed-$([guid]::NewGuid().ToString('N'))"
+            }
+        } catch { $failures += $_.Exception.Message }
+    }
+    if ($Snapshot.TouchedFirewall) {
+        try {
+            $old = $Snapshot.Firewall
+            if ($old) {
+                Set-NetFirewallRule -Name $firewallRuleName -NewDisplayName $old.DisplayName `
+                    -Enabled $old.Enabled -Direction $old.Direction -Action $old.Action -Profile $old.Profile `
+                    -Protocol $Snapshot.Filter.Protocol -LocalPort $Snapshot.Filter.LocalPort | Out-Null
+            } elseif (Get-NetFirewallRule -Name $firewallRuleName -ErrorAction SilentlyContinue) {
+                Remove-NetFirewallRule -Name $firewallRuleName
+            }
+        } catch { $failures += $_.Exception.Message }
+    }
+    if ($Snapshot.CreatedService) {
+        try {
+            & sc.exe delete sshd | Out-Null
+            if ($LASTEXITCODE) { throw "无法撤销新建的 sshd 服务。" }
+        } catch { $failures += $_.Exception.Message }
+    } elseif ($Snapshot.Service -and $Snapshot.TouchedService) {
+        try {
+            if ($Snapshot.ChangedStartup) {
+                $mode = @{ Auto = 'Automatic'; Manual = 'Manual'; Disabled = 'Disabled' }[$Snapshot.Service.StartMode]
+                Set-Service -Name 'sshd' -StartupType $mode
+                if ($mode -eq 'Automatic' -and $Snapshot.Service.DelayedAutoStart) {
+                    & sc.exe config sshd start= delayed-auto | Out-Null
+                    if ($LASTEXITCODE) { throw "无法恢复延迟启动设置。" }
+                }
+            }
+            if ($Snapshot.Running) {
+                Start-Service -Name 'sshd'
+                (Get-Service -Name 'sshd').WaitForStatus('Running', [TimeSpan]::FromSeconds(15))
+            }
+        } catch { $failures += $_.Exception.Message }
+    }
+    if ($failures.Count) { throw ($failures -join ' / ') }
+}
+
+function Set-SshdFilePermissions([string]$FilePath) {
+    # Limit changes to our staging file and private keys created on this run.
+    & icacls.exe $FilePath /inheritance:r /grant:r '*S-1-5-18:(F)' '*S-1-5-32-544:(F)' | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "无法设置 SSH 文件访问权限：$FilePath" }
+}
+
+function Assert-SshdCandidate([string]$SshdExecutable, [string]$Candidate, [int]$LocalPort) {
+    & $SshdExecutable -t -f $Candidate
+    if ($LASTEXITCODE -ne 0) { throw '候选配置验证失败，原服务未改动。' }
+    $effective = @(& $SshdExecutable -T -f $Candidate | Where-Object { $_ -match '^port\s+' })
+    if ($LASTEXITCODE -ne 0 -or $effective.Count -ne 1 -or $effective[0].Trim() -ne "port $LocalPort") {
+        throw '生效端口不唯一或与目标不符，请检查 Include 文件。'
     }
 }
 
-function Ensure-SshdService {
-    param([string]$SshdExecutable)
-
-    $service = Get-Service -Name 'sshd' -ErrorAction SilentlyContinue
-    if ($null -eq $service) {
-        New-Service `
-            -Name 'sshd' `
-            -BinaryPathName "`"$SshdExecutable`"" `
-            -DisplayName 'OpenSSH SSH Server' `
-            -Description 'OpenSSH SSH Server' `
-            -StartupType Automatic | Out-Null
-    }
-    else {
-        & sc.exe config sshd binPath= "`"$SshdExecutable`"" start= auto | Out-Null
-        if ($LASTEXITCODE -ne 0) {
-            throw '无法更新 sshd 服务配置。'
-        }
+function Start-ValidatedSshd($Snapshot, [string]$SshdExecutable, [string]$Candidate, [int]$LocalPort) {
+    if ($Snapshot.Running) {
+        $Snapshot.TouchedService = $true
+        Stop-Service -Name 'sshd' -Force
+        (Get-Service -Name 'sshd').WaitForStatus('Stopped', [TimeSpan]::FromSeconds(15))
     }
 
-    # Avoid a zero-delay restart loop if startup ever fails.
-    & sc.exe failure sshd reset= 86400 actions= restart/60000 | Out-Null
+    if ($Snapshot.HadConfig) {
+        $Snapshot.Backup = "$configPath.backup-$([guid]::NewGuid().ToString('N'))"
+        [IO.File]::Replace($Candidate, $configPath, $Snapshot.Backup)
+    } else {
+        Move-Item -LiteralPath $Candidate -Destination $configPath
+    }
+    $Snapshot.ChangedConfig = $true
+    if (-not $Snapshot.Service) {
+        New-Service -Name 'sshd' -BinaryPathName "`"$SshdExecutable`"" -DisplayName 'OpenSSH SSH Server' `
+            -Description 'OpenSSH SSH Server' -StartupType Automatic | Out-Null
+        $Snapshot.CreatedService = $true
+    }
+    $Snapshot.TouchedService = $true
+    if ($Snapshot.Service -and $Snapshot.Service.StartMode -ne 'Auto') {
+        $Snapshot.ChangedStartup = $true
+        Set-Service -Name 'sshd' -StartupType Automatic
+    }
+    Start-Service -Name 'sshd'
+    (Get-Service -Name 'sshd').WaitForStatus('Running', [TimeSpan]::FromSeconds(15))
+    Wait-SshdPort $LocalPort
+    $Snapshot.TouchedFirewall = $true
+    Set-OpenSshFirewallRule -LocalPort $LocalPort -ProfileMode $FirewallProfile
 }
 
 function Set-OpenSshFirewallRule {
@@ -284,6 +359,9 @@ if (-not (Test-IsAdministrator)) {
     Start-ElevatedCopy
 }
 
+$snapshot = $null
+$candidate = $null
+$verified = $false
 try {
     $openSsh = Find-OpenSshInstallation
     if ($null -eq $openSsh) {
@@ -299,68 +377,31 @@ try {
         Log "检测到 OpenSSH：$($openSsh.Directory)"
     }
 
-    $service = Get-Service -Name 'sshd' -ErrorAction SilentlyContinue
-    if ($service -and $service.Status -ne 'Stopped') {
-        Log '停止现有 sshd 服务'
-        Stop-Service -Name 'sshd' -Force
-        $service.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(15))
-    }
-
-    Log "检查端口 $Port 是否可用"
-    if (-not (Test-PortCanBind -LocalPort $Port)) {
-        throw "端口 $Port 已被其他程序、WSL 或 Docker 占用。请使用 -Port 指定其他端口。"
-    }
-
-    Log '准备 OpenSSH 配置和主机密钥'
-    New-Item -ItemType Directory -Path $configDirectory -Force | Out-Null
-
-    if (-not (Test-Path -LiteralPath $configPath)) {
-        if (-not (Test-Path -LiteralPath $openSsh.DefaultConfig)) {
-            throw '找不到 sshd_config_default。请重新安装 OpenSSH Server。'
+    $snapshot = Get-SshdSnapshot
+    Assert-SshdPortAvailable $snapshot $Port
+    if ($snapshot.Service) {
+        $registered = [Environment]::ExpandEnvironmentVariables($snapshot.Service.PathName.Trim().Trim('"'))
+        if ($registered -ne $openSsh.SshdPath) {
+            throw "现有 sshd 服务使用其他程序或自定义参数。请先核对服务配置，原配置未改动。"
         }
-        Copy-Item -LiteralPath $openSsh.DefaultConfig -Destination $configPath
     }
-
+    New-Item -ItemType Directory -Path $configDirectory -Force | Out-Null
+    $source = if ($snapshot.HadConfig) { $configPath } else { $openSsh.DefaultConfig }
+    if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { throw '找不到可用的 sshd_config。' }
+    $candidate = Join-Path $configDirectory "sshd_config.test-$([guid]::NewGuid().ToString('N'))"
+    Write-SshdCandidate -Source $source -Destination $candidate -NewPort $Port
+    Set-SshdFilePermissions $candidate
+    $previousKeys = @(Get-ChildItem -LiteralPath $configDirectory -Filter 'ssh_host_*_key' -File | Select-Object -ExpandProperty FullName)
     & $openSsh.SshKeygenPath -A
-    if ($LASTEXITCODE -ne 0) {
-        throw '生成 OpenSSH 主机密钥失败。'
+    if ($LASTEXITCODE -ne 0) { throw '生成 OpenSSH 主机密钥失败。' }
+    foreach ($key in Get-ChildItem -LiteralPath $configDirectory -Filter 'ssh_host_*_key' -File) {
+        if ($key.FullName -notin $previousKeys) { Set-SshdFilePermissions $key.FullName }
     }
-
-    Log "配置 SSH 端口为 $Port"
-    $configBackup = Set-SshdPort -Path $configPath -NewPort $Port
-
-    Log '修复配置与主机密钥权限'
-    Repair-OpenSshPermissions -FixAclScriptPath $openSsh.FixAclScript
-
-    Log '验证 sshd 配置'
-    & $openSsh.SshdPath -t
-    if ($LASTEXITCODE -ne 0) {
-        throw "sshd 配置验证失败。备份文件：$configBackup"
-    }
-
-    Log '注册并配置 sshd 服务'
-    Ensure-SshdService -SshdExecutable $openSsh.SshdPath
-
-    Log '配置 Windows 防火墙'
-    Set-OpenSshFirewallRule `
-        -LocalPort $Port `
-        -ProfileMode $FirewallProfile
-
-    Log '启动 sshd'
-    Set-Service -Name 'sshd' -StartupType Automatic
-    Start-Service -Name 'sshd'
-    $service = Get-Service -Name 'sshd'
-    $service.WaitForStatus('Running', [TimeSpan]::FromSeconds(15))
-
-    Start-Sleep -Seconds 2
-    $listener = Get-NetTCPConnection `
-        -LocalPort $Port `
-        -State Listen `
-        -ErrorAction SilentlyContinue
-    if (-not $listener) {
-        throw "sshd 已启动，但没有监听端口 $Port。"
-    }
-
+    Log "验证候选配置和端口 $Port"
+    Assert-SshdCandidate $openSsh.SshdPath $candidate $Port
+    Start-ValidatedSshd $snapshot $openSsh.SshdPath $candidate $Port
+    $configBackup = if ($snapshot.Backup) { $snapshot.Backup } else { '新建配置' }
+    $verified = $true
     Log '=== openssh setup done ==='
 
     Write-Host ''
@@ -402,10 +443,17 @@ try {
     exit 0
 }
 catch {
-    Set-Service -Name 'sshd' -StartupType Disabled -ErrorAction SilentlyContinue
-    Stop-Service -Name 'sshd' -Force -ErrorAction SilentlyContinue
-    Log "部署失败：$($_.Exception.Message)"
-    Log '为避免服务重启循环，sshd 已被停止并暂时禁用。'
+    $message = $_.Exception.Message
+    if ($snapshot -and -not $verified) {
+        try { Restore-SshdSnapshot $snapshot }
+        catch { $message += " 回滚未完成：$($_.Exception.Message) 备份：$($snapshot.Backup)" }
+    }
+    Log "部署失败：$message"
     Log '=== openssh setup aborted ==='
     exit 1
+}
+finally {
+    if ($candidate -and (Test-Path -LiteralPath $candidate)) {
+        Remove-Item -LiteralPath $candidate -Force -ErrorAction SilentlyContinue
+    }
 }

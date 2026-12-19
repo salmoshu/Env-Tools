@@ -48,3 +48,80 @@ if ((& $invoke) -ne 37) { throw 'Elevated failure was not propagated' }
 $reject = $true
 if ((& $invoke) -ne 1) { throw 'UAC cancellation was not propagated' }
 Write-Host "Parsed $($files.Count) PowerShell scripts and verified deployment dispatch."
+
+function Get-ScriptFunctions([string]$file, [string[]]$names) {
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $root $file), [ref]$null, [ref]$null)
+    $functions = @($ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in $names}, $true))
+    if ($functions.Count -ne $names.Count) { throw "Missing functions in $file" }
+    return [scriptblock]::Create(($functions | ForEach-Object { $_.Extent.Text }) -join [Environment]::NewLine)
+}
+
+# No access to the real service, firewall, host keys or ProgramData. Exercise the
+# production file replacement and roll it back inside a unique temporary folder.
+& {
+    . (Get-ScriptFunctions 'windows/openssh/setup_openssh.ps1' @(
+        'Write-SshdCandidate', 'Assert-SshdPortAvailable', 'Assert-SshdCandidate',
+        'Start-ValidatedSshd', 'Restore-SshdSnapshot'
+    ))
+    $testDir = Join-Path ([IO.Path]::GetTempPath()) ("envtools-ssh-" + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $testDir | Out-Null
+    $configPath = Join-Path $testDir 'sshd_config'
+    $candidate = Join-Path $testDir 'candidate'
+    $state = @{ stops=0; starts=0; mode='Manual'; pid=123; config='valid'; failAt='listen'; firewall=22 }
+    $service = [pscustomobject]@{ Status='Running'; ProcessId=123; StartMode='Manual' }
+    $service | Add-Member ScriptMethod WaitForStatus { param($want, $time) if ($this.Status -ne $want) { throw 'wrong service state' } }
+    function Get-NetTCPConnection { [pscustomobject]@{OwningProcess=$state.pid} }
+    function Test-PortCanBind { throw 'unexpected bind' }
+    function Get-Service { $service }
+    function New-Service { throw 'unexpected service creation' }
+    function Stop-Service { $state.stops++; $service.Status='Stopped' }
+    function Start-Service { $state.starts++; $service.Status='Running' }
+    function Set-Service { param($Name, $StartupType) $state.mode=$StartupType }
+    function Set-OpenSshFirewallRule { param($LocalPort) $state.firewall=$LocalPort; throw 'firewall error' }
+    function Set-NetFirewallRule { param($LocalPort) $state.firewall=$LocalPort }
+    function Wait-SshdPort { if ($state.failAt -eq 'listen') { throw 'failed listener' } }
+    function TestSshdExe {
+        $script:LASTEXITCODE = [int]($state.config -eq 'invalid')
+        if ($args[0] -ceq '-T') { 'port 2222'; if ($state.config -eq 'duplicate') { 'port 22' } }
+    }
+    try {
+        $original = "# Port 22`r`n PORT=22`r`nPort 23 # old`r`nMatch Group users`r`n  X11Forwarding no`r`n"
+        [IO.File]::WriteAllText($configPath, $original)
+        $snapshot = @{ Service=$service; Running=$true; HadConfig=$true; Firewall=@{Enabled='True'}; Filter=@{LocalPort=22} }
+        Write-SshdCandidate $configPath $candidate 2222
+        if ([IO.File]::ReadAllText($candidate) -ne "Port 2222`r`n# Port 22`r`nMatch Group users`r`n  X11Forwarding no`r`n") { throw 'wrong generated config' }
+        $state.pid=999
+        $denied=$false
+        try { Assert-SshdPortAvailable $snapshot 2222 } catch { $denied=$true }
+        if (!$denied -or $state.stops) { throw 'conflict not rejected' }
+        $state.pid=123
+        Assert-SshdPortAvailable $snapshot 2222
+        foreach ($mode in @('invalid','duplicate')) {
+            $state.config=$mode
+            $denied=$false
+            try { Assert-SshdCandidate TestSshdExe $candidate 2222 } catch { $denied=$true }
+            if (!$denied -or $state.stops) { throw "bad config accepted: $mode" }
+        }
+        $state.config='valid'
+        Assert-SshdCandidate TestSshdExe $candidate 2222
+        foreach ($fault in @('listen','firewall')) {
+            $state.failAt=$fault
+            $tx=$snapshot.Clone()
+            Write-SshdCandidate $configPath $candidate 2222
+            try { Start-ValidatedSshd $tx TestSshdExe $candidate 2222 }
+            catch {
+                if ($_.Exception.Message -notin @('failed listener','firewall error')) { throw }
+                Restore-SshdSnapshot $tx
+            }
+            if ([IO.File]::ReadAllText($configPath) -cne $original -or $service.Status -ne 'Running' -or
+                $state.mode -ne 'Manual' -or $state.firewall -ne 22) { throw "rollback failed: $fault" }
+        }
+        if ($state.stops -ne 4 -or $state.starts -ne 4) { throw 'unexpected number of service transitions' }
+    } finally {
+        if ((Split-Path -Parent $testDir) -eq [IO.Path]::GetTempPath().TrimEnd('\') -and
+            (Split-Path -Leaf $testDir) -match '^envtools-ssh-[a-f0-9]{32}$') {
+            Remove-Item -LiteralPath $testDir -Recurse -Force
+        }
+    }
+}
+Write-Host 'Verified sshd preflight, failed listener and firewall rollback.'

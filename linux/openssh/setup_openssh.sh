@@ -49,8 +49,9 @@ while (($# > 0)); do
             ;;
     esac
 done
-[[ "$PORT" =~ ^[0-9]+$ ]] && ((PORT >= 1 && PORT <= 65535)) \
+[[ "$PORT" =~ ^[0-9]{1,5}$ ]] && ((10#$PORT >= 1 && 10#$PORT <= 65535)) \
     || die "无效端口: $PORT（应为 1-65535）"
+PORT=$((10#$PORT))
 
 log '=== openssh setup start ==='
 log "目标端口: $PORT"
@@ -92,89 +93,125 @@ else
     log "检测到 sshd: $SSHD_BIN，跳过安装"
 fi
 
-# --- 端口占用检测 -----------------------------------------------------------------
-# 返回监听该端口的行（含进程名，需 sudo 才能看到其他用户进程）
+# --- sshd configuration -----------------------------------------------------------
 port_listeners() {
     if command -v ss >/dev/null 2>&1; then
-        sudo ss -tlnpH "sport = :$PORT" 2>/dev/null || ss -tlnH "sport = :$PORT" 2>/dev/null
+        sudo ss -tlnpH "sport = :$PORT"
     elif command -v netstat >/dev/null 2>&1; then
-        sudo netstat -tlnp 2>/dev/null | awk -v p=":$PORT" '$4 ~ p"$"' \
-            || netstat -tln 2>/dev/null | awk -v p=":$PORT" '$4 ~ p"$"'
+        sudo netstat -tlnp | awk -v p=":$PORT" '$4 ~ p"$"'
+    else
+        return 1
     fi
 }
 
-LISTENERS="$(port_listeners || true)"
-if [ -n "$LISTENERS" ]; then
-    if grep -qi 'sshd' <<<"$LISTENERS"; then
-        log "端口 $PORT 已由本机 sshd 监听，沿用现有实例（幂等）"
-        echo "$LISTENERS" | while IFS= read -r l; do log "  $l"; done
-        log '=== openssh setup done ==='
-        exit 0
-    fi
-    log "端口 $PORT 被非 sshd 进程占用："
-    echo "$LISTENERS" | while IFS= read -r l; do log "  $l"; done
-    die "端口 $PORT 被占用（可能是 WSL 其他发行版、Docker 或本机其他服务）。请释放该端口或用 --port 指定其他端口。"
-fi
+only_sshd() {
+    # Unidentified owners and mixed listeners are not proof of a successful start.
+    [[ -n $1 ]] && ! grep -Ev '("sshd",|[0-9]+/sshd([[:space:]]|$))' <<<"$1" >/dev/null
+}
 
-# --- 端口配置（非默认 22 时改写 sshd_config，改前备份）-------------------------------
-SSHD_CONFIG=/etc/ssh/sshd_config
-CONFIG_CHANGED=false
-if ((PORT != 22)); then
-    [ -f "$SSHD_CONFIG" ] || die "找不到 $SSHD_CONFIG"
-    BACKUP="$SSHD_CONFIG.backup-$(date '+%Y%m%d-%H%M%S')"
-    sudo cp "$SSHD_CONFIG" "$BACKUP"
-    log "已备份 sshd_config 到 $BACKUP"
-    if sudo grep -qE '^\s*#?\s*Port\s+[0-9]+\s*$' "$SSHD_CONFIG"; then
-        sudo sed -i -E "0,/^\s*#?\s*Port\s+[0-9]+\s*$/s//Port $PORT/" "$SSHD_CONFIG"
+service_action() {
+    if $IS_SYSTEMD; then
+        sudo systemctl "$1" "$SVC"
     else
-        echo "Port $PORT" | sudo tee -a "$SSHD_CONFIG" >/dev/null
+        sudo service "$SVC" "$1"
     fi
-    log "已将 sshd 端口配置为 $PORT"
-    CONFIG_CHANGED=true
-fi
-
-# --- 启动服务 -----------------------------------------------------------------------
-# Debian/Ubuntu 服务名为 ssh，Fedora/Arch 为 sshd
-SVC=sshd
-[ -f /etc/debian_version ] && SVC=ssh
-
-IS_SYSTEMD=false
-[ "$(ps -p 1 -o comm= 2>/dev/null)" = 'systemd' ] && IS_SYSTEMD=true
+}
 
 is_running() {
     if $IS_SYSTEMD; then
-        systemctl is-active --quiet "$SVC"
+        sudo systemctl is-active --quiet "$SVC"
     else
-        sudo service "$SVC" status >/dev/null 2>&1
+        service_action status >/dev/null 2>&1
     fi
 }
 
-if $IS_SYSTEMD; then
-    log '使用 systemctl 启用并启动 sshd'
-    sudo systemctl enable "$SVC" >/dev/null 2>&1 || true
-    if is_running && $CONFIG_CHANGED; then
-        sudo systemctl restart "$SVC"
-    elif ! is_running; then
-        sudo systemctl start "$SVC"
+restore_sshd() {
+    local result=$? failed=false
+    trap - EXIT INT TERM HUP
+    set +e
+    if [[ -n $candidate ]]; then sudo rm -f -- "$candidate"; fi
+    if ((result != 0)) && $changed; then
+        sudo cp -p -- "$backup" "$config" || failed=true
+        if $was_running; then
+            if is_running; then service_action reload || failed=true
+            else service_action start || failed=true
+            fi
+            is_running || failed=true
+        elif is_running; then
+            service_action stop || failed=true
+        fi
+        if $failed; then log "自动恢复未完成，请检查服务及备份 $backup"
+        else log "已恢复原配置和运行状态，备份 $backup"
+        fi
     fi
-else
-    log '未检测到 systemd（WSL?），使用 service 启动 sshd'
-    if is_running && $CONFIG_CHANGED; then
-        sudo service "$SVC" restart
-    elif ! is_running; then
-        sudo service "$SVC" start
+    exit "$result"
+}
+
+# Only change the live config after validating both syntax and effective ports.
+# Subshell confines the rollback traps and the snapshot to this transaction.
+configure_sshd() (
+    set -euo pipefail
+    config=$1
+    was_running=false
+    changed=false
+    candidate=''
+    backup=''
+    trap restore_sshd EXIT
+    trap 'exit 1' INT TERM HUP
+    [[ -f "$config" && ! -L "$config" ]] || die "需要常规配置文件 $config"
+    is_running && was_running=true
+    listeners=$(port_listeners) || die '无法检查端口，请安装 ss 或 netstat 并确认 sudo 权限'
+    if [[ -n $listeners ]] && { ! $was_running || ! only_sshd "$listeners"; }; then
+        die "端口 $PORT 已被占用，原服务未改动。请用 --port 选择其他端口。"
     fi
-fi
+    if $IS_SYSTEMD && sudo systemctl is-active --quiet "$SVC.socket"; then
+        die "$SVC.socket 正在管理监听端口，请先检查 socket 配置。原服务未改动。"
+    fi
 
-# --- 验证监听 -----------------------------------------------------------------------
-sleep 1
-LISTENERS="$(port_listeners || true)"
-if [ -z "$LISTENERS" ] && command -v ss >/dev/null 2>&1; then
-    # 无 sudo 权限时 ss -p 可能拿不到进程名，再试一次不带 -p 的
-    LISTENERS="$(ss -tlnH "sport = :$PORT" 2>/dev/null || true)"
-fi
-[ -n "$LISTENERS" ] || die "sshd 已启动但未监听端口 $PORT，请检查日志: sudo journalctl -u $SVC 或 /var/log/auth.log"
+    candidate=$(sudo mktemp "$config.envtools.XXXXXXXX")
+    sudo cp -p -- "$config" "$candidate"
+    # Port must be global, before Match blocks. Also replace an earlier custom
+    # port when the caller explicitly requests the default 22.
+    sudo awk -v p="$PORT" '
+        BEGIN { print "Port " p }
+        tolower($0) !~ /^[[:space:]]*port([[:space:]]+|[[:space:]]*=[[:space:]]*)[0-9]+[[:space:]]*(#.*)?$/ {print}
+    ' "$config" | sudo tee "$candidate" >/dev/null
+    sudo "$SSHD_BIN" -t -f "$candidate" || die '候选配置验证失败，原服务未改动'
+    ports=$(sudo "$SSHD_BIN" -T -f "$candidate" | awk '$1=="port" {print $2}') || die '无法解析生效配置'
+    [[ "$ports" == "$PORT" ]] || die '生效端口不唯一或与目标不符，请检查 Include 文件'
+    if $was_running && only_sshd "$listeners" && sudo cmp -s "$candidate" "$config"; then
+        log "端口 $PORT 已由 sshd 监听，配置一致"
+        exit 0
+    fi
+    backup=$(sudo mktemp "$config.backup-XXXXXXXX")
+    sudo cp -p -- "$config" "$backup"
+    log "已备份 sshd_config 到 $backup"
+    changed=true
+    sudo mv -f -- "$candidate" "$config"
+    candidate=''
+    if $was_running; then service_action reload
+    else service_action start
+    fi
+    for ((i=0; i<20; i++)); do
+        listeners=$(port_listeners) || die '无法验证端口归属'
+        if is_running && only_sshd "$listeners"; then
+            if $IS_SYSTEMD; then
+                sudo systemctl enable "$SVC" || log '服务已启动，未能设置开机自启'
+            fi
+            log "sshd 正在监听端口 $PORT"
+            exit 0
+        fi
+        sleep 0.5
+    done
+    die "sshd 未监听端口 $PORT，正在回滚"
+)
 
-log "sshd 正在监听端口 $PORT"
-log "本机测试: ssh -p $PORT ${USER}@localhost"
+# --- run sshd ---------------------------------------------------------------------
+SVC=sshd
+[ -f /etc/debian_version ] && SVC=ssh
+IS_SYSTEMD=false
+[ "$(ps -p 1 -o comm= 2>/dev/null)" = 'systemd' ] && IS_SYSTEMD=true
+if [[ $SVC == ssh && ! -d /run/sshd ]]; then sudo mkdir -p -m 0755 /run/sshd; fi
+configure_sshd /etc/ssh/sshd_config
+log "本机测试: ssh -p $PORT ${USER:-user}@localhost"
 log '=== openssh setup done ==='
