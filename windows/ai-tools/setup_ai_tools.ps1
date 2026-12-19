@@ -69,9 +69,10 @@ function Update-SessionPath {
 # （约定：kimi 接口默认不走代理）
 [System.Net.WebRequest]::DefaultWebProxy = $null
 
+. (Join-Path $dir '..\nodejs\runtime-check.ps1')
 function Test-Npm {
     Update-SessionPath
-    return [bool](Get-Command node -ErrorAction SilentlyContinue)
+    return [bool](Get-NodeRuntime -Npm (Get-NpmExe))
 }
 
 # 解析真实的 npm 可执行文件：优先取与 node.exe 同目录的 npm（绕过 PATH 中可能被其他
@@ -596,7 +597,7 @@ Log "=== ai-tools setup start (targets: $($targets -join ', ')) ==="
 
 # --- 依赖：nodejs / npm -------------------------------------------------------
 if (-not (Test-Npm)) {
-    Log '未检测到 node/npm，先部署 nodejs ...'
+    Log '需要 Node.js >= 18 且 npm >= 8，先部署 nodejs ...'
     $nodeScript = Join-Path $dir '..\nodejs\setup_nodejs.ps1'
     if ($collapsed) {
         # 折叠模式：nodejs 部署作为迷你面板（标题 + 最新 3 行）
@@ -638,7 +639,7 @@ if (-not (Test-Npm)) {
         exit 1
     }
     if (-not (Test-Npm)) {
-        Log 'ERROR: nodejs 部署后仍无法找到 npm'
+        Log 'ERROR: 部署后 Node.js 或 npm 仍不符合要求'
         exit 1
     }
 }

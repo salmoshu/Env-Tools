@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Node.js 环境部署 (Linux)
-# - 已安装 Node.js 时直接跳过
+# - Node.js >= 18 且 npm >= 8 可用时跳过
 # - 优先使用系统包管理器安装 (apt / dnf / yum / pacman)
 # - 无支持的包管理器时回退为便携版：下载官方 LTS 压缩包解压到 <project>/runtime
 #   并把 PATH 导出写入 ~/.bashrc
@@ -23,10 +23,11 @@ log() {
     echo "$line" | tee -a "$LOG"
 }
 
+source "$DIR/runtime-check.sh"
 log '=== nodejs setup start ==='
 
-if command -v node >/dev/null 2>&1; then
-    log "node 已安装 ($(node --version))，跳过部署"
+if node_runtime_ready; then
+    log "已就绪，node $(node --version)，npm $(npm --version)，跳过部署"
     log '=== nodejs setup done ==='
     exit 0
 fi
@@ -51,12 +52,12 @@ install_via_pkg_mgr() {
 }
 
 if install_via_pkg_mgr; then
-    if command -v node >/dev/null 2>&1; then
-        log "node 安装完成 ($(node --version))"
+    if node_runtime_ready; then
+        log "安装完成，node $(node --version)，npm $(npm --version)"
         log '=== nodejs setup done ==='
         exit 0
     fi
-    log '包管理器安装后仍未检测到 node，回退到便携版部署'
+    log '包管理器安装后仍缺少可用的 Node.js >= 18 或 npm >= 8，回退到便携版部署'
 else
     log '未找到支持的包管理器 (apt/dnf/yum/pacman)，使用便携版部署'
 fi
@@ -74,43 +75,57 @@ download() {
 }
 
 log '查询 nodejs.org 最新 LTS 版本 ...'
-INDEX_JSON="$(download https://nodejs.org/dist/index.json /dev/stdout)"
-VER="$(echo "$INDEX_JSON" | grep -m1 '"lts":"' | sed -E 's/.*"version":"(v[^"]+)".*/\1/')"
-if [ -z "$VER" ]; then
-    log 'ERROR: 无法从 index.json 解析 LTS 版本'
-    log '=== nodejs setup aborted ==='
-    exit 1
-fi
-
-TARBALL="node-$VER-linux-x64.tar.xz"
+stage=$(mktemp -d "$DIR/.node-XXXXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
+download https://nodejs.org/dist/index.json "$stage/index.json"
+VER=$(latest_node_lts "$stage/index.json") || { log 'ERROR: 无法解析 LTS 版本'; exit 1; }
+case "$(uname -m)" in
+    x86_64|amd64) arch=x64 ;;
+    aarch64|arm64) arch=arm64 ;;
+    *) log 'ERROR: 此架构暂不支持便携安装'; exit 1 ;;
+esac
+name="node-$VER-linux-$arch"
+TARBALL="$name.tar.xz"
 URL="https://nodejs.org/dist/$VER/$TARBALL"
 log "下载 $URL"
-download "$URL" "$DIR/$TARBALL"
+download "$URL" "$stage/$TARBALL"
+download "https://nodejs.org/dist/$VER/SHASUMS256.txt" "$stage/SHASUMS256.txt"
+(
+    cd "$stage" || exit 1
+    awk -v file="$TARBALL" '$2 == file' SHASUMS256.txt | sha256sum -c - || exit 1
+    tar -xJf "$TARBALL" || exit 1
+    [[ -x "$name/bin/node" && -x "$name/bin/npm" ]] || exit 1
+    export PATH="$stage/$name/bin:$PATH"
+    node_runtime_ready && [[ $(node --version) == "$VER" ]] || exit 1
+) || { log 'ERROR: 便携包校验或试运行失败，保留原运行时'; exit 1; }
 
-rm -rf "$RUNTIME_DIR"
-log "解压到 $RUNTIME_DIR"
-tar -xJf "$DIR/$TARBALL" -C "$DIR"
-mv "$DIR/node-$VER-linux-x64" "$RUNTIME_DIR"
-rm -f "$DIR/$TARBALL"
-
-# 写入 ~/.bashrc（新开的终端生效）
+if [[ -L $RUNTIME_DIR || ( -e $RUNTIME_DIR && ! -d $RUNTIME_DIR ) ]]; then log "ERROR: 不覆盖符号链接 $RUNTIME_DIR"; exit 1; fi
+if [[ -e $RUNTIME_DIR ]]; then mv -- "$RUNTIME_DIR" "$stage/previous"; fi
+if ! mv -- "$stage/$name" "$RUNTIME_DIR"; then
+    if [[ -d $stage/previous ]] && ! mv -- "$stage/previous" "$RUNTIME_DIR"; then
+        trap - EXIT
+        log "ERROR: 恢复失败，请从 $stage/previous 恢复"
+    fi
+    exit 1
+fi
+export PATH="$RUNTIME_DIR/bin:$PATH"
+if ! node_runtime_ready; then
+    trap - EXIT
+    mv -- "$RUNTIME_DIR" "$stage/failed"
+    if [[ -d $stage/previous ]]; then mv -- "$stage/previous" "$RUNTIME_DIR"; fi
+    log "ERROR: 便携版运行失败，诊断目录 $stage"
+    exit 1
+fi
+if [[ -d $stage/previous ]]; then
+    trap - EXIT
+    log "旧运行时保留在 $stage/previous"
+fi
 MARKER='# env-tools nodejs'
 LEGACY_MARKER='# machine-setup nodejs'
 if ! grep -qF "$MARKER" "$HOME/.bashrc" 2>/dev/null \
     && ! grep -qF "$LEGACY_MARKER" "$HOME/.bashrc" 2>/dev/null; then
-    {
-        echo "$MARKER"
-        echo "export PATH=\"$RUNTIME_DIR/bin:\$PATH\""
-    } >> "$HOME/.bashrc"
+    printf '\n%s\nexport PATH=%q:"$PATH"\n' "$MARKER" "$RUNTIME_DIR/bin" >>"$HOME/.bashrc"
     log "已将 $RUNTIME_DIR/bin 写入 ~/.bashrc（新开的终端生效）"
 fi
-export PATH="$RUNTIME_DIR/bin:$PATH"
-
-if ! command -v node >/dev/null 2>&1; then
-    log 'ERROR: 便携版部署后仍无法运行 node'
-    log '=== nodejs setup aborted ==='
-    exit 1
-fi
-
-log "node 便携版部署完成 ($(node --version))，位置: $RUNTIME_DIR"
+log "便携版部署完成，node $(node --version)，npm $(npm --version)，位置 $RUNTIME_DIR"
 log '=== nodejs setup done ==='

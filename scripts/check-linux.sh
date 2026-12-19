@@ -85,3 +85,50 @@ trap 'rm -rf -- "$work"' EXIT
     ! only_sshd $'112/sshd\n113/other'
     echo 'Verified sshd preflight, 2222 -> 22 and rollback for running/stopped services.'
 )
+
+(
+    source linux/nodejs/runtime-check.sh
+    # Generate an index larger than the OS pipe buffer, with a non-LTS first
+    # entry and many older entries on the same line.
+    awk 'BEGIN {
+      printf "[{\"version\":\"v25.0.0\",\"lts\":false}, {\"version\": \"v24.0.1\", \"lts\": \"Krypton\"}"
+      for(i=0;i<16000;i++) printf ",{\"version\":\"v20.10.1\",\"lts\":\"Iron\"}"
+      print "]"
+    }' >"$work/index.json"
+    [[ $(latest_node_lts "$work/index.json") == v24.0.1 ]]
+    (
+        command() { return 1; }
+        [[ $(latest_node_lts "$work/index.json") == v24.0.1 ]]
+    )
+    echo '[{"version":"v25.0.0","lts":false}]' >"$work/no-lts.json"
+    if latest_node_lts "$work/no-lts.json"; then exit 1; fi
+    node() { echo "$nodever"; }
+    npm() { echo "$npmver"; return "$npmrc"; }
+    nodever=v18.0.0 npmver=8.0.0 npmrc=0
+    node_runtime_ready
+    npmver=7.9.9; if node_runtime_ready; then exit 1; fi
+    npmver=10.1.0 npmrc=127; if node_runtime_ready; then exit 1; fi
+    nodever=v16.5.1 npmrc=0; if node_runtime_ready; then exit 1; fi
+    echo 'Verified large Node release index, missing/broken npm and version floors.'
+)
+(
+    source <(sed -n '/^codex_wrapper_dir() {/,/^npm_targets=()/p' linux/ai-tools/setup_ai_tools.sh)
+    DIR=$PWD/linux/ai-tools
+    HOME="$work/profile with spaces"
+    export HOME CODEX_HOME="$HOME/.codex"
+    log() { :; }
+    prefix="$HOME/.local"
+    mkdir -p "$prefix/bin"
+    CODEX_REAL_SHIM="$prefix/bin/codex"
+    printf '#!/usr/bin/env bash\nprintf "real cli %%s\\n" "$1"\n' >"$prefix/real"
+    chmod +x "$prefix/real"
+    ln -s ../real "$CODEX_REAL_SHIM"
+    cp "$prefix/real" "$work/original"
+    install_codex_profile
+    install_codex_profile
+    cmp "$work/original" "$CODEX_REAL_SHIM"
+    [[ $(command -v codex) != "$CODEX_REAL_SHIM" ]]
+    [[ $(codex test) == "real cli test" ]]
+    [[ $(grep -c '^# env-tools codex' "$HOME/.bashrc") == 1 ]]
+    echo 'Verified npm prefix ~/.local, shim preservation, wrapper dispatch and idempotence.'
+)

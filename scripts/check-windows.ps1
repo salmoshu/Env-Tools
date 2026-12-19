@@ -125,3 +125,19 @@ function Get-ScriptFunctions([string]$file, [string[]]$names) {
     }
 }
 Write-Host 'Verified sshd preflight, failed listener and firewall rollback.'
+
+& {
+    . (Join-Path $root 'windows\nodejs\runtime-check.ps1')
+    function testnode { $script:LASTEXITCODE=0; $nodeVersion }
+    function testnpm { $script:LASTEXITCODE=$npmExit; $npmVersion }
+    $nodeVersion='v18.0.0'; $npmVersion='8.0.0'; $npmExit=0
+    if ((Get-NodeRuntime testnode testnpm) -ne 'node v18.0.0, npm 8.0.0') { throw 'valid node/npm pair rejected' }
+    $nodeVersion='v17.9.9'
+    if (Get-NodeRuntime testnode testnpm) { throw 'accepted old node' }
+    $nodeVersion='v22.0.0'; $npmVersion='7.0.0'
+    if (Get-NodeRuntime testnode testnpm) { throw 'accepted old npm' }
+    $npmVersion='10.0.0'; $npmExit=127
+    if (Get-NodeRuntime testnode testnpm) { throw 'accepted broken npm' }
+    if (Get-NodeRuntime testnode '') { throw 'accepted missing npm' }
+}
+Write-Host 'Verified Node.js and npm runtime checks.'

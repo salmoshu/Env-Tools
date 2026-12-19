@@ -263,9 +263,10 @@ fold_watch() {
     printf '\033[?25h'
 }
 
+source "$DIR/../nodejs/runtime-check.sh" || exit 1
 # --- 依赖：nodejs / npm -----------------------------------------------------------
-if ! command -v npm >/dev/null 2>&1; then
-    log '未检测到 node/npm，先部署 nodejs ...'
+if ! node_runtime_ready; then
+    log '需要 Node.js >= 18 且 npm >= 8，先部署 nodejs ...'
     nj_start=$SECONDS
     if $collapsed; then
         bash "$DIR/../nodejs/setup_nodejs.sh" >"$RESULT_DIR/nodejs.log" 2>&1 &
@@ -290,8 +291,8 @@ if ! command -v npm >/dev/null 2>&1; then
     # 便携版部署时 runtime/bin 不在当前 PATH 中，手动补上
     [ -d "$DIR/../nodejs/runtime/bin" ] && export PATH="$DIR/../nodejs/runtime/bin:$PATH"
     hash -r 2>/dev/null || true
-    if ! command -v npm >/dev/null 2>&1; then
-        log 'ERROR: nodejs 部署后仍无法找到 npm'
+    if ! node_runtime_ready; then
+        log 'ERROR: 部署后 Node.js 或 npm 仍不符合要求'
         exit 1
     fi
 fi
@@ -305,6 +306,10 @@ if [[ " ${targets[*]} " == *" codex "* ]]; then
         exit 1
     fi
     CODEX_REAL_SHIM="$CODEX_NPM_PREFIX/bin/codex"
+    if [[ -f $CODEX_REAL_SHIM ]] && grep -q '^REAL_CODEX=' "$CODEX_REAL_SHIM"; then
+        log "ERROR: npm 真实入口已被旧包装器占用，保留原文件，请先调整 npm prefix: $CODEX_REAL_SHIM"
+        exit 1
+    fi
 fi
 
 # --- 并行安装/更新 --------------------------------------------------------------
@@ -638,30 +643,35 @@ entire_worker() {
     write_result entire OK "${before:-未安装}" "$after"
 }
 
-install_codex_profile() {
-    local real="${CODEX_REAL_SHIM:-}" bin="$HOME/.local/bin"
-    local wrapper="$bin/codex" resolver="$bin/codex-resolve.cjs"
-    local template_dir="$DIR/codex-profile"
-    if [ -z "$real" ] || [ ! -f "$real" ]; then
-        log "ERROR: 真实 Codex shim 不存在: ${real:-未定位}"
-        return 1
-    fi
-
-    # 写入前只移除链接本身，避免 printf/cp 跟随链接覆盖真实文件。
-    for link in "$wrapper" "$resolver"; do
-        if [ -L "$link" ] && ! rm -- "$link"; then
-            log "ERROR: 无法移除旧的 Codex wrapper 链接: $link"
-            return 1
+# Never unlink an npm shim to make room for our wrapper. If npm owns
+# ~/.local/bin, or that path has an unrelated entry, use a separate directory.
+codex_wrapper_dir() {
+    local real=$1 bin="$HOME/.local/bin" other="$HOME/.local/share/env-tools/codex/bin"
+    local real_dir
+    real_dir=$(readlink -m -- "$(dirname -- "$real")") || return 1
+    for bin in "$bin" "$other"; do
+        [[ "$real_dir" != "$(readlink -m -- "$bin")" ]] || continue
+        [[ ! -L $bin/codex && ! -L $bin/codex-resolve.cjs ]] || continue
+        if [[ -e $bin/codex ]]; then
+            [[ -f $bin/codex && ! "$real" -ef "$bin/codex" ]] && grep -q '^REAL_CODEX=' "$bin/codex" || continue
+        elif [[ -e $bin/codex-resolve.cjs ]]; then
+            continue
         fi
+        printf '%s\n' "$bin"
+        return 0
     done
+    return 1
+}
 
-    local real_canon wrapper_canon
-    real_canon="$(readlink -f -- "$real" 2>/dev/null || true)"
-    wrapper_canon="$(readlink -f -- "$wrapper" 2>/dev/null || true)"
-    if [ "${real_canon:-$real}" = "${wrapper_canon:-$wrapper}" ]; then
-        log "ERROR: 真实 Codex shim 不能指向 wrapper: $real"
+install_codex_profile() {
+    local real="${CODEX_REAL_SHIM:-}" bin
+    local template_dir="$DIR/codex-profile"
+    if [ -z "$real" ] || [ ! -x "$real" ]; then
+        log "ERROR: 真实 Codex shim 不存在或不可执行: ${real:-未定位}"
         return 1
     fi
+    bin=$(codex_wrapper_dir "$real") || { log "ERROR: 找不到未被占用的 Codex 包装器目录"; return 1; }
+    local wrapper="$bin/codex" resolver="$bin/codex-resolve.cjs"
     if [ ! -f "$template_dir/codex" ] || [ ! -f "$template_dir/codex-resolve.cjs" ]; then
         log "ERROR: Codex wrapper 模板不完整: $template_dir"
         return 1
@@ -678,25 +688,24 @@ install_codex_profile() {
     # 不归一化会让 shebang 变成 bash\r，wrapper 完全无法执行。
     template="${template//$'\r'/}"
     template="${template//__CODEX_REAL_SHIM__/$quoted_real}"
-    if ! printf '%s\n' "$template" >"$wrapper"; then
-        log "ERROR: 无法写入 Codex wrapper: $wrapper"
+    local stage
+    stage=$(mktemp -d "$bin/.codex-XXXXXXXX") || return 1
+    if ! printf '%s\n' "$template" >"$stage/codex" ||
+       ! chmod +x "$stage/codex" ||
+       ! cp -- "$template_dir/codex-resolve.cjs" "$stage/codex-resolve.cjs" ||
+       ! mv -fT -- "$stage/codex-resolve.cjs" "$resolver" ||
+       ! mv -fT -- "$stage/codex" "$wrapper"; then
+        log "ERROR: Codex 包装器写入失败，临时目录 $stage"
         return 1
     fi
-    if ! chmod +x "$wrapper"; then
-        log "ERROR: 无法设置 Codex wrapper 可执行权限: $wrapper"
-        return 1
-    fi
-    if ! cp -- "$template_dir/codex-resolve.cjs" "$resolver"; then
-        log "ERROR: 无法安装 Codex resolver: $resolver"
-        return 1
-    fi
+    rmdir "$stage"
 
     # 与 nodejs 安装器一致，用 marker 幂等写入新终端的 PATH。
     printf -v quoted_bin '%q' "$bin"
-    local marker='# env-tools codex'
+    local marker="# env-tools codex $quoted_bin"
     if ! grep -qF "$marker" "$HOME/.bashrc" 2>/dev/null; then
         if ! {
-            printf '%s\n' "$marker"
+            printf '\n%s\n' "$marker"
             printf 'export PATH=%s:"$PATH"\n' "$quoted_bin"
         } >>"$HOME/.bashrc"; then
             log "ERROR: 无法更新 ~/.bashrc 以加入 Codex wrapper 目录: $bin"

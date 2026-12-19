@@ -18,6 +18,7 @@ windows/kdesk/①官方安装版kdesk_33_1.exe
 
 # nodejs 便携版运行时（部署时自动下载）
 */nodejs/runtime/
+*/nodejs/.node-*/
 
 # Electron 窗口依赖（首次 Ctrl+E 前 npm install 生成）
 node_modules/
