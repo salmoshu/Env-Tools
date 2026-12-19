@@ -77,36 +77,45 @@ pub fn update_codex_accounts(payload: &Value) -> Result<Value, String> {
 /// 根目录 \\wsl.localhost 不可枚举，发行版名改由 wsl.exe 获取，
 /// 再列 `\\wsl.localhost\<distro>\home\*`。
 pub fn wsl_homes() -> Vec<PathBuf> {
-    if !cfg!(windows) {
-        return Vec::new();
-    }
-    let mut homes = Vec::new();
-    for distro in available_wsl_distros() {
-        homes.extend(wsl_distro_homes(&distro));
-    }
-    homes.sort();
-    homes
+    scan_wsl_homes(true, None).0
 }
 
-/// 指定 WSL 发行版的用户家目录（UNC）。找不到时返回空列表。
-pub fn wsl_distro_homes(distro: &str) -> Vec<PathBuf> {
-    // Docker's internal distros have no user agents. Reading their UNC roots
-    // can also wake Docker and reattach the disk just after the user quit it.
-    if !cfg!(windows) || distro.trim().is_empty() || is_docker_wsl_distro(distro) {
-        return Vec::new();
-    }
-    let home_root = PathBuf::from(format!("\\\\wsl.localhost\\{distro}\\home"));
+fn valid_distro_name(name: &str) -> bool {
+    !matches!(name.trim(), "" | "." | "..") && !name.contains(['/', '\\', ':'])
+        && !name.chars().any(char::is_control)
+}
+
+/// Only missing optional clients are a successful empty result. If a requested
+/// WSL source cannot be enumerated, the caller must not calibrate from it.
+pub(crate) fn scan_wsl_homes(aggregate: bool, requested: Option<&str>) -> (Vec<PathBuf>, usize) {
+    if !cfg!(windows) { return (Vec::new(), usize::from(requested.is_some())); }
+    let distros = match requested {
+        Some(name) if valid_distro_name(name) && !is_docker_wsl_distro(name) => vec![name.to_owned()],
+        Some(_) => return (Vec::new(), 1),
+        None if aggregate => available_wsl_distros(),
+        None => return (Vec::new(), 0),
+    };
     let mut homes = Vec::new();
-    if let Ok(users) = std::fs::read_dir(&home_root) {
-        for user in users.flatten() {
-            let path = user.path();
-            if path.is_dir() {
-                homes.push(path);
+    let mut failures = 0;
+    for distro in distros {
+        if is_docker_wsl_distro(&distro) { continue; }
+        let root = PathBuf::from(format!("\\\\wsl.localhost\\{distro}\\home"));
+        let Ok(users) = std::fs::read_dir(root) else { failures += 1; continue };
+        let mut failed = false;
+        for user in users {
+            let Ok(user) = user else { failed = true; continue };
+            match user.file_type() {
+                Ok(kind) if kind.is_dir() => homes.push(user.path()),
+                Err(_) => failed = true,
+                _ => {}
             }
         }
+        failures += usize::from(failed);
     }
     homes.sort();
-    homes
+    homes.dedup();
+    if requested.is_some() && homes.is_empty() { failures = failures.max(1); }
+    (homes, failures)
 }
 
 pub fn read_json(path: &Path) -> Result<Value, String> {
@@ -176,22 +185,16 @@ fn wsl_distro_names(args: &[&str]) -> Vec<String> {
         .output();
     let mut names = Vec::new();
     if let Ok(out) = output {
-        // wsl.exe 输出为 UTF-16；按字节过滤后只保留可打印 ASCII
-        let text: String = out
-            .stdout
-            .iter()
-            .filter(|b| {
-                b.is_ascii_alphanumeric()
-                    || b.is_ascii_whitespace()
-                    || **b == b'-'
-                    || **b == b'_'
-                    || **b == b'.'
-            })
-            .map(|b| *b as char)
-            .collect();
-        for line in text.lines() {
-            let name = line.trim();
-            if !name.is_empty() && !names.iter().any(|n: &String| n == name) {
+        if !out.status.success() { return names; }
+        let text = if out.stdout.contains(&0) {
+            let words = out.stdout.chunks_exact(2).map(|p| u16::from_le_bytes([p[0], p[1]])).collect::<Vec<_>>();
+            String::from_utf16_lossy(&words)
+        } else {
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        for line in text.trim_start_matches('\u{feff}').lines() {
+            let name = line.trim_matches('\0').trim();
+            if valid_distro_name(name) && !names.iter().any(|n: &String| n == name) {
                 names.push(name.to_string());
             }
         }
@@ -582,7 +585,9 @@ pub fn quota_history_path() -> PathBuf {
 }
 
 pub fn scan_cache_path(scope: &str) -> PathBuf {
-    let safe = scope.replace(':', "_");
+    let safe = if scope.contains(['/', '\\']) || scope.chars().any(char::is_control) || scope.len() > 150 {
+        blake3::hash(scope.as_bytes()).to_hex().to_string()
+    } else { scope.replace(':', "_") };
     local_home()
         .join(".cache")
         .join("ai-usage-monitor")

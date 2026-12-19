@@ -110,13 +110,7 @@ const ANALYTICS_WSL_TTL: Duration = Duration::from_secs(120);
 const RATE_TTL: Duration = Duration::from_secs(3);
 const RATE_ROOT_REFRESH: Duration = Duration::from_secs(45);
 
-/// 配额快照专用分析引擎（与主 AppState.analytics 分离：usage 闭包 'static）。
-/// HashMap::new 非 const——OnceLock 惰性初始化绕过静态限制
-static SNAP_ENGINES: std::sync::OnceLock<
-    std::sync::Mutex<
-        std::collections::HashMap<String, Arc<std::sync::Mutex<analytics::AnalyticsState>>>,
-    >,
-> = std::sync::OnceLock::new();
+/// 历史、滚动额度和后台快照共享同一范围的扫描水位。
 static SNAPSHOT_WORK: Mutex<()> = Mutex::const_new(());
 
 #[derive(Default)]
@@ -125,6 +119,7 @@ struct AnalyticsScope {
     generation: u64,
     scan_finished: Option<Instant>,
     wsl_home_count: usize,
+    discovery_failures: usize,
     coverage_key: String,
     rate_homes: Option<(Instant, ScanHomes)>,
 }
@@ -141,7 +136,11 @@ impl AnalyticsEngines {
         T: Send + 'static,
         F: FnOnce(&mut AnalyticsScope, &str) -> T + Send + 'static,
     {
-        let engine = self.scopes.lock().unwrap().entry(scope.clone()).or_default().clone();
+        let (engine, history) = {
+            let mut scopes = self.scopes.lock().unwrap();
+            let history = scope.strip_prefix("rate:").and_then(|s| scopes.get(s)).cloned();
+            (scopes.entry(scope.clone()).or_default().clone(), history)
+        };
         // 等同一范围的扫描时不占用 Tokio 工作线程或 blocking 线程。
         let mut engine = engine.lock_owned().await;
         let generation = self.generation.load(Ordering::Relaxed);
@@ -151,6 +150,12 @@ impl AnalyticsEngines {
                 engine.scan_finished = None;
                 engine.rate_homes = None;
                 engine.generation = generation;
+            }
+            // The live feed must never wait behind a long WSL history scan.
+            if engine.scan_finished.is_none() && engine.state.files.is_empty() {
+                if let Some(history) = history.as_ref().and_then(|source| source.try_lock().ok()) {
+                    engine.state.seed_live(&history.state, chrono::Local::now().timestamp());
+                }
             }
             work(&mut engine, &scope)
         })
@@ -338,16 +343,20 @@ struct ScanHomes {
     dsh: Vec<PathBuf>,
     pi: Vec<PathBuf>,
     wsl_count: usize,
+    discovery_failures: usize,
     coverage_key: String,
 }
 
 /// The CLI wrapper stores each named account under its own configuration
 /// directory. Enumerate directories, without reading login data or following links.
-fn named_agent_dirs(home: &std::path::Path, provider: &str) -> Vec<PathBuf> {
+fn named_agent_dirs(home: &std::path::Path, provider: &str, failures: &mut usize) -> Vec<PathBuf> {
     let base = home.join(".config/ai-usage-monitor").join(format!("{provider}-accounts"));
     let mut paths = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(base) {
-        for entry in entries.flatten() {
+    match std::fs::read_dir(base) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => *failures += 1,
+        Ok(entries) => for entry in entries {
+            let Ok(entry) = entry else { *failures += 1; continue };
             let id = entry.file_name();
             let Some(id) = id.to_str() else { continue };
             if id != "_default-original" && accounts::valid_account_id(id)
@@ -372,11 +381,7 @@ fn scan_homes(aggregate: bool, wsl_distro: Option<&str>) -> ScanHomes {
         pi.push(pi_sessions_dir());
     }
     // Each scan enumerates WSL homes once, regardless of the number of agents.
-    let wsl_homes = match wsl_distro {
-        Some(distro) => settings::wsl_distro_homes(distro),
-        None if aggregate => settings::wsl_homes(),
-        None => vec![],
-    };
+    let (wsl_homes, mut discovery_failures) = settings::scan_wsl_homes(aggregate, wsl_distro);
     let wsl_home_count = wsl_homes.len();
     let coverage_key = if wsl_homes.is_empty() {
         String::new()
@@ -391,8 +396,8 @@ fn scan_homes(aggregate: bool, wsl_distro: Option<&str>) -> ScanHomes {
     for home in wsl_homes {
         kimi.extend([home.join(".kimi-code"), home.join(".kimi")]);
         codex.push(home.join(".codex"));
-        codex.extend(named_agent_dirs(&home, "codex"));
-        kimi.extend(named_agent_dirs(&home, "kimi"));
+        codex.extend(named_agent_dirs(&home, "codex", &mut discovery_failures));
+        kimi.extend(named_agent_dirs(&home, "kimi", &mut discovery_failures));
         omp.push(home.join(".omp"));
         dsh.push(home.join(".dsh"));
         pi.push(home.join(".pi/agent/sessions"));
@@ -407,6 +412,7 @@ fn scan_homes(aggregate: bool, wsl_distro: Option<&str>) -> ScanHomes {
         dsh,
         pi,
         wsl_count: wsl_home_count,
+        discovery_failures,
         coverage_key,
     }
 }
@@ -416,7 +422,7 @@ fn scan_analytics(
     aggregate: bool,
     wsl_distro: Option<&str>,
     now: i64,
-) -> (bool, usize, String) {
+) -> (bool, usize, usize, String) {
     let homes = scan_homes(aggregate, wsl_distro);
     engine.set_launcher_homes(&homes.zcode);
     (
@@ -431,6 +437,7 @@ fn scan_analytics(
             now,
         ),
         homes.wsl_count,
+        homes.discovery_failures,
         homes.coverage_key,
     )
 }
@@ -449,12 +456,9 @@ fn scan_scope(
         return None;
     }
     let cache_path = settings::scan_cache_path(scope);
-    if scope.starts_with("rolling:") {
-        engine.state.hydrate_quota_once(&cache_path);
-    } else {
-        engine.state.hydrate_once(&cache_path);
-    }
-    let (dirty, wsl_home_count, coverage_key) = scan_analytics(&mut engine.state, aggregate, wsl_distro, now);
+    engine.state.hydrate_once(&cache_path);
+    let (dirty, wsl_home_count, failures, coverage_key) = scan_analytics(&mut engine.state, aggregate, wsl_distro, now);
+    engine.discovery_failures = failures;
     engine.wsl_home_count = wsl_home_count;
     engine.coverage_key = coverage_key;
     // 覆盖时间仍以扫描开始为准。节流从结束开始，避免长扫描刚结束就重扫。
@@ -504,6 +508,7 @@ fn analytics_worker(
     serde_json::json!({
         "ok": true,
         "engine": engine_note,
+        "failedSources": engine.discovery_failures + engine.state.failed_sources.len(),
         "analytics": payload,
     })
 }
@@ -692,11 +697,11 @@ async fn analytics_rolling(
             }
         });
     let scope = if let Some(distro) = wsl_distro.as_deref() {
-        format!("rolling:wsl:{distro}")
+        format!("wsl:{distro}")
     } else if aggregate {
-        "rolling:aggregate".to_string()
+        "aggregate".to_string()
     } else {
-        "rolling:local".to_string()
+        "local".to_string()
     };
     let value = state.analytics
         .run(scope, move |engine, scope| {
@@ -708,7 +713,9 @@ async fn analytics_rolling(
                 engine.state.rolling_quota_tokens_for_account(&provider, at - seconds, at, &account_id)
             };
             let scanned_through = engine.state.last_scan_secs;
-            let coverage_complete = scanned_through >= at;
+            let failed = engine.discovery_failures + engine.state.failed_sources.len();
+            let unknown = engine.state.unassigned_tokens(&provider, at - seconds, at);
+            let coverage_complete = scanned_through >= at && failed == 0 && (account_id.is_empty() || unknown == 0);
             let assessment = match (window_seconds, observed_pct) {
                 (Some(window), Some(pct)) => quota_history::evaluate(&settings::quota_history_path(), &quota_history::Observation {
                     provider: &provider, account: &account_id, window,
@@ -734,7 +741,8 @@ async fn analytics_rolling(
                 "estimate": assessment["estimate"],
                 "sourceCount": if aggregate { 1 + engine.wsl_home_count } else { 1 },
                 "coverageKey": engine.coverage_key,
-                "failedSources": 0,
+                "failedSources": failed,
+                "unassignedTokens": unknown,
                 "coverageComplete": coverage_complete,
                 "coverageEnd": scanned_through.min(at),
                 "externalActivity": assessment.get("externalActivity").and_then(Value::as_bool).unwrap_or(false),
@@ -754,9 +762,9 @@ async fn usage(axum::extract::State(state): axum::extract::State<AppState>) -> J
     let value = state
         .cache
         .get_or_fetch("usage".to_string(), USAGE_TTL, move || async move {
-            tokio::task::spawn_blocking(|| {
+            tokio::task::spawn_blocking(move || {
                 let (accounts, errors) = quota::collect_all();
-                queue_quota_snapshots(&accounts);
+                queue_quota_snapshots(&accounts, state.analytics);
                 let versions = settings::collect_versions();
                 let settings = settings::load_settings();
                 let data = serde_json::json!({
@@ -778,22 +786,25 @@ async fn usage(axum::extract::State(state): axum::extract::State<AppState>) -> J
 
 /// 配额先返回实时百分比。历史估算需要扫描会话与写盘，不阻塞 /api/usage
 /// 或累积后台任务；上一轮未结束时等下一次定时采样。
-fn queue_quota_snapshots(accounts: &[Value]) {
+fn queue_quota_snapshots(accounts: &[Value], engines: Arc<AnalyticsEngines>) {
     if accounts.is_empty() {
         return;
     }
     if let Ok(guard) = SNAPSHOT_WORK.try_lock() {
         let accounts = accounts.to_vec();
-        tokio::task::spawn_blocking(move || {
+        tokio::spawn(async move {
             let _guard = guard;
-            record_quota_snapshots(&accounts);
+            let result = engines.run("local".into(), move |engine, scope| {
+                record_quota_snapshots(&accounts, engine, scope);
+            }).await;
+            if let Err(err) = result { eprintln!("[quota] snapshot worker failed: {err}"); }
         });
     }
 }
 
 /// 配额快照：按账号自己的 fetched_at 对齐；百分比变化、代际变化或持续
 /// token 增长均可形成样本，是否写入历史由质量评估决定。
-fn record_quota_snapshots(accounts: &[Value]) {
+fn record_quota_snapshots(accounts: &[Value], engine: &mut AnalyticsScope, scope: &str) {
     let key_of = |provider: &str| match provider {
         "Kimi Code" => Some("kimi"),
         "OpenAI Codex" => Some("codex"),
@@ -824,24 +835,12 @@ fn record_quota_snapshots(accounts: &[Value]) {
                 continue;
             }
             let elapsed = window - ra;
-            let scope = "quota-history".to_string();
-            let engine_arc = SNAP_ENGINES
-                .get_or_init(Default::default)
-                .lock()
-                .unwrap()
-                .entry(scope.clone())
-                .or_default()
-                .clone();
-            let mut engine = engine_arc.lock().unwrap();
-            engine.hydrate_quota_once(&settings::scan_cache_path(&scope));
-            if engine.last_scan_secs < at || now_sec - engine.last_scan_secs >= SCAN_GAP_LOCAL {
-                scan_analytics(&mut engine, false, None, now_sec);
-                engine.last_scan_secs = now_sec;
-                engine.save_cache(&settings::scan_cache_path(&scope));
-            }
-            let complete = engine.last_scan_secs >= at;
-            let tokens = if elapsed == 0 { 0 } else { engine.rolling_quota_tokens_for_account(key, at - elapsed, at, account_id) };
-            drop(engine);
+            scan_scope(engine, scope, false, None, now_sec, Some(at));
+            let complete = engine.state.last_scan_secs >= at && engine.discovery_failures == 0
+                && engine.state.failed_sources.is_empty() && engine.state.unassigned_tokens(key, at - elapsed, at) == 0;
+            let tokens = if elapsed == 0 { 0 } else {
+                engine.state.rolling_quota_tokens_for_account(key, at - elapsed, at, account_id)
+            };
             quota_history::record(&settings::quota_history_path(), &quota_history::Observation {
                 provider: key, account: account_id, window,
                 scope: "local", cohort: "", plan, at, elapsed, pct,

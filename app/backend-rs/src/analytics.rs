@@ -11,6 +11,7 @@ use chrono::{DateTime, Datelike, Local, TimeZone, Timelike};
 mod daily;
 mod origins;
 mod messages;
+mod logs;
 pub(crate) use messages::{parse_omp_line, parse_omp_session_cwd};
 use messages::{pi_header, parse_agent_message};
 use origins::{origin, session_key, Metadata};
@@ -71,6 +72,10 @@ pub struct FileState {
     origin: String,
     #[serde(default)]
     native_id: String,
+    #[serde(default)]
+    stamp: Option<logs::Stamp>,
+    #[serde(default)]
+    boundary: Option<[u8; 16]>,
     /// 已解析到的字节位置；-1 表示文件已消失（记录保留，避免历史缩水）。
     /// zcode 数据源（SQLite）下语义为 model_usage 的 rowid 水位
     pub offset: i64,
@@ -106,12 +111,24 @@ pub struct FileState {
     pub quota_account: String,
 }
 
+impl FileState {
+    fn new(source: Source, quota_account: String, origin: String) -> Self {
+        Self {
+            source, origin, quota_account, offset: 0, records: Vec::new(),
+            native_id: String::new(), stamp: None, boundary: None,
+            cwds: HashMap::new(), pending_llm_ms: 0, codex_boundary_ms: 0,
+            pending_span_secs: 0.0, live_usage: None, current_model: String::new(),
+        }
+    }
+}
+
 /// 进程内增量状态：跨请求累积，重复调用只读取各文件新增字节。
 #[derive(Default)]
 pub struct AnalyticsState {
     history: daily::History,
     recent_only: bool,
     retry_save: bool,
+    pub failed_sources: HashSet<PathBuf>,
     pub files: HashMap<String, FileState>,
     metadata: Metadata,
     scanned: bool,
@@ -161,8 +178,30 @@ impl AnalyticsState {
         }).collect());
     }
 
-    /// Quota engines use a separate scan cache for recent reset windows.
-    /// Do not rebuild or persist duplicate daily indexes for these scopes.
+    /// Reuse completed turns while keeping live-only Codex events out of
+    /// the persistent history. Skip any file with an unsettled response.
+    pub fn seed_live(&mut self, history: &Self, now: i64) {
+        let cutoff = now - LIVE_LOOKBACK_SECS;
+        for (path, state) in &history.files {
+            if state.offset < 0 || state.pending_span_secs > 0.0
+                || !state.records.iter().any(|r| r.ts >= cutoff) { continue; }
+            let mut recent = state.clone();
+            recent.records.retain(|r| r.ts >= cutoff);
+            self.files.insert(path.clone(), recent);
+        }
+    }
+
+    pub fn unassigned_tokens(&self, provider: &str, start: i64, end: i64) -> i64 {
+        self.files.values().flat_map(|file| {
+            file.records.iter().filter(move |r| {
+                (start..=end).contains(&r.ts)
+                    && r.quota_account.as_deref().unwrap_or(&file.quota_account).is_empty()
+                    && quota_provider_of(file.source, &r.model) == Some(provider)
+            })
+        }).map(|r| r.input + r.output + r.cache_read + r.cache_creation).sum()
+    }
+
+    #[cfg(test)]
     pub fn hydrate_quota_once(&mut self, path: &Path) {
         self.recent_only = true;
         self.hydrate_once(path);
@@ -361,11 +400,6 @@ const CODEX_SPAN_MAX_SECS: f64 = 3600.0;
 /// token_usage_record 行 → (本响应输出 token, 生成时长秒)。
 /// 时长 = 本行时间戳 − boundary_ms（最近一次边界事件）。
 /// boundary_ms 为 0（跨进程半截配对）或差值超上限时返回 0.0
-pub(crate) fn parse_codex_usage_record(line: &str, boundary_ms: i64) -> Option<(i64, f64)> {
-    let (usage, _, span) = codex_usage_sample(line, boundary_ms)?;
-    Some((count_field(&usage, "output_tokens"), span))
-}
-
 fn codex_usage_sample(line: &str, boundary_ms: i64) -> Option<(serde_json::Value, i64, f64)> {
     if !line.contains("\"token_usage_record\"") {
         return None;
@@ -658,64 +692,36 @@ fn is_main_agent_file(path_key: &str, source: Source) -> bool {
         .unwrap_or(false)
 }
 
-fn wire_files(root: &Path, selector: impl Fn(&str) -> bool) -> Vec<PathBuf> {
+fn wire_files(root: &Path, selector: impl Fn(&str) -> bool, failures: &mut HashSet<PathBuf>) -> Vec<PathBuf> {
     let mut files = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let entries = match std::fs::read_dir(&dir) {
             Ok(entries) => entries,
-            Err(_) => continue,
+            // Missing optional clients are normal. A vanished subdirectory
+            // during the walk is a partial result, as is any permission error.
+            Err(e) if dir == root && e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => { failures.insert(root.to_owned()); continue; }
         };
-        let mut entries: Vec<_> = entries.flatten().collect();
-        entries.sort_unstable_by_key(|e| e.file_name());
         for entry in entries {
-            if entry.file_type().is_ok_and(|ty| ty.is_dir()) {
+            let Ok(entry) = entry else { failures.insert(root.to_owned()); continue };
+            let Ok(kind) = entry.file_type() else { failures.insert(root.to_owned()); continue };
+            if kind.is_dir() {
                 stack.push(entry.path());
-            } else if selector(&entry.file_name().to_string_lossy()) {
+            } else if kind.is_file() && selector(&entry.file_name().to_string_lossy()) {
                 files.push(entry.path());
             }
         }
     }
+    files.sort_unstable();
     files
 }
 
 fn recent_modified(path: &Path, cutoff: i64) -> bool {
-    path.metadata().and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH)
-        .duration_since(UNIX_EPOCH).is_ok_and(|age| age.as_secs() as i64 >= cutoff)
-}
-
-/// 读取自 offset 起新增的完整行文本（末尾未换行的半截行留待下次）。
-/// 返回 (文本, 新 offset, 是否截断重写)；无新增或读取失败时文本为空。
-fn read_new_lines(path: &Path, offset: i64) -> (String, i64, bool) {
-    use std::io::{Read, Seek, SeekFrom};
-    let size = match std::fs::metadata(path) {
-        Ok(m) => m.len() as i64,
-        Err(_) => return (String::new(), offset, false),
-    };
-    let restarted = size < offset;
-    let start = if restarted { 0 } else { offset };
-    if size == start {
-        return (String::new(), start, false);
-    }
-    let mut file = match std::fs::File::open(path) {
-        Ok(f) => f,
-        Err(_) => return (String::new(), start, false),
-    };
-    if file.seek(SeekFrom::Start(start as u64)).is_err() {
-        return (String::new(), start, false);
-    }
-    let mut data = Vec::new();
-    if file.read_to_end(&mut data).is_err() {
-        return (String::new(), start, false);
-    }
-    match data.iter().rposition(|b| *b == b'\n') {
-        Some(last) => (
-            String::from_utf8_lossy(&data[..last]).into_owned(),
-            start + last as i64 + 1,
-            restarted,
-        ),
-        None => (String::new(), start, false),
-    }
+    // An unreadable mtime is not evidence that the log is old.
+    path.metadata().and_then(|m| m.modified()).ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .is_none_or(|age| age.as_secs() as i64 >= cutoff)
 }
 
 fn load_session_index(kimi_home: &Path) -> HashMap<String, String> {
@@ -1351,6 +1357,7 @@ impl AnalyticsState {
         let cutoff = now - if live { LIVE_LOOKBACK_SECS } else { RECORD_RETENTION_DAYS * 86400 };
         let discover = !live || !self.live_discovered_at.is_some_and(|at| at.elapsed() < LIVE_DISCOVERY_PERIOD);
         let index_history = !live && !self.recent_only;
+        self.failed_sources.clear();
         let mut dirty = !self.scanned || self.retry_save;
         self.scanned = true;
         if discover {
@@ -1411,7 +1418,7 @@ impl AnalyticsState {
             let origin = origin(source, &root);
             if discover && !self.recent_only { self.metadata.register(source, &root, &origin); }
             let files = if discover {
-                wire_files(&root, selector).into_iter()
+                wire_files(&root, selector, &mut self.failed_sources).into_iter()
                     .filter(|p| !live || recent_modified(p, cutoff))
                     .collect::<Vec<_>>()
             } else {
@@ -1425,178 +1432,25 @@ impl AnalyticsState {
                 if !seen.insert(key.clone()) {
                     continue;
                 }
-                let mut session_id = session_id_of(&wire);
-                if !self.files.contains_key(&key) {
-                    self.files.insert(
-                        key.clone(),
-                        FileState {
-                            origin: origin.clone(),
-                            native_id: String::new(),
-                            offset: 0,
-                            records: Vec::new(),
-                            source,
-                            quota_account: quota_account.clone(),
-                            cwds: HashMap::new(),
-                            pending_llm_ms: 0,
-                            codex_boundary_ms: 0,
-                            pending_span_secs: 0.0,
-                            live_usage: None,
-                            current_model: String::new(),
-                        },
-                    );
+                let state = self.files.entry(key.clone()).or_insert_with(|| {
                     dirty = true;
-                }
-                let state = self.files.get_mut(&key).unwrap();
+                    FileState::new(source, quota_account.clone(), origin.clone())
+                });
                 if state.quota_account != quota_account {
-                    state.quota_account = quota_account.clone();
+                    state.quota_account.clone_from(&quota_account);
                     dirty = true;
                 }
                 let replay = state.offset < 0 || (index_history && state.offset > 0
                     && !self.history.prepare_log(&key, state, &self.metadata, cutoff));
-                let old_offset = if replay { 0 } else { state.offset };
-                let (text, new_offset, restarted) = read_new_lines(&wire, old_offset);
-                if (replay || old_offset > 0) && new_offset == 0 && !restarted {
-                    // Keep existing totals during a failed read or a partial
-                    // rewrite. Replay once a complete first line is available.
-                    dirty |= state.offset != -1;
-                    state.offset = -1;
-                    continue;
-                }
-                let replace = replay || restarted || old_offset == 0;
-                dirty |= state.offset != new_offset || replay;
-                state.offset = new_offset;
-                if restarted || replay {
-                    state.records.clear();
-                    state.cwds.clear();
-                    state.native_id.clear();
-                    state.current_model.clear();
-                    state.pending_llm_ms = 0;
-                    state.codex_boundary_ms = 0;
-                    state.pending_span_secs = 0.0;
-                    state.live_usage = None;
-                    dirty = true;
-                }
-                if !state.native_id.is_empty() {
-                    session_id.clone_from(&state.native_id);
-                }
-                let from = state.records.len();
-                for line in text.split('\n') {
-                    if matches!(source, Source::Kimi | Source::KimiWork) {
-                        // llm.request：记录起始时刻，供下一个 usage.record 配对
-                        if line.contains("\"llm.request\"") {
-                            if let Ok(req) = serde_json::from_str::<serde_json::Value>(line) {
-                                if let Some(start) = req.get("time").and_then(|v| v.as_f64()) {
-                                    state.pending_llm_ms = start as i64;
-                                }
-                            }
-                            continue;
-                        }
-                        // 新版 kimi code（k3.1+ 事件体系）：llm.request 事件消失，
-                        // 每个模型步骤以 context.append_loop_event 内嵌
-                        // event.type=="step.begin" 开始、usage.record 结束。
-                        // 不配对则 gen_seconds 恒 0 → gen_rate=null → 前端
-                        // 回退整段墙钟口径（实测 11h 长会话显示 5 tok/s，
-                        // 而逐请求净时长口径为 35 tok/s）。配对语义与旧版
-                        // 一致（含 TTFT/prefill）
-                        if line.contains("\"context.append_loop_event\"")
-                            && line.contains("\"step.begin\"")
-                        {
-                            if let Ok(evt) = serde_json::from_str::<serde_json::Value>(line) {
-                                if let Some(start) = evt.get("time").and_then(|v| v.as_f64()) {
-                                    state.pending_llm_ms = start as i64;
-                                }
-                            }
-                            continue;
-                        }
-                        if let Some(mut record) =
-                            parse_kimi_line_with_pending(line, state.pending_llm_ms)
-                        {
-                            record.sid = session_id.clone();
-                            record.quota_account = Some(quota_account.clone());
-                            if record.gen_seconds > 0.0 {
-                                state.pending_llm_ms = 0; // 已配对，防止复用过期起点
-                            }
-                            state.records.push(record);
-                            dirty = true;
-                        }
-                        continue;
-                    }
-                    if matches!(source, Source::Omp | Source::Pi) {
-                        if source == Source::Pi {
-                            if let Some((id, cwd)) = pi_header(line) {
-                                state.cwds.insert(id.clone(), cwd);
-                                state.native_id.clone_from(&id);
-                                session_id = id;
-                                dirty = true;
-                            }
-                        } else if let Some(cwd) = parse_omp_session_cwd(line) {
-                            state.cwds.insert(session_id.clone(), cwd);
-                            dirty = true;
-                        }
-                        let record = if source == Source::Omp {
-                            parse_omp_line(line, &session_id)
-                        } else {
-                            parse_agent_message(line, &session_id, source)
-                        };
-                        if let Some(record) = record {
-                            state.records.push(record);
-                            dirty = true;
-                        }
-                        continue;
-                    }
-                    if let Some(model) = codex_model(line) {
-                        state.current_model = model;
-                    }
-                    if let Some((native_id, cwd)) = origins::codex_meta(line) {
-                        if let Some(id) = native_id {
-                            state.native_id.clone_from(&id);
-                            session_id = id;
-                        }
-                        if let Some(cwd) = cwd {
-                            state.cwds.insert(session_id.clone(), cwd);
-                        }
+                match logs::update(&wire, state, session_id_of(&wire), replay, live) {
+                    Ok(Some(change)) => {
                         dirty = true;
-                    }
-                    // TPOT 口径：边界事件推进生成时段起点；
-                    // token_usage_record 结算本响应时长，转赠给紧随其后的
-                    // token_count 记录（它承载该响应的 usage 数据）
-                    if let Some(ts_ms) = codex_boundary_event(line) {
-                        state.codex_boundary_ms = ts_ms;
-                    }
-                    if let Some((usage, at_ms, span)) =
-                        codex_usage_sample(line, state.codex_boundary_ms)
-                    {
-                        state.pending_span_secs = span;
-                        state.codex_boundary_ms = at_ms;
-                        if live {
-                            let mut record = codex_turn(&usage, at_ms / 1000, &state.current_model, &session_id);
-                            record.gen_seconds = span;
-                            state.live_usage = Some((record.ts, usage_fingerprint(&record)));
-                            state.records.push(record);
-                            dirty = true;
+                        if index_history {
+                            self.history.update(&key, state, &self.metadata, change.from, change.replace);
                         }
                     }
-                    if let Some(mut record) =
-                        parse_codex_token_line(line, &state.current_model, &session_id)
-                    {
-                        if live {
-                            let duplicate = state.live_usage.is_some_and(|(at, fingerprint)| {
-                                (0..=30).contains(&(record.ts - at)) && fingerprint == usage_fingerprint(&record)
-                            });
-                            state.pending_span_secs = 0.0;
-                            if duplicate {
-                                continue;
-                            }
-                        }
-                        record.gen_seconds = state.pending_span_secs;
-                        record.quota_account = Some(quota_account.clone());
-                        state.pending_span_secs = 0.0;
-                        state.records.push(record);
-                        dirty = true;
-                    }
-                }
-                if index_history && (replace || old_offset != new_offset) {
-                    self.history.update(&key, state, &self.metadata, from, replace);
+                    Ok(None) => {}
+                    Err(_) => { self.failed_sources.insert(root.clone()); continue; }
                 }
                 let before = state.records.len();
                 state
@@ -1614,7 +1468,7 @@ impl AnalyticsState {
             }
         }
         // --- DeepSeek Harness（$DSH_HOME / ~/.dsh）---
-        // 会话文件写完后可能整体重压缩，压缩字节无法按偏移续读；按文件大小
+        // 会话文件写完后可能整体重压缩，压缩字节无法按偏移续读；按身份、修改时间与大小
         // 判断是否变化，有变化就整份解压重放并替换该文件记录（与截断重写
         // 的语义相同）。会话文件通常很小，重放比误读压缩流可靠。
         for home in dsh_homes {
@@ -1623,7 +1477,7 @@ impl AnalyticsState {
             if discover && !self.recent_only { self.metadata.register(Source::Dsh, &root, &origin); }
             let quota_account = accounts.for_home(Source::Dsh, home);
             let files = if discover {
-                wire_files(&root, dsh_log_name)
+                wire_files(&root, dsh_log_name, &mut self.failed_sources)
                     .into_iter()
                     .filter(|p| !live || recent_modified(p, cutoff))
                     .collect::<Vec<_>>()
@@ -1641,40 +1495,15 @@ impl AnalyticsState {
                 if !seen.insert(key.clone()) {
                     continue;
                 }
-                if !self.files.contains_key(&key) {
-                    self.files.insert(
-                        key.clone(),
-                        FileState {
-                            offset: 0,
-                            records: Vec::new(),
-                            source: Source::Dsh,
-                            origin: origin.clone(),
-                            native_id: String::new(),
-                            quota_account: quota_account.clone(),
-                            cwds: HashMap::new(),
-                            pending_llm_ms: 0,
-                            codex_boundary_ms: 0,
-                            pending_span_secs: 0.0,
-                            live_usage: None,
-                            current_model: String::new(),
-                        },
-                    );
+                let state = self.files.entry(key.clone()).or_insert_with(|| {
                     dirty = true;
-                }
-                let size = std::fs::metadata(&session_file)
-                    .map(|m| m.len() as i64)
-                    .unwrap_or(-1);
-                if size < 0 {
+                    FileState::new(Source::Dsh, quota_account.clone(), origin.clone())
+                });
+                let Ok(stamp) = logs::Stamp::probe(&session_file, state.stamp) else {
+                    self.failed_sources.insert(root.clone());
                     continue;
-                }
-                let state = self.files.get_mut(&key).unwrap();
-                if state.quota_account != quota_account {
-                    state.quota_account = quota_account.clone();
-                    dirty = true;
-                }
-                if state.offset == size && size > 0 {
-                    continue;
-                }
+                };
+                if state.offset >= 0 && state.stamp == Some(stamp) { continue; }
                 let parsed = match parse_dsh_file(&session_file) {
                     Ok(parsed) => parsed,
                     Err(err) => {
@@ -1682,6 +1511,7 @@ impl AnalyticsState {
                             "[analytics] dsh session scan failed ({}): {err}",
                             session_file.display()
                         );
+                        self.failed_sources.insert(root.clone());
                         continue;
                     }
                 };
@@ -1697,7 +1527,8 @@ impl AnalyticsState {
                     state.cwds.insert(sid, cwd);
                 }
                 state.records = parsed.records;
-                state.offset = size;
+                state.offset = stamp.len as i64;
+                state.stamp = Some(stamp);
                 if index_history {
                     self.history.update(&key, state, &self.metadata, 0, true);
                 }
@@ -1728,30 +1559,16 @@ impl AnalyticsState {
                 break;
             }
             let db_path = home.join(".zcode").join("cli").join("db").join("db.sqlite");
-            if !db_path.is_file() {
-                continue;
+            match db_path.try_exists() {
+                Ok(false) => continue,
+                Err(_) => { self.failed_sources.insert(db_path); continue; }
+                Ok(true) => {}
             }
             let key = db_path.to_string_lossy().to_string();
-            if !self.files.contains_key(&key) {
-                self.files.insert(
-                    key.clone(),
-                    FileState {
-                        offset: 0,
-                        records: Vec::new(),
-                        source: Source::ZCode,
-                        origin: origin(Source::ZCode, &db_path),
-                        native_id: String::new(),
-                        quota_account: accounts.for_home(Source::ZCode, &home),
-                        cwds: HashMap::new(),
-                        pending_llm_ms: 0,
-                        codex_boundary_ms: 0,
-                        pending_span_secs: 0.0,
-                        live_usage: None,
-                        current_model: String::new(),
-                    },
-                );
+            self.files.entry(key.clone()).or_insert_with(|| {
                 dirty = true;
-            }
+                FileState::new(Source::ZCode, accounts.for_home(Source::ZCode, home), origin(Source::ZCode, &db_path))
+            });
             let previous = self.files[&key].offset;
             let replay = index_history && !self.history.matches(&key, previous);
             let watermark = if replay { 0 } else { previous };
@@ -1810,6 +1627,7 @@ impl AnalyticsState {
                         "[analytics] zcode db scan failed ({}): {err}",
                         db_path.display()
                     );
+                    self.failed_sources.insert(db_path);
                 }
             }
         }

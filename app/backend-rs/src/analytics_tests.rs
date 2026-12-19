@@ -1452,7 +1452,7 @@ fn full_native_ids_and_launcher_metadata_are_scoped_by_client_and_home() {
     write_file(&named.join(format!("sessions/rollout-2026-10-15T11-02-07-{first}.jsonl")), &[cx_token_count(&iso, 30)]);
     write_file(&named.join(format!("sessions/rollout-2026-10-15T11-02-07-{other}.jsonl")), &[cx_token_count(&iso, 40)]);
     std::fs::create_dir_all(homes[1].join(".config/ai-usage-monitor/codex-accounts/_default-original")).unwrap();
-    let discovered = crate::named_agent_dirs(&homes[1], "codex");
+    let discovered = crate::named_agent_dirs(&homes[1], "codex", &mut 0);
     assert_eq!(discovered, [named]);
     codex.extend(discovered);
     let mut engine = AnalyticsState::default();
@@ -1536,6 +1536,7 @@ fn pi_uses_only_per_request_account_evidence_and_keeps_unassigned_activity() {
     assert_eq!(tokens(&engine, "default"), 0);
     assert_eq!(tokens(&engine, "work"), 10);
     assert_eq!(tokens(&engine, ""), 48);
+    assert_eq!(engine.unassigned_tokens("codex", now - 60, now), 38);
     assert_eq!(engine.rolling_quota_tokens_for_account("kimi", now-60, now, "work"), 5);
     let mut writer = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
     let next = request("openai-codex", "assistant", Some("personal"), 30, "stop").to_string();
@@ -1578,4 +1579,48 @@ fn large_live_session_keeps_recent_turns_before_the_last_four_megabytes() {
     let mut live = AnalyticsState::default();
     live.scan_live_full(&[], &[], &[], &[], &[], &[], &[root], now);
     assert_eq!(live.rolling_quota_tokens_for_account("kimi", now-60, now, "owner"), 20);
+}
+
+#[test]
+fn same_size_rewrite_and_regrowth_replay_the_log_and_the_daily_index() {
+    let root = tempfile_dir().join(".kimi-code");
+    let log = root.join("sessions/session_a/wire.jsonl");
+    let now = chrono::Local::now();
+    let msg = |n| kimi_line(now.timestamp()-5, "kimi", n, 0, 0, 0);
+    let scan = |s: &mut AnalyticsState| s.scan(std::slice::from_ref(&root), &[], &[], now.timestamp());
+    let mut state = AnalyticsState::default();
+    write_file(&log, &[msg(111)]);
+    assert!(scan(&mut state));
+    let before = log.metadata().unwrap();
+    write_file(&log, &[msg(222)]);
+    std::fs::File::options().write(true).open(&log).unwrap().set_modified(
+        before.modified().unwrap() + std::time::Duration::from_secs(1)
+    ).unwrap();
+    assert_eq!(log.metadata().unwrap().len(), before.len());
+    assert!(scan(&mut state));
+    assert_eq!(state.rolling_quota_tokens("kimi", now.timestamp()-10), 222);
+    write_file(&log, &[msg(333), msg(444)]);
+    assert!(scan(&mut state));
+    assert_eq!(state.rolling_quota_tokens("kimi", now.timestamp()-10), 777);
+    let page = crate::analytics::Page::parse(&std::collections::HashMap::from([("page".into(), "1".into())])).unwrap();
+    let period = crate::analytics::Period { start: None, end: now.date_naive() };
+    assert_eq!(state.history_report(period, Some(&page), "all", now, "monday")["session_total"], 777);
+    assert!(!scan(&mut state));
+}
+
+#[test]
+fn missing_optional_root_is_ok_but_unreadable_sources_mark_partial_and_recover() {
+    let root = tempfile_dir().join(".kimi-code");
+    let mut state = AnalyticsState::default();
+    let scan = |s: &mut AnalyticsState| s.scan(std::slice::from_ref(&root), &[], &[], 1_789_000_000);
+    scan(&mut state);
+    assert!(state.failed_sources.is_empty());
+    write_file(&root.join("sessions"), &["not a directory".into()]);
+    scan(&mut state);
+    assert_eq!(state.failed_sources.len(), 1);
+    std::fs::rename(root.join("sessions"), root.join("bad-source.txt")).unwrap();
+    write_file(&root.join("sessions/session_a/wire.jsonl"), &[kimi_line(1_789_000_000, "kimi", 100, 0, 0, 0)]);
+    scan(&mut state);
+    assert!(state.failed_sources.is_empty());
+    assert_eq!(state.rolling_quota_tokens("kimi", 1_788_000_000), 100);
 }
