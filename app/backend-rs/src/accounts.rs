@@ -460,8 +460,8 @@ pub fn api_key(profile: &AccountProfile) -> Result<String, String> {
     }
     let display = provider.display_name();
     let path = credential_path(profile).ok_or_else(|| match provider {
-        Provider::Glm if profile.is_default => "GLM_API_KEY not set; export it, write it to ~/.glm/credentials.json, or pass --glm-key".into(),
-        Provider::Deepseek if profile.is_default => "DEEPSEEK_API_KEY not set; export it, write it to ~/.deepseek/credentials.json, or pass --deepseek-key".into(),
+        Provider::Glm if profile.is_default => "GLM_API_KEY not set. Add the key in Settings or ~/.glm/credentials.json.".into(),
+        Provider::Deepseek if profile.is_default => "DEEPSEEK_API_KEY not set. Add the key in Settings or ~/.deepseek/credentials.json.".into(),
         _ => format!("{display} credentials not found for {}; configure this account's API key", profile.label),
     })?;
     let data = read_json(&path)?;

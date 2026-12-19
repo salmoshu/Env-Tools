@@ -269,6 +269,7 @@ impl AnalyticsState {
     /// 滚动窗口 token 汇总（额度估算用）：cutoff_ts（秒）起的
     /// input+output+cache_read+cache_creation 总量，按配额厂商归因
     ///（见 quota_provider_of）。
+    #[cfg(test)]
     pub fn rolling_quota_tokens(&self, provider: &str, cutoff_ts: i64) -> i64 {
         self.rolling_quota_tokens_for_account(provider, cutoff_ts, i64::MAX, "")
     }
@@ -324,6 +325,7 @@ fn count_field(usage: &serde_json::Value, key: &str) -> i64 {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn parse_kimi_line(line: &str) -> Option<TurnRecord> {
     parse_kimi_line_with_pending(line, 0)
 }
@@ -1113,6 +1115,7 @@ impl AnalyticsState {
     /// 文件截断重写时丢弃该文件旧记录从头统计；文件消失时保留历史记录
     /// （offset 置 -1），同路径再次出现时替换，避免重复统计。
     /// kimi/codex 各自接受多个家目录（本机 + WSL UNC），会话按绝对路径天然合并。
+    #[cfg(test)]
     pub fn scan(
         &mut self,
         kimi_homes: &[PathBuf],
@@ -1125,6 +1128,7 @@ impl AnalyticsState {
 
     /// scan 的全源版本：omp、Kimi Work 家目录一并接收；Work 仅来自本机，
     /// 复用 Kimi 的 wire.jsonl 解析，但独立归 kimi-work agent。
+    #[cfg(test)]
     pub fn scan_all(
         &mut self,
         kimi_homes: &[PathBuf],
@@ -1173,6 +1177,7 @@ impl AnalyticsState {
     }
 
     /// 独立速率流仅跟踪最近活跃的日志。它不写历史缓存，也不重复扫整段旧会话。
+    #[cfg(test)]
     pub fn scan_live(
         &mut self,
         kimi_homes: &[PathBuf],
