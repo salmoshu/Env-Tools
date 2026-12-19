@@ -4,30 +4,53 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
 
 jobs:
   test:
-    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-2022]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+      - name: Check VERSION, package.json, Cargo.toml and Cargo.lock
+        run: node app/scripts/verify-release.mjs
+      - name: Check all PowerShell entrypoints, simulated deployments and installer recovery
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: ./scripts/check-windows.ps1
+      - name: Check all Bash entrypoints, wrappers and simulated Linux deployments
+        if: runner.os == 'Linux'
+        run: bash scripts/check-linux.sh
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: app/backend-rs
-      - name: Rust build & tests (env-tools-api)
+      - name: Rust tests including update rollback
         working-directory: app/backend-rs
-        run: cargo test --release
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 11
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - name: Renderer build (vite)
+        run: cargo test --locked --release -- --test-threads=1
+      - name: Install locked renderer dependencies
         working-directory: app
-        run: |
-          pnpm install
-          pnpm exec vite build
-          pnpm test
-      - name: Shell syntax check (bash entrypoints)
-        run: for f in scripts/setup.sh scripts/tools.sh; do bash -n "$f"; done
+        run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Check TypeScript interfaces
+        working-directory: app
+        run: pnpm run typecheck
+      - name: Node regression tests
+        working-directory: app
+        run: pnpm test
+      - name: Build production renderer
+        working-directory: app
+        run: pnpm run build
+      - name: Exercise the dashboard, platform-specific tools, disk sampling and previews
+        run: node app/scripts/smoke-renderer.mjs app/dist ${{ runner.os == 'Linux' && 'linux' || 'windows' }}

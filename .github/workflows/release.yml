@@ -5,20 +5,29 @@ on:
     tags: ["v*"]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+
   agent-linux:
+    needs: [checks]
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Require the pushed tag to match the checked source
+        run: node app/scripts/verify-release.mjs --tag "$GITHUB_REF_NAME"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: app/backend-rs
       - name: Build linux agent binary
         working-directory: app/backend-rs
-        run: cargo build --release
+        run: cargo build --release --locked
       - uses: actions/upload-artifact@v4
         with:
           name: agent-linux
@@ -39,16 +48,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: app/backend-rs
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 11
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
 
       - name: Build Rust agent (native backend)
         working-directory: app/backend-rs
-        run: cargo build --release
+        run: cargo build --release --locked
 
       - name: Download linux agent (for WSL bootstrap from Windows)
         if: matrix.platform == 'win32'
@@ -64,7 +73,7 @@ jobs:
       - name: Build renderer
         working-directory: app
         run: |
-          pnpm install
+          pnpm install --frozen-lockfile
           pnpm exec vite build
 
       - name: Package (linux)
@@ -81,6 +90,13 @@ jobs:
           node scripts/package.mjs --platform win32 --out release --linux-agent (Resolve-Path ../agent-linux/env-tools-api).Path
           if (-not (Test-Path "release/*.exe")) { throw "setup exe missing after packaging" }
 
+      - name: Check packaged resources and start the offline desktop (Linux)
+        if: matrix.platform == 'linux'
+        run: xvfb-run -a node app/scripts/verify-release.mjs --platform linux --package app/release/Env-Tools-linux-x64 --smoke
+      - name: Check packaged resources and start the offline desktop (Windows)
+        if: matrix.platform == 'win32'
+        run: node app/scripts/verify-release.mjs --platform win32 --package app/release/Env-Tools-win32-x64 --smoke
+
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
@@ -91,33 +107,29 @@ jobs:
             app/release/*.exe
 
   release:
-    needs: [build]
+    needs: [checks, build]
     runs-on: ubuntu-22.04
+    permissions:
+      contents: write
     steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
       - uses: actions/download-artifact@v4
         with:
+          pattern: pkg-*
           path: artifacts
-      - name: Generate latest.json (auto-update feed)
-        working-directory: artifacts
-        shell: bash
-        run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          WIN_FILE=$(ls pkg-win32/*setup*.exe | xargs -n1 basename)
-          LIN_FILE=$(ls pkg-linux/*.tar.gz | xargs -n1 basename)
-          WIN_SHA=$(sha256sum "pkg-win32/$WIN_FILE" | cut -d' ' -f1)
-          LIN_SHA=$(sha256sum "pkg-linux/$LIN_FILE" | cut -d' ' -f1)
-          cat > latest.json <<EOF
-          {
-            "version": "$VERSION",
-            "files": {
-              "win32": { "name": "$WIN_FILE", "sha256": "$WIN_SHA", "installer": true },
-              "linux": { "name": "$LIN_FILE", "sha256": "$LIN_SHA" }
-            }
-          }
-          EOF
-          cat latest.json
+      - name: Verify assets and generate latest.json and SHA256SUMS
+        run: node app/scripts/verify-release.mjs --tag "$GITHUB_REF_NAME" --artifacts artifacts
       - name: Create GitHub release
         uses: softprops/action-gh-release@v2
         with:
-          files: artifacts/**/*
+          fail_on_unmatched_files: true
+          files: |
+            artifacts/pkg-win32/*.exe
+            artifacts/pkg-win32/*.zip
+            artifacts/pkg-linux/*.tar.gz
+            artifacts/latest.json
+            artifacts/SHA256SUMS
           generate_release_notes: true

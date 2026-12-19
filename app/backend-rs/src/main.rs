@@ -1135,7 +1135,7 @@ async fn main() {
     // 固定动作提权助手：只执行 Jharu 白名单中的清理、启动项和系统空间动作。
     let process_args: Vec<String> = std::env::args().collect();
     if process_args.get(1).map(String::as_str) == Some("--version") {
-        println!("env-tools-api {}", env!("CARGO_PKG_VERSION"));
+        println!("env-tools-api {}", APP_VERSION);
         return;
     }
     if let Some(code) = cleaning::helper_main(&process_args) {
