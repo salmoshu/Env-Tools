@@ -1,4 +1,4 @@
-# Shared by the standalone installer and the AI tools bootstrap.
+﻿# Shared by the standalone installer and the AI tools bootstrap.
 function Get-NodeRuntime([string]$Node = 'node.exe', [string]$Npm = 'npm.cmd') {
     if (!$Node -or !$Npm) { return $null }
     try {

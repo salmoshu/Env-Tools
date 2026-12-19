@@ -730,7 +730,8 @@ function currentOsLabel() {
 }
 
 const { loadConnections, resolveTargetAgent } = require("./sshTargets.js").registerTargets({
-  ipcMain, app, IS_WSL, currentOsLabel, hasBackend: () => Boolean(backendPort), findLinuxAgentBinary, fetchWithTimeout,
+  ipcMain, app, currentOsLabel, hasBackend: () => Boolean(backendPort), findLinuxAgentBinary, fetchWithTimeout,
+  listDistros: process.platform === "win32" && !WSL_BACKEND ? listWslDistroNames : null,
 });
 
 ipcMain.handle("get-usage", async (_event, targetId) => {

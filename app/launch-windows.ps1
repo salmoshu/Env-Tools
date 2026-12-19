@@ -79,7 +79,7 @@ function Get-WslSourceInfo([string]$Path) {
     $plainPath = $Path -replace '^Microsoft\.PowerShell\.Core\\FileSystem::', ''
     $match = [regex]::Match(
         $plainPath,
-        '^\\(?:wsl\.localhost|wsl\$)\\(?<distro>[^\\]+)\\(?<path>.*)$',
+        '^\\\\(?:wsl\.localhost|wsl\$)\\(?<distro>[^\\]+)\\(?<path>.*)$',
         [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
     )
     if (-not $match.Success) {
@@ -87,8 +87,18 @@ function Get-WslSourceInfo([string]$Path) {
     }
     return @{
         Distro = $match.Groups['distro'].Value
-        LinuxPath = '/' + ($match.Groups['path'].Value -replace '\\', '/')
+        LinuxPath = '/' + ($match.Groups['path'].Value -replace '\\', '/').TrimEnd('/')
     }
+}
+
+function Copy-LauncherApp([string]$Source, [string]$Target) {
+    foreach ($folder in @("electron", "dist")) {
+        $src = Join-Path $Source $folder
+        $dst = Join-Path $Target $folder
+        New-Item -ItemType Directory -Force -Path $dst | Out-Null
+        Get-ChildItem -LiteralPath $src -Force | Copy-Item -Destination $dst -Recurse -Force
+    }
+    Copy-Item -LiteralPath (Join-Path $Source "package.json") -Destination $Target -Force
 }
 
 function Install-StartMenuShortcut(
@@ -134,30 +144,21 @@ try {
         throw "WSL is not installed. This app currently requires the Env-Tools backend in WSL."
     }
 
-    $sourceInfo = Get-WslSourceInfo $SourceDir
-    if (-not $Distro) {
-        $Distro = $sourceInfo.Distro
+    if (-not $Distro -or -not $MonitorScript) {
+        $sourceInfo = Get-WslSourceInfo $SourceDir
+        if (-not $Distro) { $Distro = $sourceInfo.Distro }
+        if (-not $MonitorScript) {
+            $MonitorScript = "$($sourceInfo.LinuxPath -replace '/app$', '')/app/backend-rs/Cargo.toml"
+        }
     }
-    if (-not $MonitorScript) {
-        $MonitorScript = "$($sourceInfo.LinuxPath -replace '/app$', '')/app/backend-rs/Cargo.toml"
+    $repo = $MonitorScript -replace '/(?:app/backend-rs/Cargo\.toml|linux/ai-tools/usage-monitor/usage_monitor\.py)$', ''
+    if ($repo -eq $MonitorScript -or !$repo.StartsWith('/')) { throw 'Invalid WSL backend anchor.' }
+    wsl.exe -d $Distro --exec test -x "$repo/app/backend-rs/target/release/env-tools-api"
+    if ($LASTEXITCODE -ne 0) {
+        throw "Check WSL distribution '$Distro' and build the backend in '$repo/app/backend-rs' with cargo build --locked --release."
     }
-
-    $installedDistros = @(wsl.exe --list --quiet 2>$null) -replace "`0", "" | ForEach-Object { $_.Trim() } | Where-Object { $_ }
-    if ($installedDistros -notcontains $Distro) {
-        throw "WSL distro '$Distro' is not installed. Installed distros: $($installedDistros -join ', ')"
-    }
-
-    New-Item -ItemType Directory -Force -Path $appDir | Out-Null
-
-    # 同步应用文件：Electron 主进程 + React 构建产物（dist/ 随仓库提交，无需
-    # Windows 侧再构建）+ 静态资源
-    foreach ($folder in @("electron", "dist")) {
-        $src = Join-Path $SourceDir $folder
-        $dst = Join-Path $appDir $folder
-        New-Item -ItemType Directory -Force -Path $dst | Out-Null
-        Get-ChildItem -LiteralPath $src -Force | Copy-Item -Destination $dst -Recurse -Force
-    }
-    Copy-Item -LiteralPath (Join-Path $SourceDir "package.json") -Destination $appDir -Force
+    $env:ELECTRON_RUN_AS_NODE = $null
+    Copy-LauncherApp $SourceDir $appDir
 
     $sourcePackage = Join-Path $SourceDir "package.json"
     $runtimePackage = Join-Path $runtimeDir "package.json"
@@ -237,7 +238,7 @@ try {
     $env:AI_USAGE_MONITOR_WSL_DISTRO = $Distro
     $env:ENV_TOOLS_WSL_REPO_MARK = $MonitorScript
     Write-LauncherLog "Launching native Electron (distro=$Distro, script=$MonitorScript)"
-    Start-Process -FilePath $electronPath -ArgumentList @($appDir) -WorkingDirectory $appDir
+    Start-Process -FilePath $electronPath -ArgumentList @('"' + $appDir + '"') -WorkingDirectory $appDir
 } catch {
     Show-LauncherError $_.Exception.Message
     exit 1

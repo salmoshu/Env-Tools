@@ -91,3 +91,19 @@ test("远程账号历史走当前连接，保存失败不能误报已记录", as
   assert.equal(result.historyError, "history_write_failed");
   assert.equal(result.tokens, 42);
 });
+
+test("目标列表复用已解码的发行版名，Linux 后端不提供不可读的 Windows 发行版", async () => {
+  const { registerTargets } = await import("../electron/sshTargets.js");
+  function targets(listDistros) {
+    const handlers = {};
+    registerTargets({
+      ipcMain: { handle: (name, fn) => { handlers[name] = fn; } },
+      app: { on() {} }, listDistros, currentOsLabel: () => "Local", hasBackend: () => true,
+    });
+    return handlers["list-targets"]();
+  }
+  const win = await targets(async () => ["发行版 A", "docker-desktop", "Ubuntu"]);
+  assert.deepEqual(win.targets.map(t => t.id), ["aggregate", "local", "wsl:发行版 A", "wsl:Ubuntu"]);
+  const linux = await targets(null);
+  assert.ok(linux.targets.every(t => t.kind !== "wsl" && !t.label.includes("WSL")));
+});

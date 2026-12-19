@@ -3,7 +3,7 @@ const fs = require("node:fs");
 const { spawn } = require("node:child_process");
 const { connections, migrateConnections } = require("./targets.js");
 
-function registerTargets({ ipcMain, app, IS_WSL, currentOsLabel, hasBackend, findLinuxAgentBinary, fetchWithTimeout }) {
+function registerTargets({ ipcMain, app, listDistros, currentOsLabel, hasBackend, findLinuxAgentBinary, fetchWithTimeout }) {
   // --- SSH 远端目标（v0.5.0） ---------------------------------------------------
   // 连接定义持久化在 userData/connections.json；自举 = scp agent 二进制 +
   // ssh 启动（随机 token），日常经本地端口转发访问远端 agent。Tools 安装/升级
@@ -200,23 +200,12 @@ function registerTargets({ ipcMain, app, IS_WSL, currentOsLabel, hasBackend, fin
     // v0.7.1：汇总目标置顶且为默认；本机目标带操作系统名（Win11 探测）；
     // WSL 目标改走后端 UNC 直读，无需 linux agent。
     const targets = [
-      { id: "aggregate", label: "Local + WSL", kind: "aggregate", ready: hasBackend() },
+      { id: "aggregate", label: listDistros ? "Local + WSL" : currentOsLabel(), kind: "aggregate", ready: hasBackend() },
       { id: "local", label: currentOsLabel(), kind: "local", os: currentOsLabel(), ready: hasBackend() },
     ];
-    if (process.platform === "win32" || IS_WSL) {
+    if (listDistros) {
       try {
-        const raw = await new Promise((resolve) => {
-          const child = spawn("wsl.exe", ["--list", "--quiet"], { stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
-          let out = "";
-          child.stdout.on("data", (d) => (out += String(d)));
-          child.on("error", () => resolve(""));
-          child.on("close", () => resolve(out));
-          setTimeout(() => resolve(out), 8000);
-        });
-        const distros = raw
-          .replace(/\0/g, "")
-          .split("\n")
-          .map((line) => line.trim())
+        const distros = (await listDistros())
           // Docker's internal WSL distros aren't agent data sources.
           .filter((name) => name && !/^docker-desktop(?:-data)?$/i.test(name));
         for (const distro of distros) {

@@ -76,7 +76,9 @@ export function verifyPackage(dir, platform, version, smoke) {
   if (!smoke) return;
   assert.equal(process.platform, platform, "Smoke test requires a native runner");
   const invoke = (command, args) => {
-    const r = spawnSync(command, args, { cwd: dir, encoding: "utf8", windowsHide: true, timeout: 50000 });
+    const env = { ...process.env };
+    delete env.ELECTRON_RUN_AS_NODE;
+    const r = spawnSync(command, args, { cwd: dir, env, encoding: "utf8", windowsHide: true, timeout: 50000 });
     if (r.error) throw r.error;
     assert.equal(r.status, 0, [command, r.stdout, r.stderr].join("\n"));
     return r.stdout.trim();

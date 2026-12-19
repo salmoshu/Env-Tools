@@ -1,9 +1,11 @@
-# Windows PowerShell 5.1, no Pester or administrator rights required.
+﻿# Windows PowerShell 5.1, no Pester or administrator rights required.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $files = @(git -C $root ls-files -- '*.ps1')
 if ($LASTEXITCODE -ne 0 -or !$files.Count) { throw 'No PowerShell scripts found' }
 foreach ($file in $files) {
+    $bytes = [IO.File]::ReadAllBytes((Join-Path $root $file))
+    if (($bytes[0..2] -join ',') -ne '239,187,191') { throw "UTF-8 BOM missing from $file" }
     $errorsFound = $null
     $tree = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $root $file), [ref]$null, [ref]$errorsFound)
     if ($errorsFound) { throw "$file $errorsFound" }
@@ -289,3 +291,33 @@ Write-Host 'Verified ZCode download, exit and version checks and KDesk snapshot 
     }
 }
 Write-Host 'Verified install migration, startup rollback, updates and both uninstall modes.'
+
+# A source launcher needs a full UNC path, including both leading backslashes.
+& {
+    . (Get-ScriptFunctions 'app/launch-windows.ps1' @('Get-WslSourceInfo', 'Copy-LauncherApp'))
+    foreach ($prefix in @('\\wsl.localhost\', 'Microsoft.PowerShell.Core\FileSystem::\\wsl$\')) {
+        $info = Get-WslSourceInfo ($prefix + '测试 发行版\home\user\项目 A\app\')
+        if ($info.Distro -ne '测试 发行版' -or $info.LinuxPath -ne '/home/user/项目 A/app') {
+            throw 'WSL UNC decoding failed'
+        }
+    }
+    $tmp = Join-Path ([IO.Path]::GetTempPath()) ("envtools-launch-" + [guid]::NewGuid().ToString('N'))
+    try {
+        $source = Join-Path $root 'app'
+        Copy-LauncherApp $source $tmp
+        foreach ($dir in @('electron','dist')) {
+            foreach ($file in Get-ChildItem -LiteralPath (Join-Path $source $dir) -File -Recurse) {
+                $copy = Join-Path $tmp $file.FullName.Substring($source.Length + 1)
+                if ((Get-FileHash -LiteralPath $copy).Hash -ne (Get-FileHash -LiteralPath $file.FullName).Hash) {
+                    throw "Missing or stale launcher asset $copy"
+                }
+            }
+        }
+    } finally {
+        if ((Split-Path -Parent $tmp) -eq [IO.Path]::GetTempPath().TrimEnd('\') -and
+            (Split-Path -Leaf $tmp) -match '^envtools-launch-[a-f0-9]{32}$' -and (Test-Path -LiteralPath $tmp)) {
+            Remove-Item -LiteralPath $tmp -Recurse -Force
+        }
+    }
+}
+Write-Host "Verified WSL launcher UNC paths and full renderer and Electron copies."

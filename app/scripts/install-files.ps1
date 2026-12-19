@@ -1,4 +1,4 @@
-# Invoked from the NSIS private plugin directory. Deploy only named package
+﻿# Invoked from the NSIS private plugin directory. Deploy only named package
 # files, roll back on failed startup, and never recursively delete an install
 # root. The installer and uninstaller run as the signed-in user.
 [CmdletBinding()]
@@ -68,7 +68,9 @@ function Test-ExistingBuild([string]$Root) {
 
 function Assert-InstalledBuild([string]$Root) {
     $exe = Get-ProgramPath $Root 'Env-Tools.exe'
+    $env:ELECTRON_RUN_AS_NODE = $null
     $process = Start-Process -FilePath $exe -ArgumentList '--envtools-smoke' -WindowStyle Hidden -PassThru -WorkingDirectory $Root
+    [void]$process.Handle
     if (!$process.WaitForExit(45000)) {
         $process.Kill()
         [void]$process.WaitForExit(5000)
@@ -139,12 +141,16 @@ function Install-ProgramFiles([string]$Payload, [string]$Root, [string]$OldRoot)
         foreach ($entry in $files) {
             $target = Get-ProgramPath $Root $entry.name
             [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
+            $stream = [IO.File]::Open($target, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
             $written.Add($target)
-            [IO.File]::Copy((Get-ProgramPath $Payload $entry.name), $target, $false)
+            try {
+                $sourceStream = [IO.File]::OpenRead((Get-ProgramPath $Payload $entry.name))
+                try { $sourceStream.CopyTo($stream) } finally { $sourceStream.Dispose() }
+            } finally { $stream.Dispose() }
             if ((Get-FileHash -LiteralPath $target).Hash -ne $entry.sha256) { throw "Copy verification failed: $target" }
         }
-        $written.Add($manifest)
         [IO.File]::Copy($payloadManifest, $manifest, $false)
+        $written.Add($manifest)
         Assert-InstalledBuild $Root
     } catch {
         $failure = $_.Exception.Message
