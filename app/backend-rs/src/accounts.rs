@@ -175,7 +175,7 @@ fn default_label(config: &Value) -> String {
         .to_string()
 }
 
-fn valid_account_id(value: &str) -> bool {
+pub(crate) fn valid_account_id(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 64
         && value

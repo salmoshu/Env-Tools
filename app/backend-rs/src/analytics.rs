@@ -9,9 +9,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use chrono::{DateTime, Datelike, Local, TimeZone, Timelike};
 
 mod daily;
+mod origins;
+use origins::{origin, session_key, Metadata};
 pub(crate) mod launchers;
 pub use daily::{Page, Period};
-pub(crate) use launchers::{is_generic_work_dir, launcher_sessions, LauncherSessions};
+pub(crate) use launchers::{is_generic_work_dir, LauncherSessions};
 
 pub const RECORD_RETENTION_DAYS: i64 = 400;
 pub const SESSION_CAP: usize = 500;
@@ -22,7 +24,6 @@ pub const AGENTS: [&str; 8] = [
 pub const ACTIVE_WINDOW_SECS: i64 = 86_400;
 const LIVE_DISCOVERY_PERIOD: Duration = Duration::from_secs(15);
 const LIVE_LOOKBACK_SECS: i64 = 2 * ACTIVE_WINDOW_SECS;
-const LIVE_INITIAL_TAIL_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Source {
@@ -63,6 +64,10 @@ pub struct TurnRecord {
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct FileState {
+    #[serde(default)]
+    origin: String,
+    #[serde(default)]
+    native_id: String,
     /// 已解析到的字节位置；-1 表示文件已消失（记录保留，避免历史缩水）。
     /// zcode 数据源（SQLite）下语义为 model_usage 的 rowid 水位
     pub offset: i64,
@@ -105,10 +110,7 @@ pub struct AnalyticsState {
     recent_only: bool,
     retry_save: bool,
     pub files: HashMap<String, FileState>,
-    /// kimi session_index.jsonl：session_id → 工作目录（每次扫描重新读取）
-    pub session_index: HashMap<String, String>,
-    session_labels: HashMap<String, String>,
-    launchers: LauncherSessions,
+    metadata: Metadata,
     scanned: bool,
     /// 上次扫描的秒级时间戳：节流窗内跳过重扫（WSL/聚合走 9P，全量 stat 20s+）；
     /// /api/cache-clear 置 0 以强制重扫
@@ -140,11 +142,20 @@ struct ScanCache {
 // 回退墙钟口径），触发一次冷扫重建
 // v5：请求级配额账号归因，旧文件级 default/OMP 数据需重扫。
 // v6：新增 DeepSeek Harness（dsh）会话源，旧缓存缺该来源。
-const SCAN_CACHE_VERSION: u32 = 6;
+// v7：完整原生会话 ID、来源隔离和请求级账号证据。旧日索引仍保留已消失日志的历史。
+const SCAN_CACHE_VERSION: u32 = 7;
 
 impl AnalyticsState {
+    #[cfg(test)]
     pub fn set_launcher_sessions(&mut self, sessions: LauncherSessions) {
-        self.launchers = sessions;
+        self.metadata.set_homes(vec![(PathBuf::new(), std::sync::Arc::new(sessions))]);
+    }
+
+    pub fn set_launcher_homes(&mut self, homes: &[PathBuf]) {
+        if self.recent_only { return; }
+        self.metadata.set_homes(homes.iter().map(|home| {
+            (home.clone(), launchers::launcher_sessions(home))
+        }).collect());
     }
 
     /// Quota engines use a separate scan cache for recent reset windows.
@@ -434,27 +445,9 @@ fn usage_fingerprint(record: &TurnRecord) -> [i64; 4] {
     [record.input, record.output, record.cache_read, record.cache_creation]
 }
 
+#[cfg(test)]
 pub(crate) fn parse_codex_meta_cwd(line: &str) -> Option<String> {
-    if !line.contains("\"session_meta\"") {
-        return None;
-    }
-    let rec: serde_json::Value = serde_json::from_str(line).ok()?;
-    let payload = rec.get("payload")?;
-    // 两种实际存在的格式：CLI 新版 payload.type == "session_meta"；
-    // CLI 旧版 / Zed 写的是顶层 type == "session_meta"，cwd 直接在 payload 里
-    let is_meta = rec.get("type").and_then(|v| v.as_str()) == Some("session_meta")
-        || payload.get("type").and_then(|v| v.as_str()) == Some("session_meta");
-    if !is_meta {
-        return None;
-    }
-    let cwd = payload
-        .get("cwd")
-        .or_else(|| rec.get("cwd"))
-        .and_then(|v| v.as_str())?;
-    if cwd.is_empty() {
-        return None;
-    }
-    Some(cwd.to_string())
+    origins::codex_meta(line)?.1
 }
 
 // --- OMP Coding Agent（~/.omp/agent/sessions/**.jsonl）-----------------------
@@ -776,15 +769,6 @@ fn is_main_agent_file(path_key: &str, source: Source) -> bool {
         .unwrap_or(false)
 }
 
-fn codex_default_session_id(path: &Path) -> String {
-    let stem = path
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_default();
-    let tail = stem.rsplit('-').next().unwrap_or(&stem).to_string();
-    format!("codex-{tail}")
-}
-
 fn wire_files(root: &Path, selector: impl Fn(&str) -> bool) -> Vec<PathBuf> {
     let mut files = Vec::new();
     let mut stack = vec![root.to_path_buf()];
@@ -809,46 +793,6 @@ fn wire_files(root: &Path, selector: impl Fn(&str) -> bool) -> Vec<PathBuf> {
 fn recent_modified(path: &Path, cutoff: i64) -> bool {
     path.metadata().and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH)
         .duration_since(UNIX_EPOCH).is_ok_and(|age| age.as_secs() as i64 >= cutoff)
-}
-
-/// 只读现有日志末尾，不把一个运行数天的会话重新从头解析。
-fn live_initial_offset(path: &Path) -> i64 {
-    use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
-    let Ok(mut file) = std::fs::File::open(path) else { return 0 };
-    let start = file.metadata().map(|m| m.len().saturating_sub(LIVE_INITIAL_TAIL_BYTES)).unwrap_or(0);
-    if start == 0 || file.seek(SeekFrom::Start(start)).is_err() {
-        return 0;
-    }
-    let mut skip = Vec::new();
-    let count = BufReader::new(file.take(LIVE_INITIAL_TAIL_BYTES)).read_until(b'\n', &mut skip).unwrap_or(0);
-    (start + count as u64) as i64
-}
-
-fn live_log_context(path: &Path, source: Source) -> Option<(Option<String>, Option<String>, String)> {
-    use std::io::{BufRead, BufReader, Read};
-    if !matches!(source, Source::Codex | Source::Omp | Source::Pi) {
-        return None;
-    }
-    let header = BufReader::new(std::fs::File::open(path).ok()?.take(128 * 1024));
-    let mut cwd = None;
-    let mut model = String::new();
-    for line in header.lines().map_while(Result::ok) {
-        if source == Source::Pi {
-            let (id, cwd) = pi_header(&line)?;
-            return Some((Some(id), Some(cwd), model));
-        }
-        if source == Source::Omp {
-            cwd = parse_omp_session_cwd(&line);
-            break;
-        }
-        if cwd.is_none() {
-            cwd = parse_codex_meta_cwd(&line);
-        }
-        if let Some(next_model) = codex_model(&line) {
-            model = next_model;
-        }
-    }
-    Some((None, cwd, model))
 }
 
 /// 读取自 offset 起新增的完整行文本（末尾未换行的半截行留待下次）。
@@ -1263,6 +1207,7 @@ struct Bucket {
 #[derive(Default)]
 struct SessionRow {
     sid: String,
+    key: String,
     project: String,
     work_dir: String,
     /// 产生该会话的 CLI（kimi/kimi-work/codex/zcode/omp），用于 agent/model 展示
@@ -1365,6 +1310,7 @@ fn token_rate(output: i64, seconds: f64) -> Option<f64> {
 #[derive(Default)]
 struct ActiveSessionRow {
     sid: String,
+    key: String,
     project: String,
     work_dir: String,
     cli: &'static str,
@@ -1508,18 +1454,7 @@ impl AnalyticsState {
         let mut dirty = !self.scanned || self.retry_save;
         self.scanned = true;
         if discover {
-            self.session_index.clear();
-            for home in kimi_homes.iter().chain(kimi_work_homes.iter()) {
-                self.session_index.extend(load_session_index(home));
-            }
-            for (sid, dir) in &self.launchers.dirs {
-                self.session_index.entry(sid.clone()).and_modify(|current| {
-                    if is_generic_work_dir(current) {
-                        current.clone_from(dir);
-                    }
-                }).or_insert_with(|| dir.clone());
-            }
-            self.session_labels.clone_from(&self.launchers.labels);
+            self.metadata.clear();
         }
 
         let mut sources: Vec<(Source, PathBuf, String, fn(&Path) -> String, fn(&str) -> bool)> = Vec::new();
@@ -1546,7 +1481,7 @@ impl AnalyticsState {
                 Source::Codex,
                 home.join("sessions"),
                 quota_account_for_home(Source::Codex, home),
-                codex_default_session_id as fn(&Path) -> String,
+                origins::codex_session_id as fn(&Path) -> String,
                 (|name: &str| name.starts_with("rollout-") && name.ends_with(".jsonl"))
                     as fn(&str) -> bool,
             ));
@@ -1572,6 +1507,8 @@ impl AnalyticsState {
 
         let mut seen = HashSet::new();
         for (source, root, quota_account, session_id_of, selector) in sources {
+            let origin = origin(source, &root);
+            if discover && !self.recent_only { self.metadata.register(source, &root, &origin); }
             let files = if discover {
                 wire_files(&root, selector).into_iter()
                     .filter(|p| !live || recent_modified(p, cutoff))
@@ -1589,26 +1526,21 @@ impl AnalyticsState {
                 }
                 let mut session_id = session_id_of(&wire);
                 if !self.files.contains_key(&key) {
-                    let offset = if live { live_initial_offset(&wire) } else { 0 };
-                    let mut cwds = HashMap::new();
-                    let (header_id, cwd, model) = (offset > 0).then(|| live_log_context(&wire, source))
-                        .flatten().unwrap_or_default();
-                    if let Some(cwd) = cwd {
-                        cwds.insert(header_id.unwrap_or_else(|| session_id.clone()), cwd);
-                    }
                     self.files.insert(
                         key.clone(),
                         FileState {
-                            offset,
+                            origin: origin.clone(),
+                            native_id: String::new(),
+                            offset: 0,
                             records: Vec::new(),
                             source,
                             quota_account: quota_account.clone(),
-                            cwds,
+                            cwds: HashMap::new(),
                             pending_llm_ms: 0,
                             codex_boundary_ms: 0,
                             pending_span_secs: 0.0,
                             live_usage: None,
-                            current_model: model,
+                            current_model: String::new(),
                         },
                     );
                     dirty = true;
@@ -1619,7 +1551,7 @@ impl AnalyticsState {
                     dirty = true;
                 }
                 let replay = state.offset < 0 || (index_history && state.offset > 0
-                    && !self.history.prepare_log(&key, state, &self.session_index, &self.session_labels, cutoff));
+                    && !self.history.prepare_log(&key, state, &self.metadata, cutoff));
                 let old_offset = if replay { 0 } else { state.offset };
                 let (text, new_offset, restarted) = read_new_lines(&wire, old_offset);
                 if (replay || old_offset > 0) && new_offset == 0 && !restarted {
@@ -1635,6 +1567,7 @@ impl AnalyticsState {
                 if restarted || replay {
                     state.records.clear();
                     state.cwds.clear();
+                    state.native_id.clear();
                     state.current_model.clear();
                     state.pending_llm_ms = 0;
                     state.codex_boundary_ms = 0;
@@ -1642,10 +1575,8 @@ impl AnalyticsState {
                     state.live_usage = None;
                     dirty = true;
                 }
-                if source == Source::Pi {
-                    if let Some(id) = state.cwds.keys().next() {
-                        session_id.clone_from(id);
-                    }
+                if !state.native_id.is_empty() {
+                    session_id.clone_from(&state.native_id);
                 }
                 let from = state.records.len();
                 for line in text.split('\n') {
@@ -1693,6 +1624,7 @@ impl AnalyticsState {
                         if source == Source::Pi {
                             if let Some((id, cwd)) = pi_header(line) {
                                 state.cwds.insert(id.clone(), cwd);
+                                state.native_id.clone_from(&id);
                                 session_id = id;
                                 dirty = true;
                             }
@@ -1717,9 +1649,14 @@ impl AnalyticsState {
                     if let Some(model) = codex_model(line) {
                         state.current_model = model;
                     }
-                    if let Some(cwd) = parse_codex_meta_cwd(line) {
-                        // rollout 文件与会话一一对应，统一用文件级会话 ID
-                        state.cwds.insert(session_id.clone(), cwd);
+                    if let Some((native_id, cwd)) = origins::codex_meta(line) {
+                        if let Some(id) = native_id {
+                            state.native_id.clone_from(&id);
+                            session_id = id;
+                        }
+                        if let Some(cwd) = cwd {
+                            state.cwds.insert(session_id.clone(), cwd);
+                        }
                         dirty = true;
                     }
                     // TPOT 口径：边界事件推进生成时段起点；
@@ -1761,7 +1698,7 @@ impl AnalyticsState {
                     }
                 }
                 if index_history && (replace || old_offset != new_offset) {
-                    self.history.update(&key, state, &self.session_index, &self.session_labels, from, replace);
+                    self.history.update(&key, state, &self.metadata, from, replace);
                 }
                 let before = state.records.len();
                 state
@@ -1784,6 +1721,8 @@ impl AnalyticsState {
         // 的语义相同）。会话文件通常很小，重放比误读压缩流可靠。
         for home in dsh_homes {
             let root = home.join("sessions");
+            let origin = origin(Source::Dsh, &root);
+            if discover && !self.recent_only { self.metadata.register(Source::Dsh, &root, &origin); }
             let quota_account = quota_account_for_home(Source::Dsh, home);
             let files = if discover {
                 wire_files(&root, dsh_log_name)
@@ -1811,6 +1750,8 @@ impl AnalyticsState {
                             offset: 0,
                             records: Vec::new(),
                             source: Source::Dsh,
+                            origin: origin.clone(),
+                            native_id: String::new(),
                             quota_account: quota_account.clone(),
                             cwds: HashMap::new(),
                             pending_llm_ms: 0,
@@ -1865,7 +1806,7 @@ impl AnalyticsState {
                 }
                 state.offset = size;
                 if index_history {
-                    self.history.update(&key, state, &self.session_index, &self.session_labels, 0, true);
+                    self.history.update(&key, state, &self.metadata, 0, true);
                 }
                 state.records.retain(|record| normalize_ts(record.ts).is_some_and(|ts| ts >= cutoff));
                 dirty = true;
@@ -1905,6 +1846,8 @@ impl AnalyticsState {
                         offset: 0,
                         records: Vec::new(),
                         source: Source::ZCode,
+                        origin: origin(Source::ZCode, &db_path),
+                        native_id: String::new(),
                         quota_account: quota_account_for_home(Source::ZCode, &home),
                         cwds: HashMap::new(),
                         pending_llm_ms: 0,
@@ -1953,7 +1896,7 @@ impl AnalyticsState {
                         state.offset = new_watermark;
                     }
                     if index_history && (replay || previous != state.offset) {
-                        self.history.update(&key, state, &self.session_index, &self.session_labels, from, replay);
+                        self.history.update(&key, state, &self.metadata, from, replay);
                     }
                     let before = state.records.len();
                     state
@@ -1979,8 +1922,8 @@ impl AnalyticsState {
         }
         if index_history {
             // Migrate records for missing logs from older cache versions too.
-            dirty |= self.history.seed_missing(&self.files, &self.session_index, &self.session_labels);
-            dirty |= self.history.resolve_metadata(&self.session_index, &self.session_labels);
+            dirty |= self.history.seed_missing(&self.files, &self.metadata);
+            dirty |= self.history.resolve_metadata(&self.metadata);
         }
         dirty
     }
@@ -2077,12 +2020,13 @@ impl AnalyticsState {
                 if agent != "all" && record_agent != agent {
                     continue;
                 }
+                let key = session_key(&state.origin, &record.sid);
                 let work_dir = session_work_dir(
-                    state.cwds.get(&record.sid), self.session_index.get(&record.sid),
+                    state.cwds.get(&record.sid), self.metadata.dir(&state.origin, &record.sid),
                 ).to_string();
                 let project = session_project_name(
                     &work_dir,
-                    self.session_labels.get(&record.sid).map(String::as_str),
+                    self.metadata.label(&state.origin, &record.sid).map(String::as_str),
                 );
                 let local = Local
                     .timestamp_opt(record.ts, 0)
@@ -2103,8 +2047,9 @@ impl AnalyticsState {
                     }
                     // 近 1 天活跃明细：会话级 + 会话内模型级双口径累加
                     let act = active
-                        .entry(record.sid.clone())
+                        .entry(key.clone())
                         .or_insert_with(|| ActiveSessionRow {
+                            key: key.clone(),
                             sid: record.sid.clone(),
                             project: pname.clone(),
                             work_dir: work_dir.clone(),
@@ -2186,8 +2131,9 @@ impl AnalyticsState {
                     .or_default() += total;
 
                 let session = sessions
-                    .entry(record.sid.clone())
+                    .entry(key.clone())
                     .or_insert_with(|| SessionRow {
+                        key,
                         sid: record.sid.clone(),
                         project: project.clone(),
                         work_dir: work_dir.clone(),
@@ -2319,7 +2265,7 @@ impl AnalyticsState {
                     .unwrap_or(serde_json::Value::Null);
                 serde_json::json!({
                     "project": s.project,
-                    "session_id": s.sid,
+                    "session_id": s.sid, "session_key": s.key,
                     "model": model,
                     "agent": s.cli,
                     "cli": s.cli,
@@ -2386,7 +2332,7 @@ impl AnalyticsState {
                             })
                             .collect();
                         serde_json::json!({
-                            "session_id": s.sid,
+                            "session_id": s.sid, "session_key": s.key,
                             "agent": s.cli,
                             "cli": s.cli,
                             "tokens": s.total,
@@ -2511,7 +2457,7 @@ impl AnalyticsState {
             .take(SESSION_CAP)
             .map(|session| {
                 serde_json::json!({
-                    "session_id": session.sid,
+                    "session_id": session.sid, "session_key": session.key,
                     "project": session.project,
                     "work_dir": session.work_dir,
                     "agent": session.cli,

@@ -337,15 +337,32 @@ struct ScanHomes {
     kimi_work: Vec<PathBuf>,
     dsh: Vec<PathBuf>,
     pi: Vec<PathBuf>,
-    launchers: analytics::LauncherSessions,
     wsl_count: usize,
     coverage_key: String,
+}
+
+/// The CLI wrapper stores each named account under its own configuration
+/// directory. Enumerate directories, without reading login data or following links.
+fn named_agent_dirs(home: &std::path::Path, provider: &str) -> Vec<PathBuf> {
+    let base = home.join(".config/ai-usage-monitor").join(format!("{provider}-accounts"));
+    let mut paths = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(base) {
+        for entry in entries.flatten() {
+            let id = entry.file_name();
+            let Some(id) = id.to_str() else { continue };
+            if id != "_default-original" && accounts::valid_account_id(id)
+                && entry.file_type().is_ok_and(|ty| ty.is_dir()) {
+                paths.push(entry.path());
+            }
+        }
+    }
+    paths.sort();
+    paths
 }
 
 fn scan_homes(aggregate: bool, wsl_distro: Option<&str>) -> ScanHomes {
     let (mut kimi, mut codex, mut zcode, mut omp, mut dsh, mut pi) =
         (vec![], vec![], vec![], vec![], vec![], vec![]);
-    let launchers = analytics::launcher_sessions();
     if wsl_distro.is_none() {
         kimi.extend(accounts::profiles(accounts::Provider::Kimi).into_iter().map(|a| a.home));
         codex.extend(settings::codex_accounts().into_iter().map(|a| a.home));
@@ -374,6 +391,8 @@ fn scan_homes(aggregate: bool, wsl_distro: Option<&str>) -> ScanHomes {
     for home in wsl_homes {
         kimi.extend([home.join(".kimi-code"), home.join(".kimi")]);
         codex.push(home.join(".codex"));
+        codex.extend(named_agent_dirs(&home, "codex"));
+        kimi.extend(named_agent_dirs(&home, "kimi"));
         omp.push(home.join(".omp"));
         dsh.push(home.join(".dsh"));
         pi.push(home.join(".pi/agent/sessions"));
@@ -387,7 +406,6 @@ fn scan_homes(aggregate: bool, wsl_distro: Option<&str>) -> ScanHomes {
         kimi_work: kimi_work_homes(wsl_distro),
         dsh,
         pi,
-        launchers,
         wsl_count: wsl_home_count,
         coverage_key,
     }
@@ -400,7 +418,7 @@ fn scan_analytics(
     now: i64,
 ) -> (bool, usize, String) {
     let homes = scan_homes(aggregate, wsl_distro);
-    engine.set_launcher_sessions(homes.launchers.clone());
+    engine.set_launcher_homes(&homes.zcode);
     (
         engine.scan_all_full(
             &homes.kimi,
@@ -584,7 +602,7 @@ async fn analytics_rate(
                     engine.rate_homes = Some((Instant::now(), scan_homes(aggregate, wsl.as_deref())));
                 }
                 let (_, homes) = engine.rate_homes.as_ref().unwrap();
-                engine.state.set_launcher_sessions(homes.launchers.clone());
+                engine.state.set_launcher_homes(&homes.zcode);
                 engine.state.scan_live_full(
                     &homes.kimi,
                     &homes.codex,

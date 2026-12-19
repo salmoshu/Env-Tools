@@ -1,7 +1,11 @@
 //! A per-scope, per-log daily index. The bounded request cache is still used
 //! for live rates, reset windows and today's KPIs. Only the index is needed to
 //! answer historical queries. No prompts, responses or credentials are stored.
-use super::{cli_of, is_generic_work_dir, normalize_ts, normalize_work_dir, session_project_name, session_work_dir, FileState, Source};
+use super::origins::{legacy_origin, session_key, Metadata};
+use super::{
+    cli_of, is_generic_work_dir, normalize_ts, normalize_work_dir, session_project_name,
+    session_work_dir, FileState, Source,
+};
 use chrono::{Days, Local, NaiveDate, TimeZone};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -15,6 +19,8 @@ pub(super) struct History {
 
 #[derive(Serialize, Deserialize)]
 struct FileDays {
+    #[serde(default)]
+    origin: String,
     offset: i64,
     source: Source,
     rows: Vec<Row>,
@@ -74,10 +80,16 @@ impl Usage {
 
 impl History {
     pub(super) fn load(cache: &Path) -> Self {
-        std::fs::read(cache.with_extension("daily.json"))
+        let mut history: Self = std::fs::read(cache.with_extension("daily.json"))
             .ok()
             .and_then(|data| serde_json::from_slice(&data).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        for (key, file) in &mut history.files {
+            if file.origin.is_empty() {
+                file.origin = legacy_origin(file.source, key);
+            }
+        }
+        history
     }
 
     pub(super) fn save(&self, cache: &Path) -> std::io::Result<()> {
@@ -95,8 +107,7 @@ impl History {
         &mut self,
         key: &str,
         state: &FileState,
-        dirs: &HashMap<String, String>,
-        labels: &HashMap<String, String>,
+        metadata: &Metadata,
         cutoff: i64,
     ) -> bool {
         use std::io::{BufRead, BufReader, Read};
@@ -115,7 +126,7 @@ impl History {
             }
         });
         if start.is_some_and(|ts| ts >= cutoff) {
-            self.update(key, state, dirs, labels, 0, true);
+            self.update(key, state, metadata, 0, true);
             return true;
         }
         false
@@ -123,19 +134,20 @@ impl History {
 
     /// Offset mismatches require replay. Never count the same prefix twice.
     pub(super) fn matches(&self, key: &str, offset: i64) -> bool {
-        self.files.get(key).is_some_and(|entry| entry.offset == offset)
+        self.files
+            .get(key)
+            .is_some_and(|entry| entry.offset == offset)
     }
 
     pub(super) fn seed_missing(
         &mut self,
         files: &HashMap<String, FileState>,
-        dirs: &HashMap<String, String>,
-        labels: &HashMap<String, String>,
+        metadata: &Metadata,
     ) -> bool {
         let mut changed = false;
         for (key, state) in files {
             if !state.records.is_empty() && !self.files.contains_key(key) {
-                self.update(key, state, dirs, labels, 0, true);
+                self.update(key, state, metadata, 0, true);
                 changed = true;
             }
         }
@@ -146,18 +158,22 @@ impl History {
         &mut self,
         key: &str,
         state: &FileState,
-        dirs: &HashMap<String, String>,
-        labels: &HashMap<String, String>,
+        metadata: &Metadata,
         from: usize,
         replace: bool,
     ) {
-        let file = self.files.entry(key.to_owned()).or_insert_with(|| FileDays {
-            source: state.source,
-            offset: 0,
-            rows: Vec::new(),
-        });
+        let file = self
+            .files
+            .entry(key.to_owned())
+            .or_insert_with(|| FileDays {
+                source: state.source,
+                origin: state.origin.clone(),
+                offset: 0,
+                rows: Vec::new(),
+            });
         file.offset = state.offset;
         file.source = state.source;
+        file.origin.clone_from(&state.origin);
         if replace {
             file.rows.clear();
         }
@@ -168,7 +184,9 @@ impl History {
             .map(|(i, r)| ((r.day.clone(), r.sid.clone(), r.model.clone()), i))
             .collect();
         for record in &state.records[from..] {
-            let Some(ts) = normalize_ts(record.ts) else { continue };
+            let Some(ts) = normalize_ts(record.ts) else {
+                continue;
+            };
             let Some(at) = Local.timestamp_opt(ts, 0).single() else {
                 continue;
             };
@@ -184,11 +202,14 @@ impl History {
                 file.rows.len() - 1
             });
             let row = &mut file.rows[index];
-            let cwd = session_work_dir(state.cwds.get(&record.sid), dirs.get(&record.sid));
+            let cwd = session_work_dir(
+                state.cwds.get(&record.sid),
+                metadata.dir(&state.origin, &record.sid),
+            );
             if cwd != "(unknown)" {
                 row.cwd = cwd.to_string();
             }
-            if let Some(label) = labels.get(&record.sid) {
+            if let Some(label) = metadata.label(&state.origin, &record.sid) {
                 row.label.clone_from(label);
             }
             row.usage.add(&Usage {
@@ -200,28 +221,30 @@ impl History {
                 first: ts,
                 last: ts,
                 seconds: record.gen_seconds.max(0.),
-                timed: if record.gen_seconds > 0. { record.output } else { 0 },
+                timed: if record.gen_seconds > 0. {
+                    record.output
+                } else {
+                    0
+                },
             });
         }
     }
 
-    pub(super) fn resolve_metadata(
-        &mut self,
-        dirs: &HashMap<String, String>,
-        labels: &HashMap<String, String>,
-    ) -> bool {
+    pub(super) fn resolve_metadata(&mut self, metadata: &Metadata) -> bool {
         let mut changed = false;
-        for row in self.files.values_mut().flat_map(|file| &mut file.rows) {
-            if let Some(cwd) = dirs.get(&row.sid) {
-                if is_generic_work_dir(&row.cwd) && !is_generic_work_dir(cwd) {
-                    row.cwd.clone_from(cwd);
-                    changed = true;
+        for file in self.files.values_mut() {
+            for row in &mut file.rows {
+                if let Some(cwd) = metadata.dir(&file.origin, &row.sid) {
+                    if is_generic_work_dir(&row.cwd) && !is_generic_work_dir(cwd) {
+                        row.cwd.clone_from(cwd);
+                        changed = true;
+                    }
                 }
-            }
-            if let Some(label) = labels.get(&row.sid) {
-                if row.label != *label {
-                    row.label.clone_from(label);
-                    changed = true;
+                if let Some(label) = metadata.label(&file.origin, &row.sid) {
+                    if row.label != *label {
+                        row.label.clone_from(label);
+                        changed = true;
+                    }
                 }
             }
         }
@@ -255,7 +278,10 @@ impl Period {
             ),
             _ => return Err("Unknown history range"),
         };
-        if end > today || start.is_some_and(|day| day > end || day < NaiveDate::from_ymd_opt(2000, 1, 1).unwrap()) {
+        if end > today
+            || start
+                .is_some_and(|day| day > end || day < NaiveDate::from_ymd_opt(2000, 1, 1).unwrap())
+        {
             return Err("Invalid history range");
         }
         Ok(Self { start, end })
@@ -294,6 +320,7 @@ impl Page {
 #[derive(Default)]
 struct Session<'a> {
     sid: &'a str,
+    key: String,
     cwd: &'a str,
     project: String,
     cli: &'static str,
@@ -336,25 +363,38 @@ impl Session<'_> {
 const PAGE_SIZE: usize = 100;
 
 impl History {
-    fn rows<'a>(&'a self, agent: &'a str, period: Period) -> impl Iterator<Item = (Source, &'a Row)> {
+    fn rows<'a>(
+        &'a self,
+        agent: &'a str,
+        period: Period,
+    ) -> impl Iterator<Item = (Source, &'a str, &'a Row)> {
         let start = period.start.map(|day| day.to_string()).unwrap_or_default();
         let end = period.end.to_string();
         self.files
             .values()
-            .flat_map(|file| file.rows.iter().map(move |r| (file.source, r)))
-            .filter(move |(source, row)| {
+            .flat_map(|file| {
+                file.rows
+                    .iter()
+                    .map(move |r| (file.source, file.origin.as_str(), r))
+            })
+            .filter(move |(source, _, row)| {
                 row.day >= start && row.day <= end && (agent == "all" || cli_of(*source) == agent)
             })
     }
 
     pub(super) fn sessions(&self, period: Period, agent: &str, query: &Page) -> Value {
-        let mut sessions: HashMap<&str, Session> = HashMap::new();
+        let mut sessions: HashMap<(&str, &str), Session> = HashMap::new();
         let mut total = 0;
-        for (source, row) in self.rows(agent, period) {
-            let s = sessions.entry(&row.sid).or_default();
+        for (source, origin, row) in self.rows(agent, period) {
+            let s = sessions.entry((origin, &row.sid)).or_default();
             if s.usage.requests == 0 || (row.usage.last, &*row.cwd) > (s.usage.last, s.cwd) {
                 s.sid = &row.sid;
-                s.cwd = if row.cwd.is_empty() { "(unknown)" } else { &row.cwd };
+                s.key = session_key(origin, &row.sid);
+                s.cwd = if row.cwd.is_empty() {
+                    "(unknown)"
+                } else {
+                    &row.cwd
+                };
                 s.project = session_project_name(s.cwd, Some(row.label.as_str()));
                 s.cli = cli_of(source);
             }
@@ -386,7 +426,7 @@ impl History {
                         ord.reverse()
                     }
                 })
-                .then_with(|| a.sid.cmp(b.sid))
+                .then_with(|| a.key.cmp(&b.key))
         });
         let count = rows.len();
         let page = query.index.min(count.div_ceil(PAGE_SIZE).max(1));
@@ -398,7 +438,7 @@ impl History {
                 let u = &s.usage;
                 let group = groups[s.group(&query.group)];
                 json!({
-                    "session_id":s.sid, "agent":s.cli, "cli":s.cli, "project":s.project,
+                    "session_id":s.sid, "session_key":s.key, "agent":s.cli, "cli":s.cli, "project":s.project,
                     "work_dir":s.cwd, "models":s.models, "first":u.first, "last":u.last,
                     "requests":u.requests, "total":u.total(), "input":u.input, "output":u.output,
                     "cache_read":u.cache_read, "cache_creation":u.cache_creation,
@@ -414,12 +454,20 @@ impl History {
         let mut by_model = HashMap::<&str, HashMap<&str, i64>>::new();
         let mut models = BTreeMap::<&str, i64>::new();
         let mut projects = BTreeMap::<String, BTreeMap<String, i64>>::new();
-        for (_, row) in self.rows(agent, period) {
+        for (_, _, row) in self.rows(agent, period) {
             daily.entry(&row.day).or_default().add(&row.usage);
             let tokens = row.usage.total();
-            *by_model.entry(&row.day).or_default().entry(&row.model).or_default() += tokens;
+            *by_model
+                .entry(&row.day)
+                .or_default()
+                .entry(&row.model)
+                .or_default() += tokens;
             *models.entry(&row.model).or_default() += tokens;
-            let cwd = if row.cwd.is_empty() { "(unknown)" } else { &row.cwd };
+            let cwd = if row.cwd.is_empty() {
+                "(unknown)"
+            } else {
+                &row.cwd
+            };
             let project = session_project_name(cwd, Some(row.label.as_str()));
             *projects
                 .entry(project)
@@ -439,7 +487,10 @@ impl History {
         let mut ranks: Vec<_> = models.into_iter().collect();
         ranks.sort_by_key(|(_, tokens)| std::cmp::Reverse(*tokens));
         let names: Vec<_> = ranks.iter().map(|(m, _)| *m).collect();
-        let model_rank: Vec<_> = ranks.iter().map(|(m, n)| json!({"model":m,"total":n})).collect();
+        let model_rank: Vec<_> = ranks
+            .iter()
+            .map(|(m, n)| json!({"model":m,"total":n}))
+            .collect();
         let mut ranked: Vec<_> = projects
             .into_iter()
             .map(|(name, paths)| {
@@ -489,7 +540,10 @@ mod tests {
         let today = NaiveDate::from_ymd_opt(2024, 3, 1).unwrap();
         assert_eq!(Period::parse(&HashMap::new(), today).unwrap().start, None);
         let mut p = HashMap::from([("range".into(), "7".into())]);
-        assert_eq!(Period::parse(&p, today).unwrap().start, Some(today - Days::new(6)));
+        assert_eq!(
+            Period::parse(&p, today).unwrap().start,
+            Some(today - Days::new(6))
+        );
         p.insert("range".into(), "custom".into());
         assert!(Period::parse(&p, today).is_err());
         p.insert("from".into(), "2024-02-29".into());
@@ -528,6 +582,7 @@ mod tests {
             "log".into(),
             FileDays {
                 offset: 1,
+                origin: "test".into(),
                 source: Source::Codex,
                 rows,
             },
@@ -557,8 +612,14 @@ mod tests {
         query.sort = "rate".into();
         query.ascending = false;
         query.index = 1;
-        assert_eq!(history.sessions(period, "all", &query)["sessions"][0]["total"], 1);
+        assert_eq!(
+            history.sessions(period, "all", &query)["sessions"][0]["total"],
+            1
+        );
         query.generation_rate = false;
-        assert_eq!(history.sessions(period, "all", &query)["sessions"][0]["total"], 531);
+        assert_eq!(
+            history.sessions(period, "all", &query)["sessions"][0]["total"],
+            531
+        );
     }
 }

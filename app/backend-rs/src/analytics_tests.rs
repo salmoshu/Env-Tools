@@ -1427,3 +1427,76 @@ fn pi_sessions_keep_native_id_project_and_tokens_in_both_scans() {
         assert_eq!(report["kpi"]["rate"]["latest_sessions"][0]["cli"], "pi");
     }
 }
+
+#[test]
+fn full_native_ids_and_launcher_metadata_are_scoped_by_client_and_home() {
+    use std::collections::{HashMap, HashSet};
+    let dir = tempfile_dir();
+    let now = chrono::Local::now();
+    let iso = omp_iso(now, 10, 0);
+    let first = "01a12345-0011-7411-abcd-999999999999";
+    let other = "01a12345-0022-7411-abcd-999999999999";
+    let homes = [dir.join("local"), dir.join("wsl-test")];
+    let mut codex = Vec::new();
+    for (i, home) in homes.iter().enumerate() {
+        let root = home.join(".codex");
+        let manifest = serde_json::json!({"nativeSessionId":first, "workspacePath":format!("/mnt/projects/P{i}")});
+        write_file(&home.join(".mirasim/sessions/codex/one/record.json"), &[manifest.to_string()]);
+        write_file(&root.join("sessions/rollout-test.jsonl"), &[
+            cx_line(&iso, "session_meta", &format!(r#"{{"session_id":"{first}","cwd":"/home/u/.mirasim/default-workspace"}}"#)),
+            cx_token_count(&iso, 20)
+        ]);
+        codex.push(root);
+    }
+    let named = homes[1].join(".config/ai-usage-monitor/codex-accounts/work");
+    write_file(&named.join(format!("sessions/rollout-2026-10-15T11-02-07-{first}.jsonl")), &[cx_token_count(&iso, 30)]);
+    write_file(&named.join(format!("sessions/rollout-2026-10-15T11-02-07-{other}.jsonl")), &[cx_token_count(&iso, 40)]);
+    std::fs::create_dir_all(homes[1].join(".config/ai-usage-monitor/codex-accounts/_default-original")).unwrap();
+    let discovered = crate::named_agent_dirs(&homes[1], "codex");
+    assert_eq!(discovered, [named]);
+    codex.extend(discovered);
+    let mut engine = AnalyticsState::default();
+    engine.set_launcher_homes(&homes);
+    engine.scan(&[], &codex, &[], now.timestamp());
+    let cache = dir.join("cache.json");
+    engine.save_cache(&cache);
+    let mut resumed = AnalyticsState::default();
+    resumed.set_launcher_homes(&homes);
+    resumed.hydrate_once(&cache);
+    let mut wire = std::fs::OpenOptions::new().append(true).open(codex[0].join("sessions/rollout-test.jsonl")).unwrap();
+    std::io::Write::write_all(&mut wire, format!("{}\n", cx_token_count(&iso, 1)).as_bytes()).unwrap();
+    resumed.scan(&[], &codex, &[], now.timestamp());
+    let page = crate::analytics::Page::parse(&HashMap::from([("page".into(), "1".into())])).unwrap();
+    let period = crate::analytics::Period { start: None, end: now.date_naive() };
+    for result in [resumed.aggregate(1, "all", now), resumed.history_report(period, Some(&page), "all", now, "monday")] {
+        let rows = result["sessions"].as_array().unwrap();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows.iter().map(|r| r["session_key"].as_str().unwrap()).collect::<HashSet<_>>().len(), 4);
+        assert_eq!(rows.iter().filter(|r| r["session_id"] == first).count(), 3);
+        assert_eq!(rows.iter().find(|r| r["session_id"] == other).unwrap()["project"], "(unknown)");
+        assert!(rows.iter().any(|r| r["project"] == "P0" && r["requests"] == 2));
+        assert_eq!(rows.iter().filter(|r| r["project"] == "P1").count(), 2);
+    }
+}
+
+#[test]
+fn kimi_indexes_cannot_overwrite_the_same_session_in_another_account() {
+    let dir = tempfile_dir();
+    let homes = [dir.join("personal"), dir.join("work")];
+    let now = chrono::Local::now();
+    for (i, home) in homes.iter().enumerate() {
+        write_file(&home.join("session_index.jsonl"), &[format!(r#"{{"sessionId":"session_shared","workDir":"/data/Repo{i}"}}"#)]);
+        for agent in ["main", "helper"] {
+            write_file(&home.join(format!("sessions/session_shared/agents/{agent}/wire.jsonl")), &[
+                kimi_line(now.timestamp() - 5, "kimi", 1, 2, 0, 0)
+            ]);
+        }
+    }
+    let mut state = AnalyticsState::default();
+    state.scan(&homes, &[], &[], now.timestamp());
+    let result = state.aggregate(1, "kimi", now);
+    let rows = result["sessions"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|r| r["total"] == 6));
+    assert_ne!(rows[0]["project"], rows[1]["project"]);
+}
