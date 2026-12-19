@@ -217,13 +217,30 @@ impl RepoCheck {
     }
 }
 
-/// Files with real changes against HEAD, line-ending differences left out.
-/// `--numstat`, not `--name-only`: Apple's git (2.39) still names a file
-/// whose only change is CRLF line endings under `--ignore-cr-at-eol`, while
-/// `--numstat` leaves it out. Binary changes show as "-\t-" and are kept.
+/// Older Git emits a 0/0 numstat row for CRLF-only changes. Keep zero rows
+/// for mode changes, empty additions and renames. Count staged edits even
+/// when the working copy has been edited back to match HEAD.
 fn real_changes(dir: &Path) -> Result<Vec<String>, String> {
-    let out = git(dir, &["diff", "HEAD", "--ignore-cr-at-eol", "--numstat"])?;
-    Ok(out.lines().filter_map(|l| l.splitn(3, '\t').nth(2)).map(String::from).collect())
+    let mut files = vec![];
+    for cached in [false, true] {
+        let mut args = vec!["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--ignore-cr-at-eol"];
+        if cached { args.push("--cached"); }
+        args.extend(["--numstat", "HEAD", "--"]);
+        let out = git(dir, &args)?;
+        let keep_zero = if out.lines().any(|l| l.starts_with("0\t0\t")) {
+            let index = args.len() - 3;
+            args[index] = "--summary";
+            !git(dir, &args)?.trim().is_empty()
+        } else { false };
+        for line in out.lines() {
+            if !keep_zero && line.starts_with("0\t0\t") { continue; }
+            let name = line.splitn(3, '\t').nth(2).ok_or("unrecognized git diff")?;
+            files.push(name.to_owned());
+        }
+    }
+    files.sort();
+    files.dedup();
+    Ok(files)
 }
 
 pub(crate) fn check_repo(dir: &Path) -> RepoCheck {
@@ -463,6 +480,28 @@ fn list_worktrees(common: &Path) -> Result<Vec<Listed>, String> {
         }
     }
     all.extend(cur);
+    // Git 2.25 lists the metadata directory itself when invoked from .git.
+    if let Some(main) = all.first_mut() {
+        if !main.bare && common.file_name().is_some_and(|n| n == ".git")
+            && path_key(&main.path) == path_key(common)
+        {
+            if let Some(parent) = common.parent() { main.path = parent.to_path_buf(); }
+        }
+    }
+    // Some older porcelain versions omit locked worktrees' lock reasons.
+    // Read the administrative lock for both present and missing checkouts.
+    if let Ok(entries) = std::fs::read_dir(common.join("worktrees")) {
+        for entry in entries.flatten() {
+            let lock = entry.path().join("locked");
+            if !lock.exists() { continue; }
+            let Ok(file) = std::fs::read_to_string(entry.path().join("gitdir")) else { continue };
+            let dotgit = os_path(file.trim_end());
+            let Some(path) = dotgit.parent() else { continue };
+            if let Some(w) = all.iter_mut().skip(1).find(|w| path_key(&w.path) == path_key(path)) {
+                w.locked = Some(std::fs::read_to_string(lock).unwrap_or_default().trim().to_owned());
+            }
+        }
+    }
     Ok(all)
 }
 
@@ -1046,7 +1085,9 @@ mod tests {
             let root = std::fs::canonicalize(&root).unwrap();
             let main = root.join("main repo");
             let f = Fixture { root, main };
-            f.run(&f.root, &["init", "-q", "-b", "main", "main repo"]);
+            // Ubuntu 20.04's Git predates init -b and may default to master.
+            f.run(&f.root, &["init", "-q", "main repo"]);
+            f.run(&f.main, &["symbolic-ref", "HEAD", "refs/heads/main"]);
             f.run(&f.main, &["config", "core.autocrlf", "false"]);
             f.write(&f.main, "readme.txt", "line one\nline two\n");
             f.commit(&f.main, "initial");
@@ -1149,6 +1190,29 @@ mod tests {
             .flat_map(|r| &r.items)
             .find(|i| i.name == name)
             .unwrap_or_else(|| panic!("worktree {name} not found"))
+    }
+
+    #[test]
+    fn preserves_staged_work_and_lock_metadata_on_older_git() {
+        let f = Fixture::new("staged-lock");
+        let wt = f.add("locked work", &["-b", "feature-lock"]);
+        f.run(&f.main, &["worktree", "lock", "--reason", "pending review", wt.to_str().unwrap()]);
+        let listed = list_worktrees(&f.common()).unwrap();
+        assert_eq!(listed[1].locked.as_deref(), Some("pending review"));
+        f.write(&wt, "readme.txt", "not committed\n");
+        f.run(&wt, &["add", "readme.txt"]);
+        f.write(&wt, "readme.txt", "line one\nline two\n");
+        assert_eq!(real_changes(&wt).unwrap(), ["readme.txt"]);
+        f.write(&wt, "empty", "");
+        f.run(&wt, &["add", "empty"]);
+        assert!(real_changes(&wt).unwrap().contains(&"empty".to_string()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            f.run(&f.main, &["config", "core.filemode", "true"]);
+            std::fs::set_permissions(f.main.join("readme.txt"), std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(real_changes(&f.main).unwrap().contains(&"readme.txt".to_string()));
+        }
     }
 
     #[test]
